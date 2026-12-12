@@ -20,6 +20,7 @@ import {
 import type { OverviewResponse } from '../lib/api';
 import type { NavSection, StorageItem, StorageProviderId } from '../types/fileManager';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import { useFirebase } from '../context/FirebaseContext';
 import { FileIcon } from './FileIcon';
 
 interface HomeViewProps {
@@ -41,6 +42,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenItem,
   onOpenWithItem,
 }) => {
+  const { user: firebaseUser, hasDriveToken } = useFirebase();
+
   if (loading && !overview) {
     return (
       <div className="p-6 space-y-6 animate-pulse">
@@ -299,7 +302,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
               );
             })}
 
-            {connectedClouds.length > 0 ? (
+            {/* Live Google Drive Location Card */}
+            <button
+              type="button"
+              onClick={() => onNavigate('google_drive')}
+              className="text-left p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-blue-500/50 dark:hover:border-blue-400/50 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start gap-3"
+            >
+              <span
+                className={`w-10 h-10 rounded-xl shrink-0 inline-flex items-center justify-center ${
+                  firebaseUser && hasDriveToken
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                }`}
+              >
+                <Cloud className="w-5 h-5" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    Google Drive
+                  </span>
+                  <span
+                    className={`text-xs font-medium shrink-0 ${
+                      firebaseUser && hasDriveToken
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-blue-600 dark:text-blue-400'
+                    }`}
+                  >
+                    {firebaseUser && hasDriveToken
+                      ? 'Connected'
+                      : firebaseUser
+                      ? 'Reconnect'
+                      : 'Sign in'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  {firebaseUser
+                    ? firebaseUser.email || firebaseUser.displayName || 'Google Workspace'
+                    : 'Browse, upload & sync with Firebase'}
+                </p>
+              </div>
+            </button>
+
+            {connectedClouds.length > 0 &&
               connectedClouds.slice(0, 2).map((acct) => (
                 <button
                   key={acct.id}
@@ -324,26 +369,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     </p>
                   </div>
                 </button>
-              ))
-            ) : (
-              <button
-                type="button"
-                onClick={() => onNavigate('cloud')}
-                className="text-left p-3.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-500/60 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start gap-3"
-              >
-                <span className="w-10 h-10 rounded-xl shrink-0 inline-flex items-center justify-center bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                  <Cloud className="w-5 h-5" />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 block">
-                    Cloud & Remote Storage
-                  </span>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 block mt-0.5">
-                    No active connections · Configure WebDAV, S3, or Dev Sandbox
-                  </span>
-                </div>
-              </button>
-            )}
+              ))}
           </div>
         </section>
       </div>

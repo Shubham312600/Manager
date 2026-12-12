@@ -399,6 +399,7 @@ export interface UserPreferences {
 export type NavSection =
   | 'home'
   | 'internal'
+  | 'google_drive'
   | 'sdcard'
   | 'usb'
   | 'cloud'

@@ -1,0 +1,342 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== Global Security Primitives ====================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ==================== Entity Validation Blueprints ====================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'displayName',
+          'email',
+          'theme',
+          'showHiddenFiles',
+          'defaultOrderingMode',
+          'defaultViewMode',
+          'gridColumns',
+          'recycleBinRetentionDays',
+          'confirmBeforeDelete',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'email',
+          'photoURL',
+          'theme',
+          'showHiddenFiles',
+          'defaultOrderingMode',
+          'defaultViewMode',
+          'gridColumns',
+          'recycleBinRetentionDays',
+          'confirmBeforeDelete',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() <= 254
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.theme is string
+        && data.theme.size() <= 16
+        && data.theme in ['light', 'dark', 'system']
+        && data.showHiddenFiles is bool
+        && data.defaultOrderingMode is string
+        && data.defaultOrderingMode.size() <= 24
+        && data.defaultOrderingMode in ['manual', 'auto', 'custom_groups']
+        && data.defaultViewMode is string
+        && data.defaultViewMode.size() <= 16
+        && data.defaultViewMode in ['list', 'grid']
+        && data.gridColumns is int
+        && data.gridColumns >= 2
+        && data.gridColumns <= 6
+        && data.recycleBinRetentionDays is int
+        && data.recycleBinRetentionDays >= 0
+        && data.recycleBinRetentionDays <= 365
+        && data.confirmBeforeDelete is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudBookmark(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'label',
+          'providerId',
+          'targetPath',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'label',
+          'providerId',
+          'targetPath',
+          'driveFolderId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 120
+        && data.providerId is string
+        && data.providerId.size() <= 32
+        && data.providerId in ['local_internal', 'cloud_gdrive', 'cloud_webdav', 'cloud_sandbox']
+        && data.targetPath is string
+        && data.targetPath.size() <= 512
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveFavorite(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'driveFileId',
+          'name',
+          'mimeType',
+          'size',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'driveFileId',
+          'name',
+          'mimeType',
+          'size',
+          'webViewLink',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.driveFileId is string
+        && isValidId(data.driveFileId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 255
+        && data.mimeType is string
+        && data.mimeType.size() >= 1
+        && data.mimeType.size() <= 150
+        && data.size is int
+        && data.size >= 0
+        && (!('webViewLink' in data) || (data.webViewLink is string && data.webViewLink.size() <= 512))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudActivity(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'action',
+          'targetName',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'action',
+          'targetName',
+          'targetId',
+          'status',
+          'createdAt'
+        ])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.action is string
+        && data.action.size() <= 32
+        && data.action in [
+          'drive_upload',
+          'drive_mkdir',
+          'drive_rename',
+          'drive_edit',
+          'drive_trash',
+          'drive_restore',
+          'drive_delete',
+          'drive_download',
+          'drive_import_local',
+          'settings_sync'
+        ]
+        && data.targetName is string
+        && data.targetName.size() >= 1
+        && data.targetName.size() <= 255
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && data.status is string
+        && data.status.size() <= 16
+        && data.status in ['completed', 'failed']
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== Private User Profile & Synced Preferences ====================
+
+    match /users/{userId}/private/{docId} {
+      allow get: if isOwner(userId) && docId == 'profile';
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && docId == 'profile'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && docId == 'profile'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Preferences & Profile Metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'email',
+            'photoURL',
+            'theme',
+            'showHiddenFiles',
+            'defaultOrderingMode',
+            'defaultViewMode',
+            'gridColumns',
+            'recycleBinRetentionDays',
+            'confirmBeforeDelete',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && docId == 'profile';
+    }
+
+    // ==================== Cloud Bookmarks ====================
+
+    match /users/{userId}/bookmarks/{bookmarkId} {
+      allow get: if isOwner(userId) && isValidId(bookmarkId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(bookmarkId)
+        && isValidCloudBookmark(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(bookmarkId)
+        && isValidCloudBookmark(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Rename or Retarget Bookmark
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'targetPath',
+            'driveFolderId',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(bookmarkId) && existing().ownerId == request.auth.uid;
+    }
+
+    // ==================== Pinned Google Drive Files & Notes ====================
+
+    match /users/{userId}/driveFavorites/{favoriteId} {
+      allow get: if isOwner(userId) && isValidId(favoriteId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(favoriteId)
+        && isValidDriveFavorite(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(favoriteId)
+        && isValidDriveFavorite(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().driveFileId == existing().driveFileId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Personal Note or Synced Metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'mimeType',
+            'size',
+            'webViewLink',
+            'note',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(favoriteId) && existing().ownerId == request.auth.uid;
+    }
+
+    // ==================== Immutable Cloud Activity Log ====================
+
+    match /users/{userId}/activity/{activityId} {
+      allow get: if isOwner(userId) && isValidId(activityId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(activityId)
+        && isValidCloudActivity(incoming(), userId)
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(activityId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

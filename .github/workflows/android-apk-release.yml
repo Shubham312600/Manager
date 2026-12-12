@@ -1,0 +1,183 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag (e.g. v1.0.0). Leave empty to auto-generate from package.json.'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build Android APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install npm dependencies
+        run: npm ci || npm install
+
+      - name: Type-check and run unit tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build production web bundle
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Resolve release version and build number
+        id: version
+        shell: bash
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION_NAME="${TAG_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG_NAME="${{ github.event.inputs.release_tag }}"
+            VERSION_NAME="${TAG_NAME#v}"
+          else
+            TAG_NAME="v${PKG_VERSION}-build.${GITHUB_RUN_NUMBER}"
+            VERSION_NAME="${PKG_VERSION}"
+          fi
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Android release signing keystore
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/release-keystore.jks"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=custom-release-key" >> "$GITHUB_OUTPUT"
+          else
+            echo "No custom signing secrets configured; generating ephemeral signing key so the release APK is directly installable."
+            TEMP_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::${TEMP_PASS}"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_PATH}" \
+              -storetype PKCS12 \
+              -alias nexus-release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -storepass "${TEMP_PASS}" \
+              -keypass "${TEMP_PASS}" \
+              -dname "CN=Nexus File Manager, OU=Release, O=Nexus, L=Web, S=CA, C=US"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+            echo "temp_password=${TEMP_PASS}" >> "$GITHUB_OUTPUT"
+            echo "temp_alias=nexus-release" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=ci-generated-key" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android Release and Debug APKs
+        working-directory: android
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || steps.signing.outputs.temp_password }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || steps.signing.outputs.temp_alias }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || steps.signing.outputs.temp_password }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease assembleDebug --no-daemon
+
+      - name: Package APKs and SHA-256 checksums
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          VER="${{ steps.version.outputs.version_name }}"
+          RELEASE_APK=$(find android/app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+          DEBUG_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+
+          if [[ -z "${RELEASE_APK}" ]]; then
+            echo "Error: Signed release APK was not produced." >&2
+            exit 1
+          fi
+
+          cp "${RELEASE_APK}" "release-assets/nexus-file-manager-${VER}-release.apk"
+          if [[ -n "${DEBUG_APK}" ]]; then
+            cp "${DEBUG_APK}" "release-assets/nexus-file-manager-${VER}-debug.apk"
+          fi
+
+          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: Upload APK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-file-manager-android-${{ steps.version.outputs.version_name }}
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: Nexus File Manager ${{ steps.version.outputs.tag_name }}
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease == true }}
+          files: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
+          body: |
+            ## Nexus File Manager Android APK (${{ steps.version.outputs.tag_name }})
+
+            - **Release APK**: `nexus-file-manager-${{ steps.version.outputs.version_name }}-release.apk`
+            - **Debug APK**: `nexus-file-manager-${{ steps.version.outputs.version_name }}-debug.apk`
+            - **Signing Mode**: `${{ steps.signing.outputs.signing_mode }}`
+            - **Checksums**: Verified in `SHA256SUMS.txt`

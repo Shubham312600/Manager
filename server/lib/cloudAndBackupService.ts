@@ -73,9 +73,9 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     name: 'Google Drive',
     authType: 'oauth_pkce',
     encryptedByDefault: true,
-    runtimeSupport: 'requires_provider_oauth_credentials',
+    runtimeSupport: 'live_http',
     description:
-      'Requires registered Google Cloud OAuth 2.0 Client ID with PKCE and Drive API scopes. Passwords are never requested directly.',
+      'Live Google Drive integration powered by Google Sign-In and the Drive v3 API. Browse My Drive, Shared, Starred, and Trash, upload, edit, export, and sync bookmarks with Firebase.',
   },
   {
     providerId: 'cloud_onedrive',

@@ -1,0 +1,284 @@
+{
+  "entities": {
+    "UserProfilePrivate": {
+      "title": "UserProfilePrivate",
+      "description": "Private authenticated user profile and synced Nexus File Manager preferences isolated under /users/{userId}/private/profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the profile owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address (PII, strictly owner-readable only).",
+          "maxLength": 254
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile photo URL.",
+          "maxLength": 512
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark", "system"],
+          "description": "Preferred UI theme."
+        },
+        "showHiddenFiles": {
+          "type": "boolean",
+          "description": "Whether hidden dotfiles are shown by default."
+        },
+        "defaultOrderingMode": {
+          "type": "string",
+          "enum": ["manual", "auto", "custom_groups"],
+          "description": "Default folder ordering mode."
+        },
+        "defaultViewMode": {
+          "type": "string",
+          "enum": ["list", "grid"],
+          "description": "Default file browser layout."
+        },
+        "gridColumns": {
+          "type": "integer",
+          "description": "Preferred grid column count (2-6)."
+        },
+        "recycleBinRetentionDays": {
+          "type": "integer",
+          "description": "Days to retain deleted files before cleanup prompt (0-365)."
+        },
+        "confirmBeforeDelete": {
+          "type": "boolean",
+          "description": "Confirm before deleting files."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "email",
+        "theme",
+        "showHiddenFiles",
+        "defaultOrderingMode",
+        "defaultViewMode",
+        "gridColumns",
+        "recycleBinRetentionDays",
+        "confirmBeforeDelete",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBookmark": {
+      "title": "CloudBookmark",
+      "description": "Cross-device cloud-synced folder bookmark pointing to Internal Storage or a Google Drive folder.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Display label for the bookmark.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "providerId": {
+          "type": "string",
+          "enum": ["local_internal", "cloud_gdrive", "cloud_webdav", "cloud_sandbox"],
+          "description": "Storage provider identifier."
+        },
+        "targetPath": {
+          "type": "string",
+          "description": "Relative folder path or Drive folder breadcrumb label.",
+          "maxLength": 512
+        },
+        "driveFolderId": {
+          "type": "string",
+          "description": "Google Drive folder ID when providerId is cloud_gdrive.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "providerId",
+        "targetPath",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DriveFavorite": {
+      "title": "DriveFavorite",
+      "description": "Pinned Google Drive file or folder metadata with optional personal note synced in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driveFileId": {
+          "type": "string",
+          "description": "Google Drive file or folder ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "File or folder name.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the Google Drive item.",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "size": {
+          "type": "integer",
+          "description": "Size in bytes (0 for folders or Google Docs)."
+        },
+        "webViewLink": {
+          "type": "string",
+          "description": "Optional Google Drive web view URL.",
+          "maxLength": 512
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional personal note attached to this Drive file.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "driveFileId",
+        "name",
+        "mimeType",
+        "size",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudActivity": {
+      "title": "CloudActivity",
+      "description": "Immutable log entry for user-initiated Google Drive and Firebase sync actions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "drive_upload",
+            "drive_mkdir",
+            "drive_rename",
+            "drive_edit",
+            "drive_trash",
+            "drive_restore",
+            "drive_delete",
+            "drive_download",
+            "drive_import_local",
+            "settings_sync"
+          ],
+          "description": "Type of cloud action performed."
+        },
+        "targetName": {
+          "type": "string",
+          "description": "Name of the affected file, folder, or setting.",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "targetId": {
+          "type": "string",
+          "description": "Optional identifier of the affected resource.",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "failed"],
+          "description": "Final terminal status of the activity record."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "action",
+        "targetName",
+        "status",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfilePrivate" },
+      "description": "Private user profile and synced preferences document (docId must equal 'profile'). Strictly owner-only."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/CloudBookmark" },
+      "description": "User-owned cloud-synced folder bookmarks."
+    },
+    "/users/{userId}/driveFavorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/DriveFavorite" },
+      "description": "User-owned pinned Google Drive files and notes."
+    },
+    "/users/{userId}/activity/{activityId}": {
+      "schema": { "$ref": "#/entities/CloudActivity" },
+      "description": "Immutable user-owned cloud sync and Drive operation log."
+    }
+  }
+}

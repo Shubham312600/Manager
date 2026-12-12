@@ -24,8 +24,18 @@ import type {
   UserPreferences,
 } from '../types/fileManager';
 
+const API_BASE_URL = (
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ||
+  ''
+).replace(/\/+$/, '');
+
+function resolveApiUrl(url: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(url)) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
     ...options,
   });
@@ -199,7 +209,7 @@ export const api = {
     const params = new URLSearchParams({ providerId, path: itemPath });
     if (accountId) params.set('accountId', accountId);
     if (download) params.set('download', '1');
-    return `/api/files/raw?${params.toString()}`;
+    return resolveApiUrl(`/api/files/raw?${params.toString()}`);
   },
 
   getProperties: (providerId: StorageProviderId, accountId: string | null, itemPath: string) => {

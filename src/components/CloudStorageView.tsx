@@ -25,17 +25,29 @@ import type {
   SyncPair,
 } from '../types/fileManager';
 
+import { useFirebase } from '../context/FirebaseContext';
+import { GoogleSignInButton } from './GoogleSignInButton';
+
 interface CloudStorageViewProps {
   onBrowseAccount: (providerId: StorageProviderId, accountId: string, label: string) => void;
+  onOpenGoogleDrive: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onAccountsChanged: () => void;
 }
 
 export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
   onBrowseAccount,
+  onOpenGoogleDrive,
   onNotify,
   onAccountsChanged,
 }) => {
+  const {
+    user: firebaseUser,
+    hasDriveToken,
+    isLoggingIn,
+    signInWithGoogle,
+    signOutUser,
+  } = useFirebase();
   const [catalog, setCatalog] = useState<CloudProviderCatalogItem[]>([]);
   const [accounts, setAccounts] = useState<CloudAccount[]>([]);
   const [syncPairs, setSyncPairs] = useState<SyncPair[]>([]);
@@ -189,10 +201,83 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         </button>
       </div>
 
+      {/* Live Google Drive & Firebase Workspace Card */}
+      <section className="rounded-2xl border border-blue-500/30 bg-white dark:bg-[#161d2d] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3.5 min-w-0">
+          <span
+            className={`w-11 h-11 rounded-xl shrink-0 inline-flex items-center justify-center ${
+              firebaseUser && hasDriveToken
+                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+            }`}
+          >
+            <Cloud className="w-5 h-5" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                Google Drive &amp; Firebase Sync
+              </h2>
+              <span
+                className={`text-xs font-semibold ${
+                  firebaseUser && hasDriveToken
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-blue-600 dark:text-blue-400'
+                }`}
+              >
+                {firebaseUser && hasDriveToken ? 'Connected' : firebaseUser ? 'Reconnect Drive' : 'Ready'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {firebaseUser
+                ? `Signed in as ${firebaseUser.email || firebaseUser.displayName}. Browse My Drive, Shared, Starred, upload/download files, and sync bookmarks via Firestore.`
+                : 'Sign in with Google to browse, upload, edit, and organize your Google Drive files directly inside Nexus File Manager.'}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {firebaseUser && hasDriveToken ? (
+            <>
+              <button
+                type="button"
+                onClick={onOpenGoogleDrive}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+              >
+                <FolderOpen className="w-4 h-4" />
+                Browse Google Drive
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await signOutUser();
+                  onNotify('Signed out of Google Drive & Firebase', 'info');
+                }}
+                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+              >
+                Sign Out
+              </button>
+            </>
+          ) : (
+            <GoogleSignInButton
+              compact
+              loading={isLoggingIn}
+              label={firebaseUser ? 'Reconnect Google Drive' : 'Sign in with Google'}
+              onClick={async () => {
+                const res = await signInWithGoogle();
+                if (res) {
+                  onNotify(`Connected Google Drive as ${res.user.email || res.user.displayName}`, 'success');
+                  onOpenGoogleDrive();
+                }
+              }}
+            />
+          )}
+        </div>
+      </section>
+
       {/* Configured Accounts */}
       <section className="space-y-3">
         <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-          Configured Accounts ({accounts.length})
+          Other Remote Accounts ({accounts.length})
         </h2>
         {accounts.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161d2d] p-8 text-center space-y-3">
@@ -533,13 +618,17 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (p.providerId === 'cloud_gdrive') {
+                    onOpenGoogleDrive();
+                    return;
+                  }
                   setSelectedProvider(p.providerId);
                   setDisplayName(p.name);
                   setAddModalOpen(true);
                 }}
                 className="self-start text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
               >
-                Configure {p.name}
+                {p.providerId === 'cloud_gdrive' ? 'Open Google Drive' : `Configure ${p.name}`}
               </button>
             </div>
           ))}

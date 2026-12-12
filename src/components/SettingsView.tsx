@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   DatabaseBackup,
   FolderX,
   Layers,
+  LogOut,
   Moon,
   Plus,
   RotateCcw,
@@ -12,6 +16,7 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
+import { useFirebase } from '../context/FirebaseContext';
 import { api } from '../lib/api';
 import {
   AVAILABLE_HANDLERS,
@@ -20,7 +25,8 @@ import {
   normalizeExtension,
   resolveEffectiveMimeType,
 } from '../lib/appAssociationEngine';
-import { formatBytes, formatDateTime } from '../lib/format';
+import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import type {
   AppAssociationMode,
   AppAssociationRecord,
@@ -35,18 +41,35 @@ interface SettingsViewProps {
   onUpdatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
   associations: AppAssociationRecord[];
   onRefreshAssociations: () => Promise<void>;
+  onOpenGoogleDriveFolder?: (folderId: string, folderName: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type SettingsTab = 'general' | 'app_associations' | 'backup' | 'root_security';
+type SettingsTab = 'general' | 'cloud_sync' | 'app_associations' | 'backup' | 'root_security';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   preferences,
   onUpdatePreferences,
   associations,
   onRefreshAssociations,
+  onOpenGoogleDriveFolder,
   onNotify,
 }) => {
+  const {
+    user: firebaseUser,
+    hasDriveToken,
+    isLoggingIn,
+    cloudProfile,
+    cloudBookmarks,
+    driveFavorites,
+    cloudActivity,
+    syncingCloud,
+    lastSyncedAt,
+    signInWithGoogle,
+    signOutUser,
+    syncPreferencesToCloud,
+    removeCloudBookmark,
+  } = useFirebase();
   const [tab, setTab] = useState<SettingsTab>('general');
 
   // App Association form state
@@ -181,6 +204,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {(
           [
             { id: 'general', label: 'General & Theme', icon: SlidersHorizontal },
+            { id: 'cloud_sync', label: 'Firebase Sync', icon: Cloud },
             { id: 'app_associations', label: 'App Associations', icon: Layers },
             { id: 'backup', label: 'Backup & Restore', icon: DatabaseBackup },
             { id: 'root_security', label: 'Root & Exclusions', icon: ShieldAlert },
@@ -334,6 +358,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </select>
           </div>
         </section>
+      )}
+
+      {/* TAB 2: FIREBASE CLOUD SYNC */}
+      {tab === 'cloud_sync' && (
+        <div className="space-y-5">
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                  Firebase Account &amp; Cloud Sync
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Sync your Nexus preferences, Google Drive bookmarks, pinned file notes, and
+                  activity privately in Firebase Firestore.
+                </p>
+              </div>
+              {firebaseUser ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await signOutUser();
+                    onNotify('Signed out of Firebase', 'info');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign Out
+                </button>
+              ) : (
+                <GoogleSignInButton
+                  compact
+                  loading={isLoggingIn}
+                  onClick={async () => {
+                    const res = await signInWithGoogle();
+                    if (res) {
+                      onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                    }
+                  }}
+                />
+              )}
+            </div>
+
+            {firebaseUser ? (
+              <div className="space-y-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      {firebaseUser.displayName || 'Google Account'} ({firebaseUser.email})
+                    </div>
+                    <div className="text-slate-500 dark:text-slate-400 mt-0.5">
+                      Google Drive session: {hasDriveToken ? 'Active' : 'Reconnect required'} ·{' '}
+                      {driveFavorites.length} pinned Drive item(s) · {cloudBookmarks.length}{' '}
+                      bookmark(s)
+                      {lastSyncedAt ? ` · Last checked ${formatRelativeTime(lastSyncedAt)}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={syncingCloud}
+                      onClick={async () => {
+                        try {
+                          await syncPreferencesToCloud(preferences);
+                          onNotify('Saved preferences to Firebase Firestore', 'success');
+                        } catch (err) {
+                          onNotify((err as Error).message, 'error');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      <CloudUpload className="w-3.5 h-3.5" />
+                      Save Preferences to Cloud
+                    </button>
+                    {cloudProfile && (
+                      <button
+                        type="button"
+                        disabled={syncingCloud}
+                        onClick={async () => {
+                          await onUpdatePreferences({
+                            theme: cloudProfile.theme,
+                            showHiddenFiles: cloudProfile.showHiddenFiles,
+                            defaultOrderingMode: cloudProfile.defaultOrderingMode,
+                            defaultViewMode: cloudProfile.defaultViewMode,
+                            gridColumns: cloudProfile.gridColumns,
+                            recycleBinRetentionDays: cloudProfile.recycleBinRetentionDays,
+                            confirmBeforeDelete: cloudProfile.confirmBeforeDelete,
+                          });
+                          onNotify('Applied preferences from Firebase Firestore', 'success');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <CloudDownload className="w-3.5 h-3.5" />
+                        Load from Cloud
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
+                Sign in with Google above to enable cross-device Firestore sync for preferences,
+                Google Drive bookmarks, pinned notes, and cloud activity.
+              </p>
+            )}
+          </section>
+
+          {firebaseUser && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Cloud Bookmarks ({cloudBookmarks.length})
+                </div>
+                {cloudBookmarks.length === 0 ? (
+                  <div className="p-6 text-xs text-slate-500">No cloud bookmarks saved yet.</div>
+                ) : (
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {cloudBookmarks.map((bm) => (
+                      <li key={bm.id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (bm.providerId === 'cloud_gdrive' && bm.driveFolderId && onOpenGoogleDriveFolder) {
+                              onOpenGoogleDriveFolder(bm.driveFolderId, bm.label);
+                            }
+                          }}
+                          className="text-left min-w-0 flex-1 hover:text-blue-600 dark:hover:text-blue-400"
+                        >
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {bm.label}
+                          </div>
+                          <div className="text-slate-500 font-mono truncate">{bm.targetPath}</div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void removeCloudBookmark(bm.id)}
+                          aria-label={`Remove cloud bookmark ${bm.label}`}
+                          className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Recent Firebase Activity ({cloudActivity.length})
+                </div>
+                {cloudActivity.length === 0 ? (
+                  <div className="p-6 text-xs text-slate-500">No cloud activity logged yet.</div>
+                ) : (
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {cloudActivity.slice(0, 8).map((act) => (
+                      <li key={act.id} className="px-5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-800 dark:text-slate-200 truncate">
+                          <span className="font-mono text-[11px] text-blue-600 dark:text-blue-400 mr-1.5">
+                            {act.action.replace(/_/g, ' ')}
+                          </span>
+                          {act.targetName}
+                        </span>
+                        <span className="text-slate-400 shrink-0 tabular-nums">
+                          {formatRelativeTime(act.createdAtMs)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          )}
+        </div>
       )}
 
       {/* TAB 2: APP ASSOCIATIONS (Spec §46) */}

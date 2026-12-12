@@ -10,6 +10,7 @@ import {
   GitCompare,
   HardDrive,
   Home,
+  LogOut,
   Menu,
   Moon,
   PieChart,
@@ -21,6 +22,7 @@ import {
   Usb,
   X,
 } from 'lucide-react';
+import { useFirebase } from './context/FirebaseContext';
 import { api, type OverviewResponse } from './lib/api';
 import {
   buildFileTypeKey,
@@ -56,6 +58,8 @@ import {
 import { OpenWithModal } from './components/OpenWithModal';
 import { PropertiesModal } from './components/PropertiesModal';
 import { CloudStorageView } from './components/CloudStorageView';
+import { GoogleDriveView } from './components/GoogleDriveView';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { SettingsView } from './components/SettingsView';
 
 const DEFAULT_PREFS: UserPreferences = {
@@ -77,8 +81,16 @@ interface Toast {
 }
 
 export const App: React.FC = () => {
+  const {
+    user: firebaseUser,
+    hasDriveToken,
+    isLoggingIn,
+    signInWithGoogle,
+    signOutUser,
+  } = useFirebase();
   const [section, setSection] = useState<NavSection>('home');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [driveTarget, setDriveTarget] = useState<{ folderId?: string; folderName?: string }>({});
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
@@ -361,6 +373,7 @@ export const App: React.FC = () => {
       items: [
         { id: 'home', label: 'Home', icon: Home },
         { id: 'internal', label: 'Internal Storage', icon: HardDrive },
+        { id: 'google_drive', label: 'Google Drive', icon: Cloud },
         { id: 'dual_pane', label: 'Dual-Pane', icon: Columns2 },
         { id: 'sdcard', label: 'SD Card', icon: MemoryStick },
         { id: 'usb', label: 'USB OTG', icon: Usb },
@@ -463,6 +476,60 @@ export const App: React.FC = () => {
           </div>
         ))}
       </nav>
+
+      {/* Firebase / Google Account Footer */}
+      <div className="p-3 border-t border-slate-200 dark:border-slate-800/80">
+        {firebaseUser ? (
+          <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {firebaseUser.photoURL ? (
+                <img
+                  src={firebaseUser.photoURL}
+                  alt={firebaseUser.displayName || 'User avatar'}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full shrink-0 object-cover"
+                />
+              ) : (
+                <span className="w-8 h-8 rounded-full bg-blue-600 text-white text-xs font-bold inline-flex items-center justify-center shrink-0">
+                  {(firebaseUser.displayName || firebaseUser.email || 'U').slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {firebaseUser.displayName || 'Google User'}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {hasDriveToken ? 'Drive & Firebase active' : firebaseUser.email || 'Firebase signed in'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await signOutUser();
+                notify('Signed out of Google & Firebase', 'info');
+              }}
+              aria-label="Sign out of Google account"
+              title="Sign out"
+              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-200/60 dark:hover:bg-slate-800 shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        ) : (
+          <GoogleSignInButton
+            compact
+            loading={isLoggingIn}
+            onClick={async () => {
+              const res = await signInWithGoogle();
+              if (res) {
+                notify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+              }
+            }}
+            className="w-full"
+          />
+        )}
+      </div>
     </div>
   );
 
@@ -608,9 +675,22 @@ export const App: React.FC = () => {
             />
           )}
 
+          {section === 'google_drive' && (
+            <GoogleDriveView
+              initialFolderId={driveTarget.folderId}
+              initialFolderName={driveTarget.folderName}
+              onNotify={notify}
+              onLocalFilesChanged={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
+            />
+          )}
+
           {section === 'cloud' && (
             <CloudStorageView
               onBrowseAccount={(pid, aid, label) => openCloudAccountBrowser(pid, aid, label)}
+              onOpenGoogleDrive={() => navigateTo('google_drive')}
               onNotify={notify}
               onAccountsChanged={refreshOverview}
             />
@@ -686,6 +766,10 @@ export const App: React.FC = () => {
               onUpdatePreferences={handleUpdatePreferences}
               associations={associations}
               onRefreshAssociations={refreshAssociations}
+              onOpenGoogleDriveFolder={(folderId, folderName) => {
+                setDriveTarget({ folderId, folderName });
+                navigateTo('google_drive');
+              }}
               onNotify={notify}
             />
           )}
