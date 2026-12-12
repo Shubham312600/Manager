@@ -211,6 +211,35 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
     return `<!doctype html><html><body style="font-family:system-ui,sans-serif;padding:20px;line-height:1.6;color:#0f172a">${html}</body></html>`;
   };
 
+  if (kind === 'image') {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${item.name} image studio`}
+        className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-0 sm:p-3"
+      >
+        <div
+          className={`flex flex-col bg-[#070614] border border-indigo-400/20 shadow-2xl overflow-hidden transition-all ${
+            fullScreen
+              ? 'w-full h-full rounded-none'
+              : 'w-full h-full sm:max-w-5xl sm:h-[94vh] sm:rounded-3xl'
+          }`}
+        >
+          <ImageStudioEditor
+            item={item}
+            fullScreen={fullScreen}
+            onToggleFullScreen={() => setFullScreen((f) => !f)}
+            onClose={onClose}
+            onOpenWith={onOpenWith}
+            onSaved={onSaved}
+            onNotify={onNotify}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       role="dialog"
@@ -432,10 +461,6 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
 
           {kind === 'presentation' && (
             <PresentationStudioEditor item={item} onSaved={onSaved} onNotify={onNotify} />
-          )}
-
-          {kind === 'image' && (
-            <ImageStudioEditor item={item} onSaved={onSaved} onNotify={onNotify} />
           )}
 
           {kind === 'pdf' && (

@@ -634,7 +634,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Add or Update File-Type Preference
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Assign independent preferences per file type inside Nexus File Manager. Does not
+                Assign independent preferences per file type inside ZManager. Does not
                 alter OS system-wide defaults.
               </p>
             </div>

@@ -283,7 +283,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </h2>
               <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
                 Android hides photos, videos, downloads, and APKs until you enable &ldquo;Allow
-                access to manage all files&rdquo; for Nexus File Manager.
+                access to manage all files&rdquo; for ZManager.
               </p>
             </div>
           </div>
@@ -301,13 +301,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
       {/* Desktop Hero Header Bar */}
       <div className="hidden lg:flex items-center justify-between gap-4">
-        <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Nexus File Manager
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Manage · Organize · Access
-          </p>
+        <div className="flex items-center gap-3.5">
+          <img
+            src="/zmanager-icon-192.png"
+            alt="ZManager"
+            className="w-11 h-11 rounded-2xl object-cover shadow-md shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
+          />
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              ZManager
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+              Manage · Organize · Access
+            </p>
+          </div>
         </div>
         <div className="flex items-center gap-2.5">
           <button

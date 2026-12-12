@@ -85,11 +85,24 @@ test('package.json includes Capacitor v7 Android dependencies and APK build scri
   }
 });
 
-test('capacitor.config.ts defines Android app metadata and webDir', () => {
+test('capacitor.config.ts defines Android app metadata, ZManager branding, and webDir', () => {
   const config = readFile('capacitor.config.ts');
   assert.match(config, /appId:\s*'com\.nexus\.filemanager'/);
-  assert.match(config, /appName:\s*'Nexus File Manager'/);
+  assert.match(config, /appName:\s*'ZManager'/);
   assert.match(config, /webDir:\s*'dist'/);
+
+  const stringsXml = readFile('android/app/src/main/res/values/strings.xml');
+  assert.match(stringsXml, /<string name="app_name">ZManager<\/string>/);
+  assert.match(stringsXml, /<string name="title_activity_main">ZManager<\/string>/);
+
+  const bgXml = readFile('android/app/src/main/res/values/ic_launcher_background.xml');
+  assert.match(bgXml, /#090318/);
+
+  assert.ok(fs.existsSync(path.join(ROOT, 'public/zmanager-icon.png')), 'ZManager web icon must exist');
+  assert.ok(
+    fs.existsSync(path.join(ROOT, 'android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png')),
+    'Android adaptive foreground launcher icon must exist'
+  );
 });
 
 test('Android Gradle project, FileProvider paths, and manifest are configured for signed APK builds', () => {

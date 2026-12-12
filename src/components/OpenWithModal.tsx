@@ -138,7 +138,7 @@ export const OpenWithModal: React.FC<OpenWithModalProps> = ({
           )}
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-2">
-            Saved preferences apply inside Nexus File Manager only and never modify Android or OS
+            Saved preferences apply inside ZManager only and never modify Android or OS
             system-wide default apps.
           </p>
         </div>

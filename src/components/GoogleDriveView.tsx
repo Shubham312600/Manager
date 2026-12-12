@@ -644,7 +644,7 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
                 <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-xl">
                   {user
                     ? `Signed into Firebase as ${user.email || user.displayName}. Authorize your session to access live Google Drive files (access tokens stay strictly in memory and clear on reload).`
-                    : 'Sign in with Google to browse, search, upload, download, edit, and organize your Google Drive files directly inside Nexus File Manager, with preferences and bookmarks synced via Firebase.'}
+                    : 'Sign in with Google to browse, search, upload, download, edit, and organize your Google Drive files directly inside ZManager, with preferences and bookmarks synced via Firebase.'}
                 </p>
               </div>
             </div>

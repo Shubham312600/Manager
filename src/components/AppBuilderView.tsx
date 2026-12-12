@@ -241,7 +241,7 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
     const filename = `New_${templateId}_${Date.now().toString().slice(-4)}.${ext}`;
     try {
       if (ext === 'docx') {
-        const bytes = await buildDocxBytes(['Document Title', 'Start editing this Word document directly in Nexus Files.']);
+        const bytes = await buildDocxBytes(['Document Title', 'Start editing this Word document directly in ZManager.']);
         await api.saveBinaryContent('local_internal', null, filename, uint8ArrayToBase64(bytes));
       } else if (ext === 'xlsx') {
         const wb = XLSX.utils.book_new();
@@ -302,7 +302,7 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
             dtstart: '20261215T090000Z',
             dtend: '20261215T100000Z',
             location: 'Studio',
-            description: 'Created in Nexus Files',
+            description: 'Created in ZManager',
           })
         );
       } else if (ext === 'vcf') {
@@ -320,9 +320,9 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
           })
         );
       } else if (ext === 'env') {
-        await api.saveTextContent('local_internal', null, filename, 'APP_NAME=NexusApp\nPORT=3000\n');
+        await api.saveTextContent('local_internal', null, filename, 'APP_NAME=ZManagerApp\nPORT=3000\n');
       } else {
-        await api.saveTextContent('local_internal', null, filename, 'def main():\n    print("Hello from Nexus Files")\n\nif __name__ == "__main__":\n    main()\n');
+        await api.saveTextContent('local_internal', null, filename, 'def main():\n    print("Hello from ZManager")\n\nif __name__ == "__main__":\n    main()\n');
       }
 
       onStorageChanged();

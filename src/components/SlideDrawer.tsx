@@ -295,13 +295,15 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
                 className="w-10 h-10 rounded-xl object-cover shrink-0 ring-1 ring-slate-200 dark:ring-slate-700"
               />
             ) : (
-              <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white inline-flex items-center justify-center shadow-sm shrink-0">
-                <Folder className="w-5 h-5 fill-white/25" />
-              </span>
+              <img
+                src="/zmanager-icon-192.png"
+                alt="ZManager"
+                className="w-10 h-10 rounded-xl object-cover shadow-sm shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
+              />
             )}
             <div className="min-w-0">
               <div className="font-display font-bold text-base text-slate-900 dark:text-white truncate">
-                Nexus Files
+                ZManager
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                 {firebaseUser

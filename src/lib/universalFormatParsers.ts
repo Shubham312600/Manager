@@ -803,7 +803,7 @@ export function serializeICalendar(ev: ICalEventData): string {
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Nexus File Manager//EN',
+    'PRODID:-//ZManager//EN',
     'BEGIN:VEVENT',
     `SUMMARY:${ev.summary}`,
     ev.dtstart ? `DTSTART:${ev.dtstart}` : '',
@@ -1270,7 +1270,7 @@ export const STARTER_WEB_APP_FILES: WebProjectFile[] = [
 <body>
   <main class="shell">
     <h1>Quick Notes App</h1>
-    <p class="subtitle">Built and bundled directly inside Nexus Files.</p>
+    <p class="subtitle">Built and bundled directly inside ZManager.</p>
     <form id="note-form" class="row">
       <input id="note-input" type="text" placeholder="Write a note..." required />
       <button type="submit">Add</button>

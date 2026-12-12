@@ -1,6 +1,6 @@
 {
 	"appId": "com.nexus.filemanager",
-	"appName": "Nexus File Manager",
+	"appName": "ZManager",
 	"webDir": "dist",
 	"server": {
 		"androidScheme": "https",

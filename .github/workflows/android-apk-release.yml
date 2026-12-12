@@ -131,7 +131,7 @@ jobs:
               -validity 3650 \
               -storepass "${TEMP_PASS}" \
               -keypass "${TEMP_PASS}" \
-              -dname "CN=Nexus File Manager, OU=Release, O=Nexus, L=Web, S=CA, C=US"
+              -dname "CN=ZManager, OU=Release, O=ZManager, L=Web, S=CA, C=US"
             export ANDROID_KEYSTORE_PATH="${KEYSTORE_PATH}"
             export ANDROID_KEYSTORE_PASSWORD="${TEMP_PASS}"
             export ANDROID_KEY_ALIAS="nexus-release"
@@ -161,9 +161,9 @@ jobs:
             exit 1
           fi
 
-          cp "${RELEASE_APK}" "release-assets/nexus-file-manager-${VER}-release.apk"
+          cp "${RELEASE_APK}" "release-assets/zmanager-${VER}-release.apk"
           if [[ -n "${DEBUG_APK}" ]]; then
-            cp "${DEBUG_APK}" "release-assets/nexus-file-manager-${VER}-debug.apk"
+            cp "${DEBUG_APK}" "release-assets/zmanager-${VER}-debug.apk"
           fi
 
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
@@ -172,7 +172,7 @@ jobs:
       - name: Upload APK build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nexus-file-manager-android-${{ steps.version.outputs.version_name }}
+          name: zmanager-android-${{ steps.version.outputs.version_name }}
           path: release-assets/*
           retention-days: 30
 
@@ -180,7 +180,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag_name }}
-          name: Nexus File Manager ${{ steps.version.outputs.tag_name }}
+          name: ZManager ${{ steps.version.outputs.tag_name }}
           generate_release_notes: true
           prerelease: ${{ inputs.prerelease == true }}
           make_latest: ${{ inputs.prerelease != true && 'true' || 'false' }}
@@ -188,9 +188,9 @@ jobs:
             release-assets/*.apk
             release-assets/SHA256SUMS.txt
           body: |
-            ## Nexus File Manager Android APK (${{ steps.version.outputs.tag_name }})
+            ## ZManager Android APK (${{ steps.version.outputs.tag_name }})
 
-            - **Release APK**: `nexus-file-manager-${{ steps.version.outputs.version_name }}-release.apk`
-            - **Debug APK**: `nexus-file-manager-${{ steps.version.outputs.version_name }}-debug.apk`
+            - **Release APK**: `zmanager-${{ steps.version.outputs.version_name }}-release.apk`
+            - **Debug APK**: `zmanager-${{ steps.version.outputs.version_name }}-debug.apk`
             - **Signing Mode**: `${{ steps.build.outputs.signing_mode }}`
             - **Checksums**: Verified in `SHA256SUMS.txt`

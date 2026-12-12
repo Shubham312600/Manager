@@ -514,12 +514,14 @@ export const App: React.FC = () => {
           onClick={() => navigateTo('home')}
           className="text-left flex items-center gap-2.5 min-w-0"
         >
-          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white inline-flex items-center justify-center shadow-md shadow-blue-500/25 shrink-0">
-            <Folder className="w-5 h-5 fill-white/25" />
-          </span>
+          <img
+            src="/zmanager-icon-192.png"
+            alt="ZManager"
+            className="w-9 h-9 rounded-xl object-cover shadow-md shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
+          />
           <div className="min-w-0">
             <div className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-white truncate">
-              Nexus Files
+              ZManager
             </div>
             <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
               File Manager
@@ -712,12 +714,14 @@ export const App: React.FC = () => {
                 onClick={() => navigateTo('home')}
                 className="flex items-center gap-2.5 min-w-0 text-left"
               >
-                <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white inline-flex items-center justify-center shadow-sm shadow-blue-500/30 shrink-0">
-                  <Folder className="w-4 h-4 fill-white/25" />
-                </span>
+                <img
+                  src="/zmanager-icon-192.png"
+                  alt="ZManager"
+                  className="w-8 h-8 rounded-xl object-cover shadow-sm shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
+                />
                 <div className="min-w-0 leading-tight">
                   <div className="font-display font-bold text-sm text-slate-900 dark:text-white truncate">
-                    Nexus Files
+                    ZManager
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                     Manage · Organize · Access
