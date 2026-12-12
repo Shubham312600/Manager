@@ -54,8 +54,15 @@ test('Android Gradle project, FileProvider paths, and manifest are configured fo
   assert.match(buildGradle, /applicationId\s+"com\.nexus\.filemanager"/);
   assert.match(buildGradle, /ANDROID_VERSION_CODE/);
   assert.match(buildGradle, /ANDROID_VERSION_NAME/);
+  assert.match(buildGradle, /versionCode\s*=\s*resolvedVersionCode/);
+  assert.match(buildGradle, /versionName\s*=\s*resolvedVersionName/);
+  assert.doesNotMatch(
+    buildGradle,
+    /versionCode\s+\(/,
+    'versionCode must not use Groovy method-call parens with chained .toInteger() which evaluates to null'
+  );
   assert.match(buildGradle, /signingConfigs\s*\{/);
-  assert.match(buildGradle, /signingConfigs\.findByName\("release"\)/);
+  assert.match(buildGradle, /if\s*\(hasReleaseKeystore\)/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PATH/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PASSWORD/);
   assert.match(buildGradle, /ANDROID_KEY_ALIAS/);
