@@ -23,7 +23,6 @@ import {
   Trash2,
   Usb,
   Wrench,
-  X,
 } from 'lucide-react';
 import { useFirebase } from './context/FirebaseContext';
 import { api, type OverviewResponse } from './lib/api';
@@ -45,7 +44,6 @@ import type {
 } from './types/fileManager';
 import { HomeView } from './components/HomeView';
 import { FileBrowserPane, type ClipboardState } from './components/FileBrowserPane';
-import { DualPaneView } from './components/DualPaneView';
 import { BuiltInViewersModal, type ViewerKind } from './components/BuiltInViewersModal';
 import { ArchiveExplorerModal, CompressArchiveModal } from './components/ArchiveTools';
 import {
@@ -68,6 +66,8 @@ import { SettingsView } from './components/SettingsView';
 import { ToolsHubView } from './components/ToolsHubView';
 import { ArchivesView } from './components/ArchivesView';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { SlideDrawer } from './components/SlideDrawer';
+import { DualPaneMTView } from './components/DualPaneMTView';
 
 const DEFAULT_PREFS: UserPreferences = {
   theme: 'dark',
@@ -626,33 +626,30 @@ export const App: React.FC = () => {
         {renderSidebarNav()}
       </aside>
 
-      {/* Mobile Slide-Out Drawer */}
-      {mobileDrawerOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-72 max-w-[84vw] bg-white dark:bg-[#0d1324] h-full shadow-2xl border-r border-slate-200 dark:border-slate-800 relative pt-safe pb-safe">
-            <button
-              type="button"
-              onClick={() => setMobileDrawerOpen(false)}
-              aria-label="Close navigation menu"
-              className="absolute top-3.5 right-3 p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            {renderSidebarNav()}
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss menu backdrop"
-            onClick={() => setMobileDrawerOpen(false)}
-            className="flex-1 bg-black/55 backdrop-blur-xs"
-          />
-        </div>
-      )}
+      {/* Touch-Slidable Left-to-Right Navigation Drawer (No VIP / No Premium) */}
+      <SlideDrawer
+        open={mobileDrawerOpen}
+        onOpenChange={setMobileDrawerOpen}
+        section={section}
+        overview={overview}
+        preferences={preferences}
+        onNavigate={navigateTo}
+        onToggleTheme={() =>
+          handleUpdatePreferences({
+            theme: preferences.theme === 'dark' ? 'light' : 'dark',
+          })
+        }
+        onNotify={notify}
+      />
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* Compact Mobile Top Header (Safe-Area Aware) */}
-        <header className="lg:hidden sticky top-0 z-30 pt-safe border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0b1120]/95 backdrop-blur-md">
+        {/* Compact Mobile Top Header (Hidden on MT Dual-Pane page which provides its own path/stats header) */}
+        {!(
+          (section === 'internal' && browserTarget.providerId === 'local_internal') ||
+          section === 'dual_pane'
+        ) && (
+          <header className="lg:hidden sticky top-0 z-30 pt-safe border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0b1120]/95 backdrop-blur-md">
           <div className="h-14 px-3 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <button
@@ -705,9 +702,17 @@ export const App: React.FC = () => {
             </div>
           </div>
         </header>
+        )}
 
         {/* Active Screen Viewport */}
-        <main className="flex-1 min-w-0 pb-22 lg:pb-6">
+        <main
+          className={`flex-1 min-w-0 ${
+            (section === 'internal' && browserTarget.providerId === 'local_internal') ||
+            section === 'dual_pane'
+              ? 'pb-16 lg:pb-0'
+              : 'pb-22 lg:pb-6'
+          }`}
+        >
           {section === 'home' && (
             <HomeView
               overview={overview}
@@ -721,7 +726,33 @@ export const App: React.FC = () => {
             />
           )}
 
-          {section === 'internal' && (
+          {((section === 'internal' && browserTarget.providerId === 'local_internal') ||
+            section === 'dual_pane') && (
+            <DualPaneMTView
+              initialPath={browserTarget.path}
+              initialCategoryFilter={browserTarget.categoryFilter}
+              overview={overview}
+              refreshSignal={browserRefreshTick}
+              onOpenDrawer={() => setMobileDrawerOpen(true)}
+              onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+              onOpenSettings={() => navigateTo('settings')}
+              onOpenFile={handleOpenFile}
+              onOpenWithFile={(item) => setOpenWithTarget({ item })}
+              onInspectArchive={(item) => setActiveArchiveItem(item)}
+              onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
+                setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
+              }
+              onOpenProperties={(item) => setPropertiesItem(item)}
+              onCompareFiles={handleCompareFiles}
+              onNotify={notify}
+              onStorageMutated={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
+            />
+          )}
+
+          {section === 'internal' && browserTarget.providerId !== 'local_internal' && (
             <div className="p-4 lg:p-6 h-[calc(100vh-4rem)] lg:h-screen max-w-[1440px] mx-auto">
               <FileBrowserPane
                 paneId="main"
@@ -744,23 +775,6 @@ export const App: React.FC = () => {
                 refreshSignal={browserRefreshTick}
               />
             </div>
-          )}
-
-          {section === 'dual_pane' && (
-            <DualPaneView
-              cloudAccounts={overview?.cloudAccounts || []}
-              clipboard={clipboard}
-              onSetClipboard={setClipboard}
-              onOpenFile={handleOpenFile}
-              onOpenWithFile={(item) => setOpenWithTarget({ item })}
-              onInspectArchive={(item) => setActiveArchiveItem(item)}
-              onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
-                setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
-              }
-              onOpenProperties={(item) => setPropertiesItem(item)}
-              onCompareFiles={handleCompareFiles}
-              onNotify={notify}
-            />
           )}
 
           {section === 'sdcard' && (

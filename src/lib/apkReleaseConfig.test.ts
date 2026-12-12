@@ -124,13 +124,13 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.1.2 and Android Google Sign-In & edge-to-edge insets are configured', () => {
+test('Version bumped to 1.2.0 and Android Google Sign-In, slidable drawer, and dual-pane 2nd page are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.1.2');
+  assert.equal(pkg.version, '1.2.0');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.1\.2"/);
-  assert.match(buildGradle, /:\s*4\b/);
+  assert.match(buildGradle, /:\s*"1\.2\.0"/);
+  assert.match(buildGradle, /:\s*5\b/);
 
   const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
   assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
@@ -165,6 +165,15 @@ test('Version bumped to 1.1.2 and Android Google Sign-In & edge-to-edge insets a
 
   const cloudViewCode = readFile('src/components/CloudStorageView.tsx');
   assert.doesNotMatch(cloudViewCode, /VITE_API_BASE_URL/, 'Cloud view must not show backend proxy error modal');
+
+  const drawerCode = readFile('src/components/SlideDrawer.tsx');
+  assert.match(drawerCode, /touchstart/);
+  assert.match(drawerCode, /touchmove/);
+  assert.doesNotMatch(drawerCode, /Purchase VIP|VIP|Premium/i, 'Drawer must not contain any VIP/Premium system');
+
+  const dualPaneCode = readFile('src/components/DualPaneMTView.tsx');
+  assert.match(dualPaneCode, /grid-cols-2/);
+  assert.match(dualPaneCode, /Swap windows/);
 });
 
 
