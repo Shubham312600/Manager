@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type {
   AppAssociationMode,
   AppAssociationRecord,
@@ -23,25 +24,59 @@ import type {
   SyncPair,
   UserPreferences,
 } from '../types/fileManager';
+import { standaloneApi } from './standaloneStorage';
 
 const API_BASE_URL = (
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ||
   ''
 ).replace(/\/+$/, '');
 
-function resolveApiUrl(url: string): string {
+let standaloneFallbackActive = Capacitor.isNativePlatform() && !API_BASE_URL;
+
+export class BackendUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackendUnavailableError';
+  }
+}
+
+export function isStandaloneMode(): boolean {
+  return standaloneFallbackActive;
+}
+
+export function resolveApiUrl(url: string): string {
   if (!API_BASE_URL || /^https?:\/\//i.test(url)) return url;
   return `${API_BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(resolveApiUrl(url), {
-    headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
-    ...options,
-  });
-  const data = await res.json().catch(() => ({}));
+export async function parseJsonResponse<T>(res: Response): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.toLowerCase().includes('application/json');
+
+  if (!isJson) {
+    if (!API_BASE_URL) {
+      standaloneFallbackActive = true;
+      throw new BackendUnavailableError(
+        `Expected JSON API response but received "${contentType || 'unknown'}" (HTTP ${res.status})`
+      );
+    }
+    throw new Error(`Unexpected non-JSON response (${res.status})`);
+  }
+
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    if (!API_BASE_URL) {
+      standaloneFallbackActive = true;
+      throw new BackendUnavailableError('Invalid JSON response from local origin');
+    }
+    throw new Error(`Invalid JSON response (${res.status})`);
+  }
+
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`) as Error & {
+    const payload = (data && typeof data === 'object' ? data : {}) as { error?: string };
+    const err = new Error(payload.error || `Request failed (${res.status})`) as Error & {
       status?: number;
       payload?: unknown;
     };
@@ -49,7 +84,41 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     err.payload = data;
     throw err;
   }
+
   return data as T;
+}
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(url), {
+      headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+      ...options,
+    });
+  } catch (networkErr) {
+    if (!API_BASE_URL) {
+      standaloneFallbackActive = true;
+      throw new BackendUnavailableError(
+        networkErr instanceof Error ? networkErr.message : 'Backend unreachable'
+      );
+    }
+    throw networkErr;
+  }
+  return parseJsonResponse<T>(res);
+}
+
+async function withFallback<T>(remote: () => Promise<T>, local: () => Promise<T>): Promise<T> {
+  if (standaloneFallbackActive) {
+    return local();
+  }
+  try {
+    return await remote();
+  } catch (err) {
+    if (err instanceof BackendUnavailableError) {
+      return local();
+    }
+    throw err;
+  }
 }
 
 export interface OverviewResponse {
@@ -85,8 +154,17 @@ export interface CloudProviderCatalogItem {
 }
 
 export const api = {
-  getOverview: () => request<OverviewResponse>('/api/overview'),
-  getLocations: () => request<{ locations: StorageLocation[] }>('/api/locations'),
+  getOverview: () =>
+    withFallback(
+      () => request<OverviewResponse>('/api/overview'),
+      () => standaloneApi.getOverview()
+    ),
+
+  getLocations: () =>
+    withFallback(
+      () => request<{ locations: StorageLocation[] }>('/api/locations'),
+      () => standaloneApi.getLocations()
+    ),
 
   listDirectory: (
     providerId: StorageProviderId,
@@ -97,7 +175,10 @@ export const api = {
     const params = new URLSearchParams({ providerId, path: dirPath });
     if (accountId) params.set('accountId', accountId);
     if (showHidden !== undefined) params.set('showHidden', String(showHidden));
-    return request<DirectoryResponse>(`/api/files?${params.toString()}`);
+    return withFallback(
+      () => request<DirectoryResponse>(`/api/files?${params.toString()}`),
+      () => standaloneApi.listDirectory(providerId, accountId, dirPath, showHidden)
+    );
   },
 
   createFolder: (
@@ -106,10 +187,14 @@ export const api = {
     parentPath: string,
     name: string
   ) =>
-    request<{ path: string }>('/api/files/folder', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, parentPath, name }),
-    }),
+    withFallback(
+      () =>
+        request<{ path: string }>('/api/files/folder', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, parentPath, name }),
+        }),
+      () => standaloneApi.createFolder(providerId, accountId, parentPath, name)
+    ),
 
   createFile: (
     providerId: StorageProviderId,
@@ -118,10 +203,14 @@ export const api = {
     name: string,
     content = ''
   ) =>
-    request<{ path: string }>('/api/files/file', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, parentPath, name, content }),
-    }),
+    withFallback(
+      () =>
+        request<{ path: string }>('/api/files/file', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, parentPath, name, content }),
+        }),
+      () => standaloneApi.createFile(providerId, accountId, parentPath, name, content)
+    ),
 
   uploadFiles: (
     providerId: StorageProviderId,
@@ -134,7 +223,10 @@ export const api = {
     if (accountId) fd.append('accountId', accountId);
     fd.append('parentPath', parentPath);
     Array.from(files).forEach((f) => fd.append('files', f));
-    return request<{ uploaded: string[] }>('/api/files/upload', { method: 'POST', body: fd });
+    return withFallback(
+      () => request<{ uploaded: string[] }>('/api/files/upload', { method: 'POST', body: fd }),
+      () => standaloneApi.uploadFiles(providerId, accountId, parentPath, files)
+    );
   },
 
   renameItem: (
@@ -143,10 +235,14 @@ export const api = {
     itemPath: string,
     newName: string
   ) =>
-    request<{ path: string }>('/api/files/rename', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, itemPath, newName }),
-    }),
+    withFallback(
+      () =>
+        request<{ path: string }>('/api/files/rename', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, itemPath, newName }),
+        }),
+      () => standaloneApi.renameItem(providerId, accountId, itemPath, newName)
+    ),
 
   transferItems: (payload: {
     action: 'copy' | 'move';
@@ -158,10 +254,14 @@ export const api = {
     destDir: string;
     conflictPolicy: 'replace' | 'skip' | 'rename' | 'fail';
   }) =>
-    request<{ processed: string[]; skipped: string[] }>('/api/files/transfer', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ processed: string[]; skipped: string[] }>('/api/files/transfer', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.transferItems(payload)
+    ),
 
   deleteItems: (
     providerId: StorageProviderId,
@@ -169,24 +269,32 @@ export const api = {
     paths: string[],
     permanent = false
   ) =>
-    request<{ deletedCount: number; recycledCount: number }>('/api/files/delete', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, paths, permanent }),
-    }),
+    withFallback(
+      () =>
+        request<{ deletedCount: number; recycledCount: number }>('/api/files/delete', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, paths, permanent }),
+        }),
+      () => standaloneApi.deleteItems(providerId, accountId, paths, permanent)
+    ),
 
   readTextContent: (providerId: StorageProviderId, accountId: string | null, itemPath: string) => {
     const params = new URLSearchParams({ providerId, path: itemPath });
     if (accountId) params.set('accountId', accountId);
-    return request<{
-      path: string;
-      name: string;
-      size: number;
-      modifiedAt: number;
-      encoding: string;
-      lineEnding: string;
-      readOnly: boolean;
-      content: string;
-    }>(`/api/files/content?${params.toString()}`);
+    return withFallback(
+      () =>
+        request<{
+          path: string;
+          name: string;
+          size: number;
+          modifiedAt: number;
+          encoding: string;
+          lineEnding: string;
+          readOnly: boolean;
+          content: string;
+        }>(`/api/files/content?${params.toString()}`),
+      () => standaloneApi.readTextContent(providerId, accountId, itemPath)
+    );
   },
 
   saveTextContent: (
@@ -195,10 +303,14 @@ export const api = {
     itemPath: string,
     content: string
   ) =>
-    request<{ path: string; size: number; modifiedAt: number }>('/api/files/content', {
-      method: 'PUT',
-      body: JSON.stringify({ providerId, accountId, itemPath, content }),
-    }),
+    withFallback(
+      () =>
+        request<{ path: string; size: number; modifiedAt: number }>('/api/files/content', {
+          method: 'PUT',
+          body: JSON.stringify({ providerId, accountId, itemPath, content }),
+        }),
+      () => standaloneApi.saveTextContent(providerId, accountId, itemPath, content)
+    ),
 
   getRawFileUrl: (
     providerId: StorageProviderId,
@@ -215,18 +327,22 @@ export const api = {
   getProperties: (providerId: StorageProviderId, accountId: string | null, itemPath: string) => {
     const params = new URLSearchParams({ providerId, path: itemPath });
     if (accountId) params.set('accountId', accountId);
-    return request<{
-      name: string;
-      path: string;
-      storageProviderId: StorageProviderId;
-      isDirectory: boolean;
-      size: number;
-      modifiedAt: number;
-      createdAt: number;
-      mimeType: string;
-      sha256: string | null;
-      permissions: string;
-    }>(`/api/files/properties?${params.toString()}`);
+    return withFallback(
+      () =>
+        request<{
+          name: string;
+          path: string;
+          storageProviderId: StorageProviderId;
+          isDirectory: boolean;
+          size: number;
+          modifiedAt: number;
+          createdAt: number;
+          mimeType: string;
+          sha256: string | null;
+          permissions: string;
+        }>(`/api/files/properties?${params.toString()}`),
+      () => standaloneApi.getProperties(providerId, accountId, itemPath)
+    );
   },
 
   search: (params: {
@@ -245,7 +361,10 @@ export const api = {
     if (params.accountId) sp.set('accountId', params.accountId);
     if (params.category) sp.set('category', params.category);
     if (params.showHidden) sp.set('showHidden', 'true');
-    return request<{ results: StorageItem[] }>(`/api/search?${sp.toString()}`);
+    return withFallback(
+      () => request<{ results: StorageItem[] }>(`/api/search?${sp.toString()}`),
+      () => standaloneApi.search(params)
+    );
   },
 
   saveManualOrder: (
@@ -254,10 +373,14 @@ export const api = {
     parentFolderId: string,
     orderedItems: Array<{ childItemId: string; orderIndex: number; groupId?: string | null }>
   ) =>
-    request<{ ok: boolean }>('/api/manual-order', {
-      method: 'PUT',
-      body: JSON.stringify({ providerId, accountId, parentFolderId, orderedItems }),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>('/api/manual-order', {
+          method: 'PUT',
+          body: JSON.stringify({ providerId, accountId, parentFolderId, orderedItems }),
+        }),
+      () => standaloneApi.saveManualOrder(providerId, accountId, parentFolderId, orderedItems)
+    ),
 
   saveFolderConfig: (
     providerId: StorageProviderId,
@@ -265,10 +388,14 @@ export const api = {
     parentFolderId: string,
     config: FolderViewConfig
   ) =>
-    request<{ ok: boolean }>('/api/folder-config', {
-      method: 'PUT',
-      body: JSON.stringify({ providerId, accountId, parentFolderId, config }),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>('/api/folder-config', {
+          method: 'PUT',
+          body: JSON.stringify({ providerId, accountId, parentFolderId, config }),
+        }),
+      () => standaloneApi.saveFolderConfig(providerId, accountId, parentFolderId, config)
+    ),
 
   createCustomGroup: (
     providerId: StorageProviderId,
@@ -277,13 +404,20 @@ export const api = {
     name: string,
     color: string
   ) =>
-    request<{ group: CustomGroup }>('/api/custom-groups', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, parentFolderId, name, color }),
-    }),
+    withFallback(
+      () =>
+        request<{ group: CustomGroup }>('/api/custom-groups', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, parentFolderId, name, color }),
+        }),
+      () => standaloneApi.createCustomGroup(providerId, accountId, parentFolderId, name, color)
+    ),
 
   deleteCustomGroup: (id: string) =>
-    request<{ ok: boolean }>(`/api/custom-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    withFallback(
+      () => request<{ ok: boolean }>(`/api/custom-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      () => standaloneApi.deleteCustomGroup(id)
+    ),
 
   assignItemToGroup: (
     providerId: StorageProviderId,
@@ -292,21 +426,29 @@ export const api = {
     childItemId: string,
     groupId: string | null
   ) =>
-    request<{ ok: boolean }>('/api/custom-groups/assign', {
-      method: 'PUT',
-      body: JSON.stringify({ providerId, accountId, parentFolderId, childItemId, groupId }),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>('/api/custom-groups/assign', {
+          method: 'PUT',
+          body: JSON.stringify({ providerId, accountId, parentFolderId, childItemId, groupId }),
+        }),
+      () => standaloneApi.assignItemToGroup(providerId, accountId, parentFolderId, childItemId, groupId)
+    ),
 
   // Archives
   listArchive: (providerId: StorageProviderId, accountId: string | null, archivePath: string) => {
     const params = new URLSearchParams({ providerId, path: archivePath });
     if (accountId) params.set('accountId', accountId);
-    return request<{
-      format: string;
-      entries: ArchiveEntry[];
-      totalUncompressedBytes: number;
-      supportsModification: boolean;
-    }>(`/api/archives/list?${params.toString()}`);
+    return withFallback(
+      () =>
+        request<{
+          format: string;
+          entries: ArchiveEntry[];
+          totalUncompressedBytes: number;
+          supportsModification: boolean;
+        }>(`/api/archives/list?${params.toString()}`),
+      () => standaloneApi.listArchive(providerId, accountId, archivePath)
+    );
   },
 
   createArchive: (payload: {
@@ -317,10 +459,14 @@ export const api = {
     archiveName: string;
     format: 'zip' | 'tar' | 'tar.gz';
   }) =>
-    request<{ path: string; sizeBytes: number; entryCount: number }>('/api/archives/create', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ path: string; sizeBytes: number; entryCount: number }>('/api/archives/create', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.createArchive(payload)
+    ),
 
   extractArchive: (payload: {
     providerId: StorageProviderId;
@@ -329,18 +475,26 @@ export const api = {
     destDir: string;
     selectedEntries?: string[];
   }) =>
-    request<{ extractedCount: number; extractedBytes: number }>('/api/archives/extract', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ extractedCount: number; extractedBytes: number }>('/api/archives/extract', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.extractArchive(payload)
+    ),
 
   testArchive: (providerId: StorageProviderId, accountId: string | null, archivePath: string) =>
-    request<{ ok: boolean; format: string; entryCount: number; totalBytes: number; issues: string[] }>(
-      '/api/archives/test',
-      {
-        method: 'POST',
-        body: JSON.stringify({ providerId, accountId, archivePath }),
-      }
+    withFallback(
+      () =>
+        request<{ ok: boolean; format: string; entryCount: number; totalBytes: number; issues: string[] }>(
+          '/api/archives/test',
+          {
+            method: 'POST',
+            body: JSON.stringify({ providerId, accountId, archivePath }),
+          }
+        ),
+      () => standaloneApi.testArchive(providerId, accountId, archivePath)
     ),
 
   modifyArchiveEntry: (payload: {
@@ -351,24 +505,44 @@ export const api = {
     entryPath: string;
     newName?: string;
   }) =>
-    request<{ ok: boolean }>('/api/archives/modify', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>('/api/archives/modify', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.modifyArchiveEntry()
+    ),
 
   // Recycle Bin
-  getRecycleBin: () => request<{ entries: RecycleBinEntry[]; totalBytes: number }>('/api/recycle-bin'),
+  getRecycleBin: () =>
+    withFallback(
+      () => request<{ entries: RecycleBinEntry[]; totalBytes: number }>('/api/recycle-bin'),
+      () => standaloneApi.getRecycleBin()
+    ),
   restoreRecycleBin: (ids: string[], conflictPolicy: 'rename' | 'replace' | 'skip' = 'rename') =>
-    request<{ restored: string[]; skipped: string[] }>('/api/recycle-bin/restore', {
-      method: 'POST',
-      body: JSON.stringify({ ids, conflictPolicy }),
-    }),
+    withFallback(
+      () =>
+        request<{ restored: string[]; skipped: string[] }>('/api/recycle-bin/restore', {
+          method: 'POST',
+          body: JSON.stringify({ ids, conflictPolicy }),
+        }),
+      () => standaloneApi.restoreRecycleBin(ids)
+    ),
   deleteRecycleBin: (ids: string[]) =>
-    request<{ removed: number }>('/api/recycle-bin/delete', {
-      method: 'POST',
-      body: JSON.stringify({ ids }),
-    }),
-  emptyRecycleBin: () => request<{ removed: number }>('/api/recycle-bin/empty', { method: 'POST' }),
+    withFallback(
+      () =>
+        request<{ removed: number }>('/api/recycle-bin/delete', {
+          method: 'POST',
+          body: JSON.stringify({ ids }),
+        }),
+      () => standaloneApi.deleteRecycleBin(ids)
+    ),
+  emptyRecycleBin: () =>
+    withFallback(
+      () => request<{ removed: number }>('/api/recycle-bin/empty', { method: 'POST' }),
+      () => standaloneApi.emptyRecycleBin()
+    ),
 
   // Duplicates, Compare, Storage Analyzer
   scanDuplicates: (payload: {
@@ -376,12 +550,16 @@ export const api = {
     excludeExtensions?: string[];
     excludeFolders?: string[];
   }) =>
-    request<{ scannedFiles: number; groups: DuplicateGroup[]; totalWastedBytes: number }>(
-      '/api/duplicates/scan',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
+    withFallback(
+      () =>
+        request<{ scannedFiles: number; groups: DuplicateGroup[]; totalWastedBytes: number }>(
+          '/api/duplicates/scan',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneApi.scanDuplicates(payload)
     ),
 
   compareFiles: (payload: {
@@ -392,39 +570,70 @@ export const api = {
     rightAccountId?: string | null;
     rightPath: string;
   }) =>
-    request<FileCompareResult>('/api/compare', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<FileCompareResult>('/api/compare', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.compareFiles(payload)
+    ),
 
-  getStorageAnalysis: () => request<StorageAnalysisReport>('/api/storage-analysis'),
+  getStorageAnalysis: () =>
+    withFallback(
+      () => request<StorageAnalysisReport>('/api/storage-analysis'),
+      () => standaloneApi.getStorageAnalysis()
+    ),
 
   // Bookmarks & Favorites
-  getBookmarks: () => request<{ bookmarks: BookmarkEntry[] }>('/api/bookmarks'),
+  getBookmarks: () =>
+    withFallback(
+      () => request<{ bookmarks: BookmarkEntry[] }>('/api/bookmarks'),
+      () => standaloneApi.getBookmarks()
+    ),
   addBookmark: (payload: {
     label: string;
     storageProviderId: StorageProviderId;
     accountId: string | null;
     targetPath: string;
   }) =>
-    request<{ bookmark: BookmarkEntry }>('/api/bookmarks', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ bookmark: BookmarkEntry }>('/api/bookmarks', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.addBookmark(payload)
+    ),
   reorderBookmarks: (orderedIds: string[]) =>
-    request<{ ok: boolean }>('/api/bookmarks/reorder', {
-      method: 'PUT',
-      body: JSON.stringify({ orderedIds }),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>('/api/bookmarks/reorder', {
+          method: 'PUT',
+          body: JSON.stringify({ orderedIds }),
+        }),
+      () => standaloneApi.reorderBookmarks(orderedIds)
+    ),
   renameBookmark: (id: string, label: string) =>
-    request<{ ok: boolean }>(`/api/bookmarks/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify({ label }),
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>(`/api/bookmarks/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ label }),
+        }),
+      () => standaloneApi.renameBookmark(id, label)
+    ),
   deleteBookmark: (id: string) =>
-    request<{ ok: boolean }>(`/api/bookmarks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    withFallback(
+      () => request<{ ok: boolean }>(`/api/bookmarks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      () => standaloneApi.deleteBookmark(id)
+    ),
 
-  getFavorites: () => request<{ favorites: FavoriteEntry[] }>('/api/favorites'),
+  getFavorites: () =>
+    withFallback(
+      () => request<{ favorites: FavoriteEntry[] }>('/api/favorites'),
+      () => standaloneApi.getFavorites()
+    ),
   toggleFavorite: (payload: {
     storageProviderId: StorageProviderId;
     accountId: string | null;
@@ -433,14 +642,21 @@ export const api = {
     isDirectory: boolean;
     mimeType: string;
   }) =>
-    request<{ favorited: boolean; entry?: FavoriteEntry }>('/api/favorites/toggle', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ favorited: boolean; entry?: FavoriteEntry }>('/api/favorites/toggle', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.toggleFavorite(payload)
+    ),
 
   // App Associations (Spec §46)
   getAppAssociations: () =>
-    request<{ associations: AppAssociationRecord[] }>('/api/app-associations'),
+    withFallback(
+      () => request<{ associations: AppAssociationRecord[] }>('/api/app-associations'),
+      () => standaloneApi.getAppAssociations()
+    ),
   saveAppAssociation: (payload: {
     fileTypeKey: string;
     extension: string;
@@ -449,20 +665,39 @@ export const api = {
     handlerLabel: string | null;
     mode: AppAssociationMode;
   }) =>
-    request<{ association: AppAssociationRecord }>('/api/app-associations', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ association: AppAssociationRecord }>('/api/app-associations', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.saveAppAssociation(payload)
+    ),
   deleteAppAssociation: (id: string) =>
-    request<{ ok: boolean }>(`/api/app-associations/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>(`/api/app-associations/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
+      () => standaloneApi.deleteAppAssociation(id)
+    ),
   resetAllAppAssociations: () =>
-    request<{ ok: boolean }>('/api/app-associations/reset-all', { method: 'POST' }),
+    withFallback(
+      () => request<{ ok: boolean }>('/api/app-associations/reset-all', { method: 'POST' }),
+      () => standaloneApi.resetAllAppAssociations()
+    ),
 
   // Cloud, Sync, Offline Cache, Backups
-  getCloudCatalog: () => request<{ providers: CloudProviderCatalogItem[] }>('/api/cloud/catalog'),
-  getCloudAccounts: () => request<{ accounts: CloudAccount[] }>('/api/cloud/accounts'),
+  getCloudCatalog: () =>
+    withFallback(
+      () => request<{ providers: CloudProviderCatalogItem[] }>('/api/cloud/catalog'),
+      () => standaloneApi.getCloudCatalog()
+    ),
+  getCloudAccounts: () =>
+    withFallback(
+      () => request<{ accounts: CloudAccount[] }>('/api/cloud/accounts'),
+      () => standaloneApi.getCloudAccounts()
+    ),
   addCloudAccount: (payload: {
     providerId: StorageProviderId;
     displayName: string;
@@ -473,20 +708,33 @@ export const api = {
     hostKeyFingerprint?: string;
     acknowledgeInsecureFtp?: boolean;
   }) =>
-    request<{ account: CloudAccount }>('/api/cloud/accounts', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ account: CloudAccount }>('/api/cloud/accounts', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.addCloudAccount()
+    ),
   setDefaultCloudAccount: (id: string) =>
-    request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}/default`, {
-      method: 'POST',
-    }),
+    withFallback(
+      () =>
+        request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}/default`, {
+          method: 'POST',
+        }),
+      () => standaloneApi.setDefaultCloudAccount()
+    ),
   deleteCloudAccount: (id: string) =>
-    request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    withFallback(
+      () => request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      () => standaloneApi.deleteCloudAccount()
+    ),
 
-  getSyncPairs: () => request<{ pairs: SyncPair[]; history: SyncHistoryEntry[] }>('/api/sync/pairs'),
+  getSyncPairs: () =>
+    withFallback(
+      () => request<{ pairs: SyncPair[]; history: SyncHistoryEntry[] }>('/api/sync/pairs'),
+      () => standaloneApi.getSyncPairs()
+    ),
   createSyncPair: (payload: {
     name: string;
     localPath: string;
@@ -497,33 +745,63 @@ export const api = {
     conflictPolicy: 'keep_local' | 'keep_remote' | 'keep_both' | 'review';
     scheduleMinutes: number;
   }) =>
-    request<{ pair: SyncPair }>('/api/sync/pairs', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ pair: SyncPair }>('/api/sync/pairs', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.createSyncPair()
+    ),
   togglePauseSyncPair: (id: string, paused: boolean) =>
-    request<{ pair: SyncPair }>(`/api/sync/pairs/${encodeURIComponent(id)}/pause`, {
-      method: 'PUT',
-      body: JSON.stringify({ paused }),
-    }),
+    withFallback(
+      () =>
+        request<{ pair: SyncPair }>(`/api/sync/pairs/${encodeURIComponent(id)}/pause`, {
+          method: 'PUT',
+          body: JSON.stringify({ paused }),
+        }),
+      () => standaloneApi.togglePauseSyncPair()
+    ),
   runSyncPair: (id: string) =>
-    request<{ history: SyncHistoryEntry; conflicts: SyncConflictItem[] }>(
-      `/api/sync/pairs/${encodeURIComponent(id)}/run`,
-      { method: 'POST' }
+    withFallback(
+      () =>
+        request<{ history: SyncHistoryEntry; conflicts: SyncConflictItem[] }>(
+          `/api/sync/pairs/${encodeURIComponent(id)}/run`,
+          { method: 'POST' }
+        ),
+      () => standaloneApi.runSyncPair()
     ),
   deleteSyncPair: (id: string) =>
-    request<{ ok: boolean }>(`/api/sync/pairs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    withFallback(
+      () => request<{ ok: boolean }>(`/api/sync/pairs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      () => standaloneApi.deleteSyncPair()
+    ),
 
   getOfflineCache: () =>
-    request<{ entries: OfflineCacheEntry[]; totalBytes: number }>('/api/offline-cache'),
+    withFallback(
+      () => request<{ entries: OfflineCacheEntry[]; totalBytes: number }>('/api/offline-cache'),
+      () => standaloneApi.getOfflineCache()
+    ),
   pinOfflineCache: (providerId: StorageProviderId, accountId: string, remotePath: string) =>
-    request<{ size: number; itemName: string }>('/api/offline-cache/pin', {
-      method: 'POST',
-      body: JSON.stringify({ providerId, accountId, remotePath }),
-    }),
-  clearOfflineCache: () => request<{ ok: boolean }>('/api/offline-cache/clear', { method: 'POST' }),
+    withFallback(
+      () =>
+        request<{ size: number; itemName: string }>('/api/offline-cache/pin', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, accountId, remotePath }),
+        }),
+      () => standaloneApi.pinOfflineCache()
+    ),
+  clearOfflineCache: () =>
+    withFallback(
+      () => request<{ ok: boolean }>('/api/offline-cache/clear', { method: 'POST' }),
+      () => standaloneApi.clearOfflineCache()
+    ),
 
-  getBackups: () => request<{ backups: BackupRecord[] }>('/api/backups'),
+  getBackups: () =>
+    withFallback(
+      () => request<{ backups: BackupRecord[] }>('/api/backups'),
+      () => standaloneApi.getBackups()
+    ),
   createBackup: (payload: {
     includeSettings: boolean;
     includeBookmarksFavorites: boolean;
@@ -532,37 +810,75 @@ export const api = {
     includeSyncConfig: boolean;
     destinationLabel?: string;
   }) =>
-    request<{ backup: BackupRecord }>('/api/backups', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{ backup: BackupRecord }>('/api/backups', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneApi.createBackup(payload)
+    ),
   restoreBackup: (id: string) =>
-    request<{ restoredScopes: string[]; integrityVerified: boolean }>(
-      `/api/backups/${encodeURIComponent(id)}/restore`,
-      { method: 'POST' }
+    withFallback(
+      () =>
+        request<{ restoredScopes: string[]; integrityVerified: boolean }>(
+          `/api/backups/${encodeURIComponent(id)}/restore`,
+          { method: 'POST' }
+        ),
+      () => standaloneApi.restoreBackup(id)
     ),
   deleteBackup: (id: string) =>
-    request<{ ok: boolean }>(`/api/backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    withFallback(
+      () => request<{ ok: boolean }>(`/api/backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+      () => standaloneApi.deleteBackup(id)
+    ),
 
   // Operations, Preferences, Exclusions, Root
-  getOperations: () => request<{ operations: OperationRecord[] }>('/api/operations'),
-  getPreferences: () => request<{ preferences: UserPreferences }>('/api/preferences'),
+  getOperations: () =>
+    withFallback(
+      () => request<{ operations: OperationRecord[] }>('/api/operations'),
+      () => standaloneApi.getOperations()
+    ),
+  getPreferences: () =>
+    withFallback(
+      () => request<{ preferences: UserPreferences }>('/api/preferences'),
+      () => standaloneApi.getPreferences()
+    ),
   updatePreferences: (patch: Partial<UserPreferences>) =>
-    request<{ preferences: UserPreferences }>('/api/preferences', {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    }),
-  getExcludedFolders: () => request<{ folders: string[] }>('/api/excluded-folders'),
+    withFallback(
+      () =>
+        request<{ preferences: UserPreferences }>('/api/preferences', {
+          method: 'PUT',
+          body: JSON.stringify(patch),
+        }),
+      () => standaloneApi.updatePreferences(patch)
+    ),
+  getExcludedFolders: () =>
+    withFallback(
+      () => request<{ folders: string[] }>('/api/excluded-folders'),
+      () => standaloneApi.getExcludedFolders()
+    ),
   addExcludedFolder: (folderPath: string) =>
-    request<{ folders: string[] }>('/api/excluded-folders', {
-      method: 'POST',
-      body: JSON.stringify({ path: folderPath }),
-    }),
+    withFallback(
+      () =>
+        request<{ folders: string[] }>('/api/excluded-folders', {
+          method: 'POST',
+          body: JSON.stringify({ path: folderPath }),
+        }),
+      () => standaloneApi.addExcludedFolder(folderPath)
+    ),
   removeExcludedFolder: (folderPath: string) =>
-    request<{ folders: string[] }>(
-      `/api/excluded-folders?path=${encodeURIComponent(folderPath)}`,
-      { method: 'DELETE' }
+    withFallback(
+      () =>
+        request<{ folders: string[] }>(
+          `/api/excluded-folders?path=${encodeURIComponent(folderPath)}`,
+          { method: 'DELETE' }
+        ),
+      () => standaloneApi.removeExcludedFolder(folderPath)
     ),
   getRootStatus: () =>
-    request<{ available: boolean; enabledByUser: boolean; reason: string }>('/api/root-status'),
+    withFallback(
+      () => request<{ available: boolean; enabledByUser: boolean; reason: string }>('/api/root-status'),
+      () => standaloneApi.getRootStatus()
+    ),
 };

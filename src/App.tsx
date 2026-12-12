@@ -154,9 +154,15 @@ export const App: React.FC = () => {
     setOverviewLoading(true);
     try {
       const [ov, assocRes] = await Promise.all([api.getOverview(), api.getAppAssociations()]);
-      setOverview(ov);
-      setPreferences(ov.preferences);
-      setAssociations(assocRes.associations);
+      if (ov && Array.isArray(ov.locations) && ov.analysis) {
+        setOverview(ov);
+      }
+      setPreferences((prev) => ({
+        ...DEFAULT_PREFS,
+        ...(prev || DEFAULT_PREFS),
+        ...(ov?.preferences || {}),
+      }));
+      setAssociations(Array.isArray(assocRes?.associations) ? assocRes.associations : []);
     } catch (err) {
       notify((err as Error).message, 'error');
     } finally {
@@ -166,7 +172,7 @@ export const App: React.FC = () => {
 
   const refreshAssociations = useCallback(async () => {
     const res = await api.getAppAssociations();
-    setAssociations(res.associations);
+    setAssociations(Array.isArray(res?.associations) ? res.associations : []);
   }, []);
 
   useEffect(() => {
@@ -228,7 +234,11 @@ export const App: React.FC = () => {
 
   const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
     const res = await api.updatePreferences(patch);
-    setPreferences(res.preferences);
+    setPreferences((prev) => ({
+      ...DEFAULT_PREFS,
+      ...(prev || DEFAULT_PREFS),
+      ...(res?.preferences || patch),
+    }));
     notify('Preferences saved', 'info');
   };
 
