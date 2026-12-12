@@ -40,6 +40,49 @@ test('package.json includes Capacitor v7 Android dependencies and APK build scri
   assert.ok(pkg.scripts['android:apk:debug']?.includes('assembleDebug'));
   assert.ok(pkg.scripts['android:apk:release']?.includes('assembleRelease'));
   assert.ok(fs.existsSync(path.join(ROOT, 'package-lock.json')), 'package-lock.json should exist for reproducible npm ci builds');
+
+  const fullPkg = JSON.parse(readFile('package.json')) as {
+    version: string;
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  const lock = JSON.parse(readFile('package-lock.json')) as {
+    version: string;
+    packages: Record<
+      string,
+      {
+        version?: string;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      }
+    >;
+  };
+  const rootLock = lock.packages[''];
+  assert.ok(rootLock, 'package-lock.json must contain root package entry');
+  assert.equal(lock.version, fullPkg.version, 'package-lock.json version must match package.json');
+  assert.equal(rootLock.version, fullPkg.version, 'package-lock.json root entry version must match package.json');
+  for (const [dep, range] of Object.entries(fullPkg.dependencies)) {
+    assert.equal(
+      rootLock.dependencies?.[dep],
+      range,
+      `Dependency ${dep} must match between package.json and package-lock.json`
+    );
+    assert.ok(
+      lock.packages[`node_modules/${dep}`],
+      `Resolved entry node_modules/${dep} must exist in package-lock.json`
+    );
+  }
+  for (const [dep, range] of Object.entries(fullPkg.devDependencies)) {
+    assert.equal(
+      rootLock.devDependencies?.[dep],
+      range,
+      `DevDependency ${dep} must match between package.json and package-lock.json`
+    );
+    assert.ok(
+      lock.packages[`node_modules/${dep}`],
+      `Resolved entry node_modules/${dep} must exist in package-lock.json`
+    );
+  }
 });
 
 test('capacitor.config.ts defines Android app metadata and webDir', () => {
