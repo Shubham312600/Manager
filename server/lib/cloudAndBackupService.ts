@@ -60,15 +60,6 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
       'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) using real PROPFIND/GET/PUT/MKCOL/DELETE requests.',
   },
   {
-    providerId: 'cloud_sandbox',
-    name: 'Local Cloud Sandbox (Dev Mode)',
-    authType: 'dev_sandbox',
-    encryptedByDefault: true,
-    runtimeSupport: 'local_sandbox',
-    description:
-      'Explicitly labelled local remote-storage sandbox backed by an isolated server volume to verify cross-storage transfers, cloud manual ordering, two-way sync, and offline caching without external credentials.',
-  },
-  {
     providerId: 'cloud_gdrive',
     name: 'Google Drive',
     authType: 'oauth_pkce',

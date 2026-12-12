@@ -1,16 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Box,
+  ChevronRight,
   Cloud,
+  CloudCog,
   CloudOff,
+  Database,
   FolderOpen,
+  Globe,
   HardDriveDownload,
   Lock,
+  Network,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  Server,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,6 +42,35 @@ interface CloudStorageViewProps {
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onAccountsChanged: () => void;
 }
+
+const GoogleDriveGlyph: React.FC<{ className?: string }> = ({ className = 'w-6 h-6' }) => (
+  <svg viewBox="0 0 87.3 78" className={className} aria-hidden="true">
+    <path
+      d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8h-27.5c0 1.55.4 3.1 1.2 4.5z"
+      fill="#0066da"
+    />
+    <path
+      d="m43.65 25-13.75-23.8c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44a9.06 9.06 0 0 0 -1.2 4.5h27.5z"
+      fill="#00ac47"
+    />
+    <path
+      d="m73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5h-27.502l5.852 11.5z"
+      fill="#ea4335"
+    />
+    <path
+      d="m43.65 25 13.75-23.8c-1.35-.8-2.9-1.2-4.5-1.2h-18.5c-1.6 0-3.15.45-4.5 1.2z"
+      fill="#00832d"
+    />
+    <path
+      d="m59.8 53h-32.3l-13.75 23.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z"
+      fill="#2684fc"
+    />
+    <path
+      d="m73.4 26.5-12.7-22c-.8-1.4-1.95-2.5-3.3-3.3l-13.75 23.8 16.15 28h27.45c0-1.55-.4-3.1-1.2-4.5z"
+      fill="#ffba00"
+    />
+  </svg>
+);
 
 export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
   onBrowseAccount,
@@ -72,10 +109,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
 
   // Add sync pair modal state
   const [syncModalOpen, setSyncModalOpen] = useState(false);
-  const [syncName, setSyncName] = useState('Documents Sync');
-  const [syncLocalPath, setSyncLocalPath] = useState('Documents');
+  const [syncName, setSyncName] = useState('');
+  const [syncLocalPath, setSyncLocalPath] = useState('');
   const [syncAccountId, setSyncAccountId] = useState('');
-  const [syncRemotePath, setSyncRemotePath] = useState('Work');
+  const [syncRemotePath, setSyncRemotePath] = useState('');
   const [syncDirection, setSyncDirection] = useState<'upload' | 'download' | 'two_way'>('two_way');
   const [syncConflictPolicy, setSyncConflictPolicy] = useState<
     'keep_local' | 'keep_remote' | 'keep_both' | 'review'
@@ -105,6 +142,16 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
 
   const activeCatalogItem = catalog.find((c) => c.providerId === selectedProvider);
   const connectedAccounts = accounts.filter((a) => a.status === 'connected');
+
+  const openConfigureProvider = (providerId: StorageProviderId, defaultLabel: string) => {
+    if (providerId === 'cloud_gdrive') {
+      onOpenGoogleDrive();
+      return;
+    }
+    setSelectedProvider(providerId);
+    setDisplayName(defaultLabel);
+    setAddModalOpen(true);
+  };
 
   const handleAddAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,60 +225,114 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
     }
   };
 
+  const popularServices: Array<{
+    providerId: StorageProviderId;
+    name: string;
+    subtitle: string;
+    icon: React.ReactNode;
+    badgeBg: string;
+    connected?: boolean;
+  }> = [
+    {
+      providerId: 'cloud_gdrive',
+      name: 'Google Drive',
+      subtitle: firebaseUser && hasDriveToken ? firebaseUser.email || 'Connected' : 'Connect & access',
+      icon: <GoogleDriveGlyph className="w-6 h-6" />,
+      badgeBg: 'bg-slate-100 dark:bg-slate-800/80',
+      connected: Boolean(firebaseUser && hasDriveToken),
+    },
+    {
+      providerId: 'cloud_onedrive',
+      name: 'OneDrive',
+      subtitle: 'Connect & access',
+      icon: <Cloud className="w-5 h-5 text-sky-500" />,
+      badgeBg: 'bg-sky-500/15',
+    },
+    {
+      providerId: 'cloud_dropbox',
+      name: 'Dropbox',
+      subtitle: 'Connect & access',
+      icon: <Box className="w-5 h-5 text-blue-600 dark:text-blue-400" />,
+      badgeBg: 'bg-blue-500/15',
+    },
+    {
+      providerId: 'cloud_webdav',
+      name: 'WebDAV',
+      subtitle: 'Nextcloud / ownCloud',
+      icon: <Globe className="w-5 h-5 text-violet-500 dark:text-violet-400" />,
+      badgeBg: 'bg-violet-500/15',
+    },
+    {
+      providerId: 'cloud_sftp',
+      name: 'FTP / SFTP',
+      subtitle: 'Secure SSH transfer',
+      icon: <Server className="w-5 h-5 text-indigo-500 dark:text-indigo-400" />,
+      badgeBg: 'bg-indigo-500/15',
+    },
+    {
+      providerId: 'cloud_smb',
+      name: 'SMB / LAN',
+      subtitle: 'Windows & NAS shares',
+      icon: <Network className="w-5 h-5 text-cyan-500 dark:text-cyan-400" />,
+      badgeBg: 'bg-cyan-500/15',
+    },
+    {
+      providerId: 'cloud_s3',
+      name: 'Amazon S3',
+      subtitle: 'S3 & R2 buckets',
+      icon: <Database className="w-5 h-5 text-amber-500 dark:text-amber-400" />,
+      badgeBg: 'bg-amber-500/15',
+    },
+    {
+      providerId: 'cloud_ftps',
+      name: 'FTPS',
+      subtitle: 'Encrypted TLS FTP',
+      icon: <CloudCog className="w-5 h-5 text-emerald-500 dark:text-emerald-400" />,
+      badgeBg: 'bg-emerald-500/15',
+    },
+  ];
+
   return (
-    <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-8">
+    <div className="p-4 sm:p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
-            Cloud & Remote Storage
-          </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Configure real WebDAV servers, an explicit Local Development Cloud Sandbox, or remote
-            storage providers. Credentials are encrypted with AES-256-GCM and never logged.
-          </p>
+        <div className="flex items-center gap-3">
+          <span className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white inline-flex items-center justify-center shadow-md shadow-indigo-500/20">
+            <Cloud className="w-5 h-5" />
+          </span>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
+              Cloud Storage
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+              Access all your cloud storage accounts &amp; remote protocols
+            </p>
+          </div>
         </div>
         <button
           type="button"
           onClick={() => setAddModalOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs sm:text-sm font-semibold hover:bg-blue-700 shadow-sm"
         >
           <Plus className="w-4 h-4" />
-          Add Cloud / Remote Account
+          Add Account
         </button>
       </div>
 
-      {/* Live Google Drive & Firebase Workspace Card */}
-      <section className="rounded-2xl border border-blue-500/30 bg-white dark:bg-[#161d2d] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3.5 min-w-0">
-          <span
-            className={`w-11 h-11 rounded-xl shrink-0 inline-flex items-center justify-center ${
-              firebaseUser && hasDriveToken
-                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
-            }`}
-          >
-            <Cloud className="w-5 h-5" />
+      {/* Cloud Sync Hero Banner (Reference Image 5) */}
+      <section className="rounded-2xl bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-700 p-5 text-white shadow-lg shadow-indigo-600/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0">
+          <span className="w-12 h-12 rounded-2xl bg-white/15 backdrop-blur-xs inline-flex items-center justify-center shrink-0">
+            <RefreshCw className="w-6 h-6 text-white" />
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Google Drive &amp; Firebase Sync
-              </h2>
-              <span
-                className={`text-xs font-semibold ${
-                  firebaseUser && hasDriveToken
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-blue-600 dark:text-blue-400'
-                }`}
-              >
-                {firebaseUser && hasDriveToken ? 'Connected' : firebaseUser ? 'Reconnect Drive' : 'Ready'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {firebaseUser
-                ? `Signed in as ${firebaseUser.email || firebaseUser.displayName}. Browse My Drive, Shared, Starred, upload/download files, and sync bookmarks via Firestore.`
-                : 'Sign in with Google to browse, upload, edit, and organize your Google Drive files directly inside Nexus File Manager.'}
+            <h2 className="text-base sm:text-lg font-display font-bold text-white">
+              Cloud Sync
+            </h2>
+            <p className="text-xs sm:text-sm text-indigo-100 mt-0.5">
+              {firebaseUser && hasDriveToken
+                ? `Synced as ${firebaseUser.email || firebaseUser.displayName} · ${syncPairs.length} folder sync pair(s)`
+                : 'Keep your files, bookmarks & preferences in sync across devices'}
             </p>
           </div>
         </div>
@@ -241,10 +342,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenGoogleDrive}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white text-indigo-700 text-xs sm:text-sm font-bold hover:bg-indigo-50 transition-colors"
               >
-                <FolderOpen className="w-4 h-4" />
-                Browse Google Drive
+                Open Google Drive
+                <ChevronRight className="w-4 h-4" />
               </button>
               <button
                 type="button"
@@ -252,7 +353,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                   await signOutUser();
                   onNotify('Signed out of Google Drive & Firebase', 'info');
                 }}
-                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                className="px-3.5 py-2.5 rounded-xl bg-white/15 text-white text-xs font-semibold hover:bg-white/25 transition-colors"
               >
                 Sign Out
               </button>
@@ -261,7 +362,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             <GoogleSignInButton
               compact
               loading={isLoggingIn}
-              label={firebaseUser ? 'Reconnect Google Drive' : 'Sign in with Google'}
+              label={firebaseUser ? 'Reconnect Drive' : 'Enable with Google'}
               onClick={async () => {
                 const res = await signInWithGoogle();
                 if (res) {
@@ -274,44 +375,99 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         </div>
       </section>
 
+      {/* Popular Cloud Services Grid (2-col mobile, 4-col desktop) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-display font-bold text-slate-900 dark:text-white">
+            Popular Cloud Services
+          </h2>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            {connectedAccounts.length + (firebaseUser && hasDriveToken ? 1 : 0)} active
+          </span>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+          {popularServices.map((svc) => (
+            <button
+              key={svc.providerId}
+              type="button"
+              onClick={() => openConfigureProvider(svc.providerId, svc.name)}
+              className="group rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-3 sm:p-4 text-left flex items-center justify-between gap-2 hover:border-indigo-400 dark:hover:border-indigo-500/60 hover:bg-slate-50 dark:hover:bg-[#162038] transition-all"
+            >
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                <span
+                  className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl shrink-0 inline-flex items-center justify-center ${svc.badgeBg}`}
+                >
+                  {svc.icon}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[13px] sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                    {svc.name}
+                  </div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      svc.connected
+                        ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {svc.subtitle}
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-indigo-500 shrink-0 hidden sm:block transition-transform group-hover:translate-x-0.5" />
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Secure & Private Banner (Reference Image 5) */}
+      <section className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/25 bg-gradient-to-r from-indigo-50 via-white to-violet-50 dark:from-[#151b33] dark:via-[#171d38] dark:to-[#1e1d42] p-4 sm:p-5 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <span className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 inline-flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-6 h-6" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+              Secure &amp; Private
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+              Your data is always protected with secure connections (HTTPS) and AES-256-GCM vault
+              encryption.
+            </p>
+          </div>
+        </div>
+        <Lock className="w-8 h-8 text-indigo-400/40 dark:text-violet-400/35 shrink-0 hidden sm:block" />
+      </section>
+
       {/* Configured Accounts */}
       <section className="space-y-3">
-        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-          Other Remote Accounts ({accounts.length})
+        <h2 className="text-base font-display font-bold text-slate-900 dark:text-white">
+          Configured Remote Accounts ({accounts.length})
         </h2>
         {accounts.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#161d2d] p-8 text-center space-y-3">
-            <CloudOff className="w-9 h-9 text-slate-400 mx-auto" />
+          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 bg-white dark:bg-[#11192c] p-7 text-center space-y-3">
+            <CloudOff className="w-8 h-8 text-slate-400 mx-auto" />
             <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-              No cloud or remote accounts connected yet
+              No custom WebDAV or remote server accounts configured yet
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto">
-              Unlike mockups, no fake accounts are pre-connected. Connect a real HTTPS WebDAV
-              server, or add a clearly labelled Local Cloud Sandbox to test remote manual ordering,
-              dual-pane transfers, two-way sync, and offline caching immediately.
+              Tap any service above, sign in to Google Drive, or connect a live HTTPS WebDAV server
+              to browse and synchronize your remote files.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedProvider('cloud_sandbox');
-                  setDisplayName('Dev Cloud Sandbox');
-                  setAccountIdentity('local-sandbox@dev');
-                  setAddModalOpen(true);
-                }}
-                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+                onClick={onOpenGoogleDrive}
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700"
               >
-                Add Local Cloud Sandbox (Dev Mode)
+                Connect Google Drive
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedProvider('cloud_webdav');
-                  setAddModalOpen(true);
-                }}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => openConfigureProvider('cloud_webdav', 'WebDAV Server')}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                Connect Real WebDAV Server
+                Connect WebDAV Server
               </button>
             </div>
           </div>
@@ -320,7 +476,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             {accounts.map((acct) => (
               <div
                 key={acct.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 flex flex-col justify-between gap-4"
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-5 flex flex-col justify-between gap-4"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-3 min-w-0">
@@ -391,7 +547,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                       </button>
                     ) : (
                       <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
-                        Default Upload Target
+                        Default Target
                       </span>
                     )}
                   </div>
@@ -415,11 +571,11 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         )}
       </section>
 
-      {/* Folder Synchronization Section (Spec §28) */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-4">
+      {/* Folder Synchronization Section */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+            <h2 className="text-base font-display font-bold text-slate-900 dark:text-white">
               Folder Synchronization
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -431,7 +587,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             type="button"
             disabled={connectedAccounts.length === 0}
             onClick={() => setSyncModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-blue-600 text-white text-xs font-medium hover:opacity-90 disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-blue-600 text-white text-xs font-semibold hover:opacity-90 disabled:opacity-40"
           >
             <Plus className="w-3.5 h-3.5" />
             New Sync Pair
@@ -454,7 +610,8 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                   <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {pair.name}{' '}
                     <span className="text-xs font-normal text-slate-500">
-                      ({pair.direction.replace('_', '-')} · conflict: {pair.conflictPolicy.replace('_', ' ')})
+                      ({pair.direction.replace('_', '-')} · conflict:{' '}
+                      {pair.conflictPolicy.replace('_', ' ')})
                     </span>
                   </div>
                   <div className="text-xs text-slate-500 font-mono truncate">
@@ -526,7 +683,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
               Recent Sync Activity
             </h3>
             {syncHistory.slice(0, 4).map((h) => (
-              <div key={h.id} className="text-xs flex justify-between gap-2 text-slate-600 dark:text-slate-300">
+              <div
+                key={h.id}
+                className="text-xs flex justify-between gap-2 text-slate-600 dark:text-slate-300"
+              >
                 <span>
                   {h.syncPairName}: {h.summary}
                 </span>
@@ -537,11 +697,11 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         )}
       </section>
 
-      {/* Offline Cache Section (Spec §29) */}
-      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-3">
+      {/* Offline Cache Section */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+            <h2 className="text-base font-display font-bold text-slate-900 dark:text-white">
               Offline Cache
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
@@ -587,60 +747,12 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         )}
       </section>
 
-      {/* Supported Providers Directory */}
-      <section className="space-y-3">
-        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-          Supported Cloud & Remote Providers
-        </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {catalog.map((p) => (
-            <div
-              key={p.providerId}
-              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 flex flex-col justify-between gap-3"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {p.name}
-                  </span>
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    {p.runtimeSupport === 'live_http'
-                      ? 'Live HTTP'
-                      : p.runtimeSupport === 'local_sandbox'
-                      ? 'Dev Sandbox'
-                      : 'External Creds'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-                  {p.description}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  if (p.providerId === 'cloud_gdrive') {
-                    onOpenGoogleDrive();
-                    return;
-                  }
-                  setSelectedProvider(p.providerId);
-                  setDisplayName(p.name);
-                  setAddModalOpen(true);
-                }}
-                className="self-start text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                {p.providerId === 'cloud_gdrive' ? 'Open Google Drive' : `Configure ${p.name}`}
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
-
       {/* Add Account Modal */}
       {addModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <form
             onSubmit={handleAddAccount}
-            className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
+            className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#11192c] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
@@ -657,7 +769,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             </div>
 
             <div>
-              <label htmlFor="cloud-provider-select" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              <label
+                htmlFor="cloud-provider-select"
+                className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+              >
                 Provider
               </label>
               <select
@@ -699,7 +814,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="acct-display" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                <label
+                  htmlFor="acct-display"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
                   Display Label
                 </label>
                 <input
@@ -713,7 +831,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                 />
               </div>
               <div>
-                <label htmlFor="acct-identity" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                <label
+                  htmlFor="acct-identity"
+                  className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                >
                   Account Identity
                 </label>
                 <input
@@ -730,7 +851,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             {selectedProvider !== 'cloud_sandbox' && activeCatalogItem?.authType !== 'oauth_pkce' && (
               <>
                 <div>
-                  <label htmlFor="acct-endpoint" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  <label
+                    htmlFor="acct-endpoint"
+                    className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                  >
                     Server Endpoint URL / Host
                   </label>
                   <input
@@ -749,7 +873,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="acct-user" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="acct-user"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                    >
                       Username / Access Key
                     </label>
                     <input
@@ -761,7 +888,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label htmlFor="acct-pass" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="acct-pass"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                    >
                       Password / Secret (AES-256 Vault)
                     </label>
                     <input
@@ -775,7 +905,10 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                 </div>
                 {selectedProvider === 'cloud_sftp' && (
                   <div>
-                    <label htmlFor="acct-hostkey" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    <label
+                      htmlFor="acct-hostkey"
+                      className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+                    >
                       Expected SSH Host-Key Fingerprint (SHA256:...)
                     </label>
                     <input
@@ -824,7 +957,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <form
             onSubmit={handleCreateSyncPair}
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#11192c] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
           >
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
               New Folder Sync Pair

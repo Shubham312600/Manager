@@ -85,7 +85,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
   useEffect(() => {
-    const unsubscribe = initAuth(({ user: nextUser, accessToken }) => {
+    const unsubscribe = initAuth(({ user: nextUser, accessToken, error }) => {
+      if (error) {
+        setAuthError(error);
+      }
       setUser(nextUser);
       setHasDriveToken(Boolean(accessToken));
       setAuthReady(true);
@@ -134,6 +137,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setAuthError(null);
     try {
       const result = await googleSignIn();
+      if (!result) {
+        // Redirect flow initiated (Android WebView or popup-blocked browser)
+        return null;
+      }
       setUser(result.user);
       setHasDriveToken(Boolean(result.accessToken));
       setAuthReady(true);

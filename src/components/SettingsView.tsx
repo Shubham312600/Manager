@@ -233,24 +233,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* TAB 1: GENERAL & THEME */}
       {tab === 'general' && (
-        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] divide-y divide-slate-100 dark:divide-slate-800">
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] divide-y divide-slate-100 dark:divide-slate-800">
           <div className="p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch between Material 3 Light and Dark surfaces.
+                Switch seamlessly between Light, Dark, or System appearance (v1.1.0).
               </div>
             </div>
-            <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800 gap-1">
+            <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">
               <button
                 type="button"
                 onClick={() => onUpdatePreferences({ theme: 'light' })}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                   preferences.theme === 'light'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
+                    ? 'bg-white text-blue-600 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Sun className="w-3.5 h-3.5" />
@@ -259,14 +259,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 onClick={() => onUpdatePreferences({ theme: 'dark' })}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                   preferences.theme === 'dark'
-                    ? 'bg-[#161d2d] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400'
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 <Moon className="w-3.5 h-3.5" />
                 Dark
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({ theme: 'system' })}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  preferences.theme === 'system'
+                    ? 'bg-white dark:bg-[#1b2740] text-blue-600 dark:text-sky-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                System
               </button>
             </div>
           </div>

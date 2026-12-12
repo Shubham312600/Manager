@@ -1,18 +1,26 @@
 import React from 'react';
 import {
+  Archive,
   ArrowRight,
   Bookmark,
+  ChevronRight,
+  Clock,
   Cloud,
   Columns2,
-  FileArchive,
-  FileCode2,
+  Download,
   FileImage,
   FileText,
-  FolderOpen,
+  Film,
+  Grid2x2,
   HardDrive,
-  MoreVertical,
-  RefreshCw,
+  LayoutGrid,
   MemoryStick,
+  MoreVertical,
+  Music,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Smartphone,
   Star,
   Trash2,
   Usb,
@@ -20,6 +28,11 @@ import {
 import type { OverviewResponse } from '../lib/api';
 import type { NavSection, StorageItem, StorageProviderId } from '../types/fileManager';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import {
+  hasNativeAllFilesAccess,
+  isNativeAndroid,
+  requestNativeAllFilesAccess,
+} from '../lib/capacitorNative';
 import { useFirebase } from '../context/FirebaseContext';
 import { FileIcon } from './FileIcon';
 
@@ -31,6 +44,7 @@ interface HomeViewProps {
   onOpenCloudAccount: (providerId: StorageProviderId, accountId: string, path?: string) => void;
   onOpenItem: (item: StorageItem) => void;
   onOpenWithItem: (item: StorageItem) => void;
+  onOpenGlobalSearch: () => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -38,19 +52,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
   loading,
   onRefresh,
   onNavigate,
-  onOpenCloudAccount,
   onOpenItem,
   onOpenWithItem,
+  onOpenGlobalSearch,
 }) => {
   const { user: firebaseUser, hasDriveToken } = useFirebase();
 
   if (loading && !overview) {
     return (
-      <div className="p-6 space-y-6 animate-pulse">
-        <div className="h-36 rounded-2xl bg-slate-200 dark:bg-slate-800/70" />
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="p-4 lg:p-8 max-w-6xl mx-auto space-y-6 animate-pulse">
+        <div className="h-36 rounded-3xl bg-slate-200 dark:bg-[#11192c]" />
+        <div className="grid grid-cols-4 gap-3">
           {[1, 2, 3, 4].map((n) => (
-            <div key={n} className="h-24 rounded-2xl bg-slate-200 dark:bg-slate-800/70" />
+            <div key={n} className="h-24 rounded-2xl bg-slate-200 dark:bg-[#11192c]" />
+          ))}
+        </div>
+        <div className="grid grid-cols-4 gap-3">
+          {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+            <div key={n} className="h-20 rounded-2xl bg-slate-200 dark:bg-[#11192c]" />
           ))}
         </div>
       </div>
@@ -64,7 +83,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <button
           type="button"
           onClick={onRefresh}
-          className="mt-4 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+          className="mt-4 px-5 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
         >
           Retry
         </button>
@@ -73,515 +92,522 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }
 
   const internalLoc = overview.locations.find((l) => l.providerId === 'local_internal');
+  const sdcardLoc = overview.locations.find((l) => l.providerId === 'local_sdcard');
+  const usbLoc = overview.locations.find((l) => l.providerId === 'local_usb');
+
   const totalBytes = internalLoc?.totalBytes ?? null;
   const usedBytes = internalLoc?.usedBytes ?? overview.analysis.managedUsedBytes;
   const usedPercent =
     totalBytes && totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
-  const visualPercent =
-    totalBytes && usedBytes > 0 ? Math.max(2, usedPercent) : usedPercent;
-  const percentLabel = !totalBytes
-    ? 'Live'
-    : usedBytes > 0 && usedPercent === 0
-    ? '<1%'
-    : `${usedPercent}%`;
+  const visualPercent = totalBytes && totalBytes > 0 ? usedPercent : 0;
+  const percentLabel =
+    totalBytes && totalBytes > 0
+      ? usedBytes > 0 && usedPercent === 0
+        ? '<1%'
+        : `${usedPercent}%`
+      : `${overview.analysis.totalFiles}`;
 
-  const radius = 38;
+  const radius = 34;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference - (visualPercent / 100) * circumference;
 
-  const categoryCards = [
+  const findCat = (key: string) => overview.analysis.categories.find((s) => s.key === key);
+  const connectedCloudCount =
+    overview.cloudAccounts.filter((a) => a.status === 'connected').length +
+    (firebaseUser && hasDriveToken ? 1 : 0);
+  const needsAndroidAllFilesAccess = isNativeAndroid() && !hasNativeAllFilesAccess();
+
+  const storageTiles = [
     {
-      key: 'documents',
-      label: 'Documents',
-      icon: FileText,
-      accent: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10',
+      id: 'internal',
+      label: 'Internal Storage',
+      sub: totalBytes ? formatBytes(totalBytes) : `${overview.analysis.totalFiles} files`,
+      icon: Smartphone,
+      bg: 'bg-blue-50/90 hover:bg-blue-100/80 dark:bg-[#101c34] dark:hover:bg-[#152546] border-blue-200/70 dark:border-blue-500/20',
+      iconColor: 'text-blue-600 dark:text-blue-400',
+      onClick: () => onNavigate('internal', ''),
     },
+    {
+      id: 'sdcard',
+      label: 'SD Card',
+      sub:
+        sdcardLoc?.available && sdcardLoc.totalBytes
+          ? formatBytes(sdcardLoc.totalBytes)
+          : sdcardLoc?.available
+          ? 'Mounted'
+          : 'No card',
+      icon: MemoryStick,
+      bg: 'bg-emerald-50/90 hover:bg-emerald-100/80 dark:bg-[#0d2224] dark:hover:bg-[#122e30] border-emerald-200/70 dark:border-emerald-500/20',
+      iconColor: 'text-emerald-600 dark:text-emerald-400',
+      onClick: () => onNavigate('sdcard'),
+    },
+    {
+      id: 'usb',
+      label: 'USB OTG',
+      sub:
+        usbLoc?.available && usbLoc.totalBytes
+          ? formatBytes(usbLoc.totalBytes)
+          : usbLoc?.available
+          ? 'Connected'
+          : 'No drive',
+      icon: Usb,
+      bg: 'bg-purple-50/90 hover:bg-purple-100/80 dark:bg-[#1b1434] dark:hover:bg-[#241a46] border-purple-200/70 dark:border-purple-500/20',
+      iconColor: 'text-purple-600 dark:text-purple-400',
+      onClick: () => onNavigate('usb'),
+    },
+    {
+      id: 'cloud',
+      label: 'Cloud Storage',
+      sub: connectedCloudCount > 0 ? `${connectedCloudCount} active` : 'Connect',
+      icon: Cloud,
+      bg: 'bg-sky-50/90 hover:bg-sky-100/80 dark:bg-[#102036] dark:hover:bg-[#162b48] border-sky-200/70 dark:border-sky-500/20',
+      iconColor: 'text-sky-600 dark:text-sky-400',
+      onClick: () => onNavigate('cloud'),
+    },
+  ];
+
+  const quickAccessTiles = [
+    {
+      id: 'favorites',
+      label: 'Favorites',
+      count: overview.favorites.length,
+      icon: Star,
+      iconColor: 'text-amber-500 dark:text-amber-400',
+      onClick: () => onNavigate('favorites'),
+    },
+    {
+      id: 'bookmarks',
+      label: 'Bookmarks',
+      count: overview.bookmarks.length,
+      icon: Bookmark,
+      iconColor: 'text-yellow-600 dark:text-amber-400',
+      onClick: () => onNavigate('bookmarks'),
+    },
+    {
+      id: 'recent',
+      label: 'Recent Files',
+      count: overview.recentFiles.length,
+      icon: Clock,
+      iconColor: 'text-sky-600 dark:text-sky-400',
+      onClick: () => onNavigate('recent'),
+    },
+    {
+      id: 'recycle_bin',
+      label: 'Recycle Bin',
+      count: overview.recycleBinCount,
+      icon: Trash2,
+      iconColor: 'text-blue-600 dark:text-indigo-400',
+      onClick: () => onNavigate('recycle_bin'),
+    },
+  ];
+
+  const categoryCards = [
     {
       key: 'images',
       label: 'Images',
       icon: FileImage,
-      accent: 'text-blue-600 dark:text-blue-400 bg-blue-500/10',
+      color: 'text-pink-600 dark:text-pink-400',
+      bytes: findCat('images')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'images'),
+    },
+    {
+      key: 'videos',
+      label: 'Videos',
+      icon: Film,
+      color: 'text-violet-600 dark:text-violet-400',
+      bytes: findCat('videos')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'videos'),
+    },
+    {
+      key: 'documents',
+      label: 'Documents',
+      icon: FileText,
+      color: 'text-blue-600 dark:text-blue-400',
+      bytes: findCat('documents')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'documents'),
+    },
+    {
+      key: 'audio',
+      label: 'Music',
+      icon: Music,
+      color: 'text-emerald-600 dark:text-emerald-400',
+      bytes: findCat('audio')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'audio'),
     },
     {
       key: 'archives',
       label: 'Archives',
-      icon: FileArchive,
-      accent: 'text-orange-600 dark:text-orange-400 bg-orange-500/10',
+      icon: Archive,
+      color: 'text-amber-600 dark:text-amber-400',
+      bytes: findCat('archives')?.bytes ?? 0,
+      onClick: () => onNavigate('archives'),
     },
     {
-      key: 'code',
-      label: 'Code & Config',
-      icon: FileCode2,
-      accent: 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10',
+      key: 'apps',
+      label: 'Apps',
+      icon: LayoutGrid,
+      color: 'text-cyan-600 dark:text-cyan-400',
+      bytes: findCat('apps')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'apps'),
     },
-  ].map((c) => {
-    const stat = overview.analysis.categories.find((s) => s.key === c.key);
-    return { ...c, bytes: stat?.bytes ?? 0, count: stat?.fileCount ?? 0 };
-  });
-
-  const connectedClouds = overview.cloudAccounts.filter((a) => a.status === 'connected');
+    {
+      key: 'downloads',
+      label: 'Downloads',
+      icon: Download,
+      color: 'text-indigo-600 dark:text-indigo-400',
+      bytes: findCat('downloads')?.bytes ?? 0,
+      onClick: () => onNavigate('internal', '', 'downloads'),
+    },
+    {
+      key: 'other',
+      label: 'Others',
+      icon: Grid2x2,
+      color: 'text-slate-600 dark:text-slate-400',
+      bytes: (findCat('other')?.bytes ?? 0) + (findCat('code')?.bytes ?? 0),
+      onClick: () => onNavigate('storage_analyzer'),
+    },
+  ];
 
   return (
-    <div className="p-5 lg:p-8 max-w-7xl mx-auto space-y-8">
-      {/* Header Row */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="max-w-6xl mx-auto px-4 py-4 lg:px-8 lg:py-6 space-y-6">
+      {/* Real Android 11+ All Files Access Permission Prompt */}
+      {needsAndroidAllFilesAccess && (
+        <section className="rounded-2xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <span className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 inline-flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-amber-950 dark:text-amber-100">
+                Allow All Files Access to view device files
+              </h2>
+              <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
+                Android hides photos, videos, downloads, and APKs until you enable &ldquo;Allow
+                access to manage all files&rdquo; for Nexus File Manager.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              requestNativeAllFilesAccess();
+            }}
+            className="px-4 py-2.5 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-colors shrink-0 self-start sm:self-center"
+          >
+            Grant Storage Access
+          </button>
+        </section>
+      )}
+
+      {/* Desktop Hero Header Bar */}
+      <div className="hidden lg:flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            Storage Overview
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Nexus File Manager
           </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Manage local files, archives, manual ordering, and connected remote storage
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+            Manage · Organize · Access
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onOpenGlobalSearch}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] text-sm text-slate-600 dark:text-slate-300 hover:border-blue-500/50 transition-colors cursor-pointer"
+          >
+            <Search className="w-4 h-4" />
+            <span>Search files...</span>
+          </button>
           <button
             type="button"
             onClick={() => onNavigate('dual_pane')}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors cursor-pointer"
           >
             <Columns2 className="w-4 h-4" />
-            Dual-Pane Mode
+            <span>Dual-Pane</span>
           </button>
           <button
             type="button"
             onClick={onRefresh}
-            aria-label="Refresh overview"
-            className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            aria-label="Refresh storage overview"
+            className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
-      {/* Primary Hero Split: Storage Usage Gauge + Storage Locations */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Storage Gauge Card */}
-        <section
-          aria-label="Local Storage Usage"
-          className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] p-6 flex flex-col justify-between"
-        >
-          <div className="flex items-center gap-5">
-            <div className="relative w-24 h-24 shrink-0">
-              <svg className="w-24 h-24 -rotate-90" viewBox="0 0 96 96" aria-hidden="true">
-                <circle
-                  cx="48"
-                  cy="48"
-                  r={radius}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="8"
-                  className="text-slate-200 dark:text-slate-800"
-                />
-                <circle
-                  cx="48"
-                  cy="48"
-                  r={radius}
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="8"
-                  strokeLinecap="round"
-                  strokeDasharray={circumference}
-                  strokeDashoffset={strokeDashoffset}
-                  className="text-blue-600 dark:text-blue-400 transition-all duration-300"
-                />
-              </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center">
-                <span className="text-lg font-bold tabular-nums text-slate-900 dark:text-slate-50">
-                  {percentLabel}
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">Volume</span>
-              </div>
-            </div>
-
-            <div className="min-w-0 flex-1">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Internal Storage
-              </h2>
-              <p className="text-sm font-mono tabular-nums text-slate-600 dark:text-slate-300 mt-1">
-                {totalBytes
-                  ? `${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}`
-                  : `${formatBytes(overview.analysis.managedUsedBytes)} managed`}
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
-                {overview.analysis.totalFiles}{' '}
-                {overview.analysis.totalFiles === 1 ? 'file' : 'files'} ·{' '}
-                {overview.analysis.totalFolders}{' '}
-                {overview.analysis.totalFolders === 1 ? 'folder' : 'folders'} ·{' '}
-                {formatBytes(overview.analysis.managedUsedBytes)} in workspace
-              </p>
-            </div>
+      {/* Hero Internal Storage Card (Matching Reference Mockup 1) */}
+      <button
+        type="button"
+        onClick={() => onNavigate('internal', '')}
+        className="w-full text-left rounded-3xl p-4 sm:p-5 bg-white dark:bg-gradient-to-br dark:from-[#121c33] dark:via-[#0f172a] dark:to-[#0c1324] border border-slate-200/90 dark:border-blue-500/20 shadow-xs hover:border-blue-400 dark:hover:border-blue-400/40 transition-all flex items-center gap-4 sm:gap-6 cursor-pointer group"
+      >
+        <div className="relative w-20 h-20 sm:w-22 sm:h-22 shrink-0 flex items-center justify-center">
+          <svg className="w-full h-full -rotate-90" viewBox="0 0 84 84" aria-hidden="true">
+            <defs>
+              <linearGradient id="nexusRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="#22d3ee" />
+                <stop offset="55%" stopColor="#3b82f6" />
+                <stop offset="100%" stopColor="#2563eb" />
+              </linearGradient>
+            </defs>
+            <circle
+              cx="42"
+              cy="42"
+              r={radius}
+              stroke="currentColor"
+              strokeWidth="7"
+              fill="none"
+              className="text-slate-200 dark:text-slate-800"
+            />
+            <circle
+              cx="42"
+              cy="42"
+              r={radius}
+              stroke="url(#nexusRingGrad)"
+              strokeWidth="7"
+              strokeLinecap="round"
+              fill="none"
+              strokeDasharray={circumference}
+              strokeDashoffset={strokeDashoffset}
+            />
+          </svg>
+          <div className="absolute inset-0 flex flex-col items-center justify-center">
+            <span className="font-display font-bold text-base sm:text-lg tabular-nums text-slate-900 dark:text-white leading-none">
+              {percentLabel}
+            </span>
+            {!totalBytes && (
+              <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">files</span>
+            )}
           </div>
+        </div>
 
-          <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={() => onNavigate('internal', '')}
-              className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              Browse Internal Storage
-              <ArrowRight className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('storage_analyzer')}
-              className="text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
-            >
-              View details
-            </button>
-          </div>
-        </section>
-
-        {/* Storage Volumes & Connected Cloud */}
-        <section
-          aria-label="Storage Locations"
-          className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] p-6"
-        >
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-              Storage Locations
+        <div className="flex-1 min-w-0 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+              Internal Storage
             </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('cloud')}
-              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              Manage Cloud
-            </button>
+            <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-blue-500 group-hover:translate-x-0.5 transition-all shrink-0" />
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {overview.locations.map((loc) => {
-              const Icon =
-                loc.providerId === 'local_internal'
-                  ? HardDrive
-                  : loc.providerId === 'local_sdcard'
-                  ? MemoryStick
-                  : Usb;
-              const targetSection: NavSection =
-                loc.providerId === 'local_internal'
-                  ? 'internal'
-                  : loc.providerId === 'local_sdcard'
-                  ? 'sdcard'
-                  : 'usb';
-              return (
-                <button
-                  key={loc.id}
-                  type="button"
-                  onClick={() => onNavigate(targetSection, '')}
-                  className="text-left p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-blue-500/50 dark:hover:border-blue-400/50 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start gap-3"
-                >
-                  <span
-                    className={`w-10 h-10 rounded-xl shrink-0 inline-flex items-center justify-center ${
-                      loc.available
-                        ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
-                        : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    <Icon className="w-5 h-5" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {loc.label}
-                      </span>
-                      <span
-                        className={`text-xs font-medium shrink-0 ${
-                          loc.available
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-slate-500 dark:text-slate-400'
-                        }`}
-                      >
-                        {loc.available ? 'Active' : 'Unavailable'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                      {loc.subtitle}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
-
-            {/* Live Google Drive Location Card */}
-            <button
-              type="button"
-              onClick={() => onNavigate('google_drive')}
-              className="text-left p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-blue-500/50 dark:hover:border-blue-400/50 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start gap-3"
-            >
-              <span
-                className={`w-10 h-10 rounded-xl shrink-0 inline-flex items-center justify-center ${
-                  firebaseUser && hasDriveToken
-                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                    : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
-                }`}
-              >
-                <Cloud className="w-5 h-5" />
+          <div className="text-sm font-medium tabular-nums text-slate-700 dark:text-slate-200">
+            <span>{formatBytes(usedBytes)}</span>
+            {totalBytes ? (
+              <span className="text-slate-400 dark:text-slate-400"> / {formatBytes(totalBytes)}</span>
+            ) : (
+              <span className="text-slate-500 dark:text-slate-400 font-normal">
+                {' '}· {overview.analysis.totalFiles} files · {overview.analysis.totalFolders} folders
               </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    Google Drive
-                  </span>
-                  <span
-                    className={`text-xs font-medium shrink-0 ${
-                      firebaseUser && hasDriveToken
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-blue-600 dark:text-blue-400'
-                    }`}
-                  >
-                    {firebaseUser && hasDriveToken
-                      ? 'Connected'
-                      : firebaseUser
-                      ? 'Reconnect'
-                      : 'Sign in'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                  {firebaseUser
-                    ? firebaseUser.email || firebaseUser.displayName || 'Google Workspace'
-                    : 'Browse, upload & sync with Firebase'}
-                </p>
-              </div>
-            </button>
-
-            {connectedClouds.length > 0 &&
-              connectedClouds.slice(0, 2).map((acct) => (
-                <button
-                  key={acct.id}
-                  type="button"
-                  onClick={() => onOpenCloudAccount(acct.providerId, acct.id, '')}
-                  className="text-left p-3.5 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:border-blue-500/50 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-start gap-3"
-                >
-                  <span className="w-10 h-10 rounded-xl shrink-0 inline-flex items-center justify-center bg-sky-500/15 text-sky-600 dark:text-sky-400">
-                    <Cloud className="w-5 h-5" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {acct.displayName}
-                      </span>
-                      <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                        Connected
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                      {acct.providerName} · {acct.accountIdentity}
-                    </p>
-                  </div>
-                </button>
-              ))}
+            )}
           </div>
-        </section>
-      </div>
-
-      {/* Category Breakdown */}
-      <section aria-label="Your Files by Category">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">Your Files</h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('storage_analyzer')}
-            className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-          >
-            Full Storage Analysis
-          </button>
+          <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800/90 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-blue-500 to-blue-600 transition-all duration-500"
+              style={{ width: `${Math.max(6, visualPercent)}%` }}
+            />
+          </div>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {categoryCards.map((card) => {
-            const Icon = card.icon;
+      </button>
+
+      {/* 4-Tile Storage Locations Strip */}
+      <section aria-label="Storage Locations">
+        <div className="grid grid-cols-4 gap-2.5 sm:gap-3.5">
+          {storageTiles.map((tile) => {
+            const Icon = tile.icon;
             return (
               <button
-                key={card.key}
+                key={tile.id}
                 type="button"
-                onClick={() => onNavigate('internal', '', card.key)}
-                className="text-left rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] p-4 hover:border-blue-500/50 transition-colors flex items-center gap-3.5"
+                onClick={tile.onClick}
+                className={`rounded-2xl p-3 sm:p-4 border transition-all flex flex-col items-center justify-center text-center gap-1.5 min-h-[92px] sm:min-h-[104px] cursor-pointer active:scale-[0.98] ${tile.bg}`}
               >
-                <span
-                  className={`w-11 h-11 rounded-xl shrink-0 inline-flex items-center justify-center ${card.accent}`}
-                >
-                  <Icon className="w-5 h-5" />
+                <Icon className={`w-6 h-6 sm:w-7 sm:h-7 ${tile.iconColor}`} />
+                <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 leading-tight">
+                  {tile.label}
                 </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {card.label}
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    {card.count} {card.count === 1 ? 'file' : 'files'} · {formatBytes(card.bytes)}
-                  </div>
-                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate max-w-full">
+                  {tile.sub}
+                </span>
               </button>
             );
           })}
         </div>
       </section>
 
-      {/* Bottom Split: Recent Files + Quick Access (Bookmarks, Favorites, Recycle Bin, Transfers) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Recent Files */}
-        <section
-          aria-label="Recent Files"
-          className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] overflow-hidden"
-        >
-          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-              Recent Files
-            </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('recent')}
-              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              See all
-            </button>
-          </div>
+      {/* Quick Access */}
+      <section aria-label="Quick Access" className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+            Quick Access
+          </h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('tools')}
+            className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+          >
+            <span>See All</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-4 gap-2.5 sm:gap-3.5">
+          {quickAccessTiles.map((tile) => {
+            const Icon = tile.icon;
+            return (
+              <button
+                key={tile.id}
+                type="button"
+                onClick={tile.onClick}
+                className="rounded-2xl p-3 sm:p-4 bg-white dark:bg-[#11192c] border border-slate-200/90 dark:border-slate-800/90 hover:border-blue-400/60 dark:hover:border-blue-500/40 shadow-2xs transition-all flex flex-col items-center justify-center text-center gap-1.5 min-h-[88px] cursor-pointer active:scale-[0.98]"
+              >
+                <Icon className={`w-5 h-5 sm:w-6 sm:h-6 ${tile.iconColor}`} />
+                <span className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                  {tile.label}
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  ({tile.count})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* File Categories (8-tile 4x2 grid) */}
+      <section aria-label="File Categories" className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+            File Categories
+          </h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('storage_analyzer')}
+            className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+          >
+            <span>Analyzer</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-4 gap-2.5 sm:gap-3.5">
+          {categoryCards.map((cat) => {
+            const Icon = cat.icon;
+            return (
+              <button
+                key={cat.key}
+                type="button"
+                onClick={cat.onClick}
+                className="rounded-2xl p-3 sm:p-4 bg-white dark:bg-[#11192c] border border-slate-200/90 dark:border-slate-800/90 hover:border-blue-400/60 dark:hover:border-blue-500/40 shadow-2xs transition-all flex flex-col items-center justify-center text-center gap-1.5 min-h-[86px] cursor-pointer active:scale-[0.98]"
+              >
+                <Icon className={`w-5 h-5 sm:w-6 sm:h-6 ${cat.color}`} />
+                <span className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                  {cat.label}
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  ({formatBytes(cat.bytes)})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Recent Files */}
+      <section aria-label="Recent Files" className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+            Recent Files
+          </h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('recent')}
+            className="inline-flex items-center gap-1 text-xs sm:text-sm font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+          >
+            <span>See All</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="rounded-2xl bg-white dark:bg-[#11192c] border border-slate-200/90 dark:border-slate-800/90 divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
           {overview.recentFiles.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-              No files found in Internal Storage yet.
+            <div className="p-6 text-center text-sm text-slate-500 dark:text-slate-400">
+              No recent files found yet. Open{' '}
+              <button
+                type="button"
+                onClick={() => onNavigate('internal', '')}
+                className="text-blue-600 dark:text-blue-400 font-semibold hover:underline"
+              >
+                Internal Storage
+              </button>{' '}
+              to create or browse files.
             </div>
           ) : (
-            <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {overview.recentFiles.slice(0, 6).map((item) => (
-                <li
-                  key={item.id}
-                  className="px-5 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+            overview.recentFiles.slice(0, 5).map((file) => (
+              <div
+                key={file.id}
+                className="flex items-center gap-3 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenItem(file)}
+                  className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
                 >
-                  <button
-                    type="button"
-                    onClick={() => onOpenItem(item)}
-                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
-                  >
-                    <FileIcon
-                      isDirectory={item.isDirectory}
-                      extension={item.extension}
-                      mimeType={item.mimeType}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {item.name}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                        /{item.parentId || 'Internal'} · {formatBytes(item.size)} ·{' '}
-                        {formatRelativeTime(item.modifiedAt)}
-                      </div>
+                  <FileIcon
+                    isDirectory={file.isDirectory}
+                    extension={file.extension}
+                    mimeType={file.mimeType}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {file.name}
                     </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenWithItem(item)}
-                    aria-label={`Open with options for ${item.name}`}
-                    className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-700/60"
-                  >
-                    <MoreVertical className="w-4 h-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                      {formatBytes(file.size)} · {formatRelativeTime(file.modifiedAt)}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenWithItem(file)}
+                  aria-label={`More actions for ${file.name}`}
+                  className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+              </div>
+            ))
           )}
-        </section>
-
-        {/* Shortcuts, Recycle Bin & Recent Operations */}
-        <div className="lg:col-span-5 space-y-6">
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] p-5">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50 mb-3">
-              Quick Access
-            </h2>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                onClick={() => onNavigate('favorites')}
-                className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left flex items-center gap-2.5"
-              >
-                <Star className="w-4 h-4 text-amber-500 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Favorites
-                  </div>
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    {overview.favorites.length}{' '}
-                    {overview.favorites.length === 1 ? 'item' : 'items'}
-                  </div>
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('bookmarks')}
-                className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left flex items-center gap-2.5"
-              >
-                <Bookmark className="w-4 h-4 text-blue-500 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Bookmarks
-                  </div>
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    {overview.bookmarks.length} saved
-                  </div>
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('recycle_bin')}
-                className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left flex items-center gap-2.5"
-              >
-                <Trash2 className="w-4 h-4 text-rose-500 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Recycle Bin
-                  </div>
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    {overview.recycleBinCount}{' '}
-                    {overview.recycleBinCount === 1 ? 'item' : 'items'}
-                  </div>
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('archives')}
-                className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left flex items-center gap-2.5"
-              >
-                <FolderOpen className="w-4 h-4 text-orange-500 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                    Archives
-                  </div>
-                  <div className="text-xs text-slate-500">ZIP / TAR</div>
-                </div>
-              </button>
-            </div>
-          </section>
-
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#161d2d] p-5">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-                Recent Operations
-              </h2>
-              <button
-                type="button"
-                onClick={() => onNavigate('transfers')}
-                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
-              >
-                History
-              </button>
-            </div>
-            {overview.operations.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                File transfers, archive tasks, and sync operations will appear here.
-              </p>
-            ) : (
-              <ul className="space-y-2.5">
-                {overview.operations.slice(0, 4).map((op) => (
-                  <li key={op.id} className="text-xs flex items-center justify-between gap-3">
-                    <span className="text-slate-800 dark:text-slate-200 truncate font-medium">
-                      {op.title}
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
-                      {formatRelativeTime(op.createdAt)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
         </div>
+      </section>
+
+      {/* Connect Cloud Storage Banner (Matching Reference Mockup 1) */}
+      <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-blue-600 via-blue-600 to-sky-500 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-11 h-11 rounded-2xl bg-white/15 backdrop-blur-xs flex items-center justify-center shrink-0">
+            <Cloud className="w-6 h-6 text-white" />
+          </div>
+          <div className="min-w-0">
+            <div className="font-display font-bold text-base leading-tight">
+              {firebaseUser && hasDriveToken
+                ? `Google Drive Connected (${firebaseUser.email || firebaseUser.displayName})`
+                : 'Connect Cloud Storage'}
+            </div>
+            <p className="text-xs sm:text-sm text-blue-100 mt-0.5 truncate">
+              {firebaseUser && hasDriveToken
+                ? 'Browse, upload, and sync your Google Drive files seamlessly.'
+                : 'Access Google Drive, WebDAV, SFTP & more in one place.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigate(firebaseUser ? 'google_drive' : 'cloud')}
+          className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full bg-white text-blue-700 font-semibold text-sm hover:bg-blue-50 active:scale-[0.98] transition-all shrink-0 cursor-pointer whitespace-nowrap"
+        >
+          <span>{firebaseUser ? 'Open Drive' : 'Connect Now'}</span>
+          <ArrowRight className="w-4 h-4" />
+        </button>
       </div>
     </div>
   );

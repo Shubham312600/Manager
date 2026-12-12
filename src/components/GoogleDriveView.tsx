@@ -620,7 +620,7 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
   if (!authReady) {
     return (
       <div className="p-8 max-w-4xl mx-auto">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-8 animate-pulse space-y-4">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-8 animate-pulse space-y-4">
           <div className="h-6 w-48 rounded bg-slate-200 dark:bg-slate-800" />
           <div className="h-4 w-96 rounded bg-slate-200 dark:bg-slate-800" />
         </div>
@@ -630,15 +630,15 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
 
   if (!user || !hasDriveToken) {
     return (
-      <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-6">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-6 lg:p-10 space-y-6">
+      <div className="p-4 sm:p-5 lg:p-8 max-w-5xl mx-auto space-y-6">
+        <div className="rounded-3xl border border-indigo-200/80 dark:border-indigo-500/25 bg-white dark:bg-[#11192c] p-6 lg:p-10 space-y-6 shadow-sm">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-4">
-              <span className="w-12 h-12 rounded-2xl bg-blue-600/12 text-blue-600 dark:text-blue-400 inline-flex items-center justify-center shrink-0">
+              <span className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500/15 to-violet-500/20 text-indigo-600 dark:text-violet-400 inline-flex items-center justify-center shrink-0">
                 <Cloud className="w-6 h-6" />
               </span>
               <div>
-                <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
+                <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
                   Google Drive
                 </h1>
                 <p className="text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-xl">
@@ -749,30 +749,32 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
 
   return (
     <div className="p-4 lg:p-6 max-w-[1440px] mx-auto space-y-5">
-      {/* Top Bar: Header, Quota & Primary Actions */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-4">
+      {/* Top Bar: Account Card, Quota & Primary Actions (Reference Image 5 Right) */}
+      <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-500/25 bg-white dark:bg-[#11192c] p-5 space-y-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-50 truncate">
-                Google Drive
-              </h1>
-              <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                Connected
-              </span>
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-11 h-11 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-indigo-500/30 shadow-xs inline-flex items-center justify-center shrink-0 font-display font-bold text-lg text-indigo-600 dark:text-violet-400">
+              G
+            </span>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-lg sm:text-xl font-display font-bold text-slate-900 dark:text-white truncate">
+                  {about?.user.emailAddress || user.email || 'Google Drive'}
+                </h1>
+                <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                  Connected
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+                {about
+                  ? `${formatBytes(about.storageQuota.usage)}${
+                      about.storageQuota.limit
+                        ? ` of ${formatBytes(about.storageQuota.limit)} used (${quotaPercent}%)`
+                        : ' used'
+                    }`
+                  : 'Google Drive Live Storage'}
+              </p>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-              {about?.user.emailAddress || user.email}
-              {about && (
-                <>
-                  {' '}
-                  · {formatBytes(about.storageQuota.usage)}
-                  {about.storageQuota.limit
-                    ? ` of ${formatBytes(about.storageQuota.limit)} used (${quotaPercent}%)`
-                    : ' used'}
-                </>
-              )}
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -870,9 +872,9 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
                       setBreadcrumbs([{ id: 'root', name: 'My Drive' }]);
                     }
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                     section === t.id
-                      ? 'bg-white dark:bg-[#161d2d] text-blue-600 dark:text-blue-400 shadow-xs'
+                      ? 'bg-violet-600 text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
@@ -1194,7 +1196,13 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
                       }}
                       className="flex items-center gap-3 min-w-0 flex-1 text-left"
                     >
-                      <FileIcon isDirectory={isDir} extension={ext} mimeType={file.mimeType} />
+                      {isDir ? (
+                        <span className="w-10 h-10 rounded-xl bg-violet-500/15 text-violet-600 dark:text-violet-400 inline-flex items-center justify-center shrink-0">
+                          <Folder className="w-5 h-5 fill-violet-500/80 text-violet-500" />
+                        </span>
+                      ) : (
+                        <FileIcon isDirectory={false} extension={ext} mimeType={file.mimeType} />
+                      )}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                           <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">

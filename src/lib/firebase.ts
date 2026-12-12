@@ -1,20 +1,40 @@
+import { Capacitor } from '@capacitor/core';
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Google Workspace OAuth scopes requested via Firebase Auth popup flow
+// Google Workspace OAuth scopes requested via Firebase Auth
 export const SCOPES = ['https://www.googleapis.com/auth/drive'];
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+
+function createFirebaseAuth(): Auth {
+  try {
+    return initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    return getAuth(app);
+  }
+}
+
+export const auth = createFirebaseAuth();
 
 const googleProvider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
@@ -97,17 +117,43 @@ export function handleFirestoreError(
 let isSigningIn = false;
 // Strictly in-memory OAuth access token cache — NEVER persisted in localStorage/sessionStorage
 let cachedAccessToken: string | null = null;
+let redirectChecked = false;
 
 export const initAuth = (
-  onAuthChange?: (state: { user: User | null; accessToken: string | null }) => void
+  onAuthChange?: (state: { user: User | null; accessToken: string | null; error?: string | null }) => void
 ): (() => void) => {
+  // Resolve any pending Google OAuth redirect result (critical on native Android & mobile browsers)
+  if (!redirectChecked) {
+    redirectChecked = true;
+    void getRedirectResult(auth, browserPopupRedirectResolver)
+      .then((result) => {
+        if (!result) return;
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (credential?.accessToken) {
+          cachedAccessToken = credential.accessToken;
+        }
+        onAuthChange?.({
+          user: result.user,
+          accessToken: cachedAccessToken,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Google redirect sign-in failed.';
+        onAuthChange?.({
+          user: auth.currentUser,
+          accessToken: cachedAccessToken,
+          error: msg,
+        });
+      });
+  }
+
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
         onAuthChange?.({ user, accessToken: cachedAccessToken });
       } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        onAuthChange?.({ user, accessToken: null });
+        onAuthChange?.({ user, accessToken: cachedAccessToken });
       }
     } else {
       cachedAccessToken = null;
@@ -116,16 +162,36 @@ export const initAuth = (
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
+export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Failed to obtain Google Drive access token from sign-in.');
+
+    // On native Android / Capacitor WebView, signInWithPopup opens external Chrome without
+    // window.opener and fails with "The requested action is invalid." Use redirect flow instead.
+    if (Capacitor.isNativePlatform()) {
+      await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
+      return null;
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
+
+    try {
+      const result = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error('Failed to obtain Google Drive access token from sign-in.');
+      }
+      cachedAccessToken = credential.accessToken;
+      return { user: result.user, accessToken: cachedAccessToken };
+    } catch (popupErr) {
+      const code = (popupErr as { code?: string })?.code || '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
+        return null;
+      }
+      throw popupErr;
+    }
   } finally {
     isSigningIn = false;
   }

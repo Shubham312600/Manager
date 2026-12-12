@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import JSZip from 'jszip';
 import { computeLineDiff } from './diffEngine';
+import { getNativeStorageStats, type NativeStorageStats } from './capacitorNative';
 import type {
   AppAssociationMode,
   AppAssociationRecord,
@@ -103,65 +104,19 @@ function writeRawStorage(key: string, value: string): void {
 }
 
 function createInitialState(): StandaloneState {
-  const now = Date.now();
   return {
     preferences: { ...DEFAULT_USER_PREFERENCES },
     manualOrders: {},
     folderConfigs: {},
     customGroups: [],
-    bookmarks: [
-      {
-        id: 'bm_documents',
-        label: 'Documents',
-        storageProviderId: 'local_internal',
-        accountId: null,
-        targetPath: 'Documents',
-        orderIndex: 0,
-        createdAt: now,
-      },
-      {
-        id: 'bm_downloads',
-        label: 'Download',
-        storageProviderId: 'local_internal',
-        accountId: null,
-        targetPath: 'Download',
-        orderIndex: 1,
-        createdAt: now,
-      },
-    ],
+    bookmarks: [],
     favorites: [],
     associations: [],
     recycleBin: [],
     operations: [],
     excludedFolders: [],
     backups: [],
-    virtualFiles: {
-      Documents: {
-        path: 'Documents',
-        isDirectory: true,
-        content: '',
-        size: 0,
-        createdAt: now,
-        modifiedAt: now,
-      },
-      Download: {
-        path: 'Download',
-        isDirectory: true,
-        content: '',
-        size: 0,
-        createdAt: now,
-        modifiedAt: now,
-      },
-      'Documents/Welcome.md': {
-        path: 'Documents/Welcome.md',
-        isDirectory: false,
-        content:
-          '# Welcome to Nexus File Manager\n\nRunning in standalone device mode. Sign in with Google Drive or browse local folders directly.\n',
-        size: 129,
-        createdAt: now,
-        modifiedAt: now,
-      },
-    },
+    virtualFiles: {},
   };
 }
 
@@ -274,14 +229,17 @@ function inferMimeType(name: string, isDirectory: boolean): string {
   return map[ext] || 'application/octet-stream';
 }
 
-function classifyCategory(ext: string): 'documents' | 'images' | 'videos' | 'audio' | 'archives' | 'code' | 'other' {
+function classifyCategory(
+  ext: string
+): 'documents' | 'images' | 'videos' | 'audio' | 'archives' | 'apps' | 'code' | 'other' {
   if (['pdf', 'doc', 'docx', 'txt', 'md', 'rtf', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext)) {
     return 'documents';
   }
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic'].includes(ext)) return 'images';
   if (['mp4', 'mkv', 'webm', 'mov', 'avi'].includes(ext)) return 'videos';
   if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'].includes(ext)) return 'audio';
-  if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'apk'].includes(ext)) return 'archives';
+  if (['apk', 'aab', 'xapk', 'apkm'].includes(ext)) return 'apps';
+  if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar'].includes(ext)) return 'archives';
   if (['js', 'ts', 'tsx', 'jsx', 'json', 'html', 'css', 'py', 'java', 'kt', 'xml', 'yaml', 'yml', 'sh'].includes(ext)) {
     return 'code';
   }
@@ -478,12 +436,25 @@ async function listItemsInDirectory(
   return items;
 }
 
+const SKIP_SCAN_FOLDERS = new Set(['android', '.thumbnails', '.cache', 'lost.dir', 'node_modules']);
+const PRIORITY_SCAN_FOLDERS = new Set([
+  'download',
+  'downloads',
+  'documents',
+  'dcim',
+  'pictures',
+  'movies',
+  'music',
+  'recordings',
+  'podcasts',
+]);
+
 async function collectFilesRecursive(
   providerId: StorageProviderId,
   basePath: string,
   state: StandaloneState,
   maxDepth = 3,
-  maxFiles = 250
+  maxFiles = 800
 ): Promise<StorageItem[]> {
   const collected: StorageItem[] = [];
 
@@ -496,8 +467,15 @@ async function collectFilesRecursive(
       state.preferences.showHiddenFiles,
       state
     );
-    for (const entry of entries) {
+    const prioritized = [...entries].sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? 1 : -1;
+      const aPri = PRIORITY_SCAN_FOLDERS.has(a.name.toLowerCase()) ? 0 : 1;
+      const bPri = PRIORITY_SCAN_FOLDERS.has(b.name.toLowerCase()) ? 0 : 1;
+      return aPri - bPri;
+    });
+    for (const entry of prioritized) {
       if (collected.length >= maxFiles) break;
+      if (entry.isDirectory && SKIP_SCAN_FOLDERS.has(entry.name.toLowerCase())) continue;
       collected.push(entry);
       if (entry.isDirectory && depth < maxDepth) {
         await walk(entry.path, depth + 1);
@@ -509,15 +487,21 @@ async function collectFilesRecursive(
   return collected;
 }
 
-function buildAnalysisFromItems(items: StorageItem[], state: StandaloneState): StorageAnalysisReport {
+function buildAnalysisFromItems(
+  items: StorageItem[],
+  state: StandaloneState,
+  nativeStats: NativeStorageStats | null
+): StorageAnalysisReport {
   const catDefs = [
-    { key: 'documents', label: 'Documents', color: '#10b981' },
-    { key: 'images', label: 'Images', color: '#3b82f6' },
+    { key: 'images', label: 'Images', color: '#ec4899' },
     { key: 'videos', label: 'Videos', color: '#8b5cf6' },
-    { key: 'audio', label: 'Audio', color: '#ec4899' },
-    { key: 'archives', label: 'Archives', color: '#f97316' },
-    { key: 'code', label: 'Code & Config', color: '#6366f1' },
-    { key: 'other', label: 'Other', color: '#64748b' },
+    { key: 'documents', label: 'Documents', color: '#3b82f6' },
+    { key: 'audio', label: 'Music', color: '#10b981' },
+    { key: 'archives', label: 'Archives', color: '#f59e0b' },
+    { key: 'apps', label: 'Apps', color: '#06b6d4' },
+    { key: 'downloads', label: 'Downloads', color: '#6366f1' },
+    { key: 'code', label: 'Code & Config', color: '#0ea5e9' },
+    { key: 'other', label: 'Others', color: '#64748b' },
   ];
   const stats = new Map(catDefs.map((c) => [c.key, { ...c, bytes: 0, fileCount: 0 }]));
 
@@ -541,6 +525,13 @@ function buildAnalysisFromItems(items: StorageItem[], state: StandaloneState): S
       const entry = stats.get(cat) || stats.get('other')!;
       entry.bytes += item.size;
       entry.fileCount += 1;
+
+      const lowerPath = item.path.toLowerCase();
+      if (lowerPath.startsWith('download/') || lowerPath.startsWith('downloads/')) {
+        const dl = stats.get('downloads')!;
+        dl.bytes += item.size;
+        dl.fileCount += 1;
+      }
 
       const parent = item.parentId || '';
       if (parent) {
@@ -574,13 +565,15 @@ function buildAnalysisFromItems(items: StorageItem[], state: StandaloneState): S
     .slice(0, 8);
 
   const recycleBinBytes = state.recycleBin.reduce((sum, e) => sum + (e.size || 0), 0);
+  const volumeTotalBytes = nativeStats?.internal?.totalBytes ?? null;
+  const volumeFreeBytes = nativeStats?.internal?.freeBytes ?? null;
 
   return {
     scannedAt: Date.now(),
-    volumeTotalBytes: null,
-    volumeFreeBytes: null,
+    volumeTotalBytes,
+    volumeFreeBytes,
     managedUsedBytes,
-    isVolumeEstimated: true,
+    isVolumeEstimated: volumeTotalBytes === null,
     totalFiles,
     totalFolders,
     categories: Array.from(stats.values()),
@@ -592,12 +585,20 @@ function buildAnalysisFromItems(items: StorageItem[], state: StandaloneState): S
   };
 }
 
-function getDefaultLocations(managedUsedBytes: number): StorageLocation[] {
+function getDefaultLocations(
+  managedUsedBytes: number,
+  nativeStats: NativeStorageStats | null
+): StorageLocation[] {
+  const internalStat = nativeStats?.internal;
+  const sdStat = nativeStats?.sdCard;
+  const usbStat = nativeStats?.usbOtg;
+
   const nativeSubtitle = isNativeFilesystemAvailable()
-    ? resolvedNativeDirectory === Directory.ExternalStorage
-      ? 'Android Internal Storage (/storage/emulated/0)'
-      : 'Android Device App Storage'
-    : 'Standalone Local Storage';
+    ? internalStat?.path ||
+      (resolvedNativeDirectory === Directory.ExternalStorage
+        ? 'Android Internal Storage (/storage/emulated/0)'
+        : 'Android Device Storage')
+    : 'Local Storage';
 
   const localCapabilities = {
     canRead: true,
@@ -624,10 +625,10 @@ function getDefaultLocations(managedUsedBytes: number): StorageLocation[] {
       label: 'Internal Storage',
       subtitle: nativeSubtitle,
       available: true,
-      totalBytes: null,
-      usedBytes: managedUsedBytes,
-      freeBytes: null,
-      isEstimated: true,
+      totalBytes: internalStat?.totalBytes ?? null,
+      usedBytes: internalStat?.usedBytes ?? managedUsedBytes,
+      freeBytes: internalStat?.freeBytes ?? null,
+      isEstimated: !internalStat,
       capabilities: localCapabilities,
     },
     {
@@ -635,20 +636,32 @@ function getDefaultLocations(managedUsedBytes: number): StorageLocation[] {
       providerId: 'local_sdcard',
       accountId: null,
       label: 'SD Card',
-      subtitle: 'Removable media',
-      available: false,
-      availabilityReason: 'No removable SD card mounted or accessible via scoped storage.',
-      capabilities: { ...localCapabilities, canRead: false, canWrite: false, canDelete: false },
+      subtitle: sdStat ? sdStat.path : 'Removable media',
+      available: Boolean(sdStat),
+      totalBytes: sdStat?.totalBytes ?? null,
+      usedBytes: sdStat?.usedBytes ?? null,
+      freeBytes: sdStat?.freeBytes ?? null,
+      isEstimated: false,
+      availabilityReason: sdStat ? undefined : 'No removable SD card is mounted on this device.',
+      capabilities: sdStat
+        ? localCapabilities
+        : { ...localCapabilities, canRead: false, canWrite: false, canDelete: false },
     },
     {
       id: 'local_usb',
       providerId: 'local_usb',
       accountId: null,
       label: 'USB OTG',
-      subtitle: 'External USB storage',
-      available: false,
-      availabilityReason: 'No USB OTG drive connected.',
-      capabilities: { ...localCapabilities, canRead: false, canWrite: false, canDelete: false },
+      subtitle: usbStat ? usbStat.path : 'External USB storage',
+      available: Boolean(usbStat),
+      totalBytes: usbStat?.totalBytes ?? null,
+      usedBytes: usbStat?.usedBytes ?? null,
+      freeBytes: usbStat?.freeBytes ?? null,
+      isEstimated: false,
+      availabilityReason: usbStat ? undefined : 'No USB OTG drive is connected to this device.',
+      capabilities: usbStat
+        ? localCapabilities
+        : { ...localCapabilities, canRead: false, canWrite: false, canDelete: false },
     },
   ];
 }
@@ -680,15 +693,16 @@ export const standaloneApi = {
     if (isNativeFilesystemAvailable()) {
       await getNativeBaseDirectory();
     }
-    const items = await collectFilesRecursive('local_internal', '', state, 2, 160);
-    const analysis = buildAnalysisFromItems(items, state);
+    const nativeStats = getNativeStorageStats();
+    const items = await collectFilesRecursive('local_internal', '', state, 4, 1500);
+    const analysis = buildAnalysisFromItems(items, state, nativeStats);
     const recentFiles = items
       .filter((i) => !i.isDirectory)
       .sort((a, b) => b.modifiedAt - a.modifiedAt)
       .slice(0, 12);
 
     return {
-      locations: getDefaultLocations(analysis.managedUsedBytes),
+      locations: getDefaultLocations(analysis.managedUsedBytes, nativeStats),
       recentFiles,
       favorites: state.favorites,
       bookmarks: [...state.bookmarks].sort((a, b) => a.orderIndex - b.orderIndex),
@@ -705,9 +719,10 @@ export const standaloneApi = {
     if (isNativeFilesystemAvailable()) {
       await getNativeBaseDirectory();
     }
-    const items = await collectFilesRecursive('local_internal', '', state, 1, 80);
+    const nativeStats = getNativeStorageStats();
+    const items = await collectFilesRecursive('local_internal', '', state, 2, 300);
     const used = items.filter((i) => !i.isDirectory).reduce((s, i) => s + i.size, 0);
-    return { locations: getDefaultLocations(used) };
+    return { locations: getDefaultLocations(used, nativeStats) };
   },
 
   async listDirectory(
@@ -1196,14 +1211,21 @@ export const standaloneApi = {
     showHidden?: boolean;
   }): Promise<{ results: StorageItem[] }> {
     const state = loadState();
-    const all = await collectFilesRecursive(params.providerId, params.basePath || '', state, 3, 250);
+    const all = await collectFilesRecursive(params.providerId, params.basePath || '', state, 4, 1000);
     const query = (params.q || '').trim().toLowerCase();
     const results = all.filter((item) => {
       if (!params.showHidden && item.isHidden) return false;
-      if (params.category && !item.isDirectory && classifyCategory(item.extension) !== params.category) {
-        return false;
+      if (params.category) {
+        if (item.isDirectory) return false;
+        if (params.category === 'downloads') {
+          const lowerPath = item.path.toLowerCase();
+          if (!lowerPath.startsWith('download/') && !lowerPath.startsWith('downloads/')) {
+            return false;
+          }
+        } else if (classifyCategory(item.extension) !== params.category) {
+          return false;
+        }
       }
-      if (params.category && item.isDirectory) return false;
       if (!query) return true;
       return item.name.toLowerCase().includes(query) || item.path.toLowerCase().includes(query);
     });
@@ -1650,8 +1672,8 @@ export const standaloneApi = {
 
   async getStorageAnalysis(): Promise<StorageAnalysisReport> {
     const state = loadState();
-    const items = await collectFilesRecursive('local_internal', '', state, 3, 250);
-    return buildAnalysisFromItems(items, state);
+    const items = await collectFilesRecursive('local_internal', '', state, 4, 1500);
+    return buildAnalysisFromItems(items, state, getNativeStorageStats());
   },
 
   async getBookmarks(): Promise<{ bookmarks: BookmarkEntry[] }> {

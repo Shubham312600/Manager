@@ -490,12 +490,13 @@ export const FileCompareView: React.FC<{
   initialRightPath?: string;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({
-  initialLeftPath = 'Documents/Report_v1.md',
-  initialRightPath = 'Documents/Report_v2.md',
+  initialLeftPath = '',
+  initialRightPath = '',
   onNotify,
 }) => {
   const [leftPath, setLeftPath] = useState(initialLeftPath);
   const [rightPath, setRightPath] = useState(initialRightPath);
+  const [availableFiles, setAvailableFiles] = useState<string[]>([]);
   const [result, setResult] = useState<FileCompareResult | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -503,6 +504,27 @@ export const FileCompareView: React.FC<{
     setLeftPath(initialLeftPath);
     setRightPath(initialRightPath);
   }, [initialLeftPath, initialRightPath]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .search({
+        providerId: 'local_internal',
+        accountId: null,
+        basePath: '',
+        q: '',
+        showHidden: false,
+      })
+      .then((res) => {
+        if (!active) return;
+        const paths = (res.results || []).filter((i) => !i.isDirectory).map((i) => i.path);
+        setAvailableFiles(paths);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const runCompare = useCallback(async () => {
     if (!leftPath.trim() || !rightPath.trim()) return;
@@ -519,24 +541,35 @@ export const FileCompareView: React.FC<{
   }, [leftPath, rightPath, onNotify]);
 
   useEffect(() => {
-    runCompare();
+    if (leftPath.trim() && rightPath.trim()) {
+      runCompare();
+    }
   }, [runCompare]);
 
   return (
     <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">File Comparison</h1>
+        <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
+          File Comparison
+        </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Compares metadata, cryptographic SHA-256 digests, and line-level text differences.
+          Compares metadata, cryptographic SHA-256 digests, and line-level text differences between
+          any two real files in your storage.
         </p>
       </div>
+
+      <datalist id="compare-real-files">
+        {availableFiles.map((p) => (
+          <option key={p} value={p} />
+        ))}
+      </datalist>
 
       <form
         onSubmit={(e) => {
           e.preventDefault();
           runCompare();
         }}
-        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
       >
         <div className="md:col-span-5">
           <label htmlFor="cmp-left" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
@@ -545,6 +578,8 @@ export const FileCompareView: React.FC<{
           <input
             id="cmp-left"
             type="text"
+            list="compare-real-files"
+            placeholder="Select or enter file path..."
             value={leftPath}
             onChange={(e) => setLeftPath(e.target.value)}
             className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
@@ -557,6 +592,8 @@ export const FileCompareView: React.FC<{
           <input
             id="cmp-right"
             type="text"
+            list="compare-real-files"
+            placeholder="Select or enter second file path..."
             value={rightPath}
             onChange={(e) => setRightPath(e.target.value)}
             className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
@@ -565,8 +602,8 @@ export const FileCompareView: React.FC<{
         <div className="md:col-span-2">
           <button
             type="submit"
-            disabled={loading}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+            disabled={loading || !leftPath.trim() || !rightPath.trim()}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-40"
           >
             <GitCompare className="w-4 h-4" />
             Compare

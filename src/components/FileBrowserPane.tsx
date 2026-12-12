@@ -131,6 +131,7 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState(initialCategoryFilter);
+  const [typeQuickFilter, setTypeQuickFilter] = useState<'all' | 'folders' | 'files'>('all');
   const [searchResults, setSearchResults] = useState<StorageItem[] | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
@@ -219,20 +220,25 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
 
   // Compute displayed items strictly according to ordering mode
   const displayedItems = useMemo(() => {
-    if (searchResults !== null) return searchResults;
-    if (viewConfig.orderingMode === 'manual') {
-      return applyManualOrder(items, manualOrder);
-    }
-    if (viewConfig.orderingMode === 'auto') {
-      return applyAutoSort(
+    let base: StorageItem[];
+    if (searchResults !== null) {
+      base = searchResults;
+    } else if (viewConfig.orderingMode === 'manual') {
+      base = applyManualOrder(items, manualOrder);
+    } else if (viewConfig.orderingMode === 'auto') {
+      base = applyAutoSort(
         items,
         viewConfig.autoSortField,
         viewConfig.autoSortDirection,
         viewConfig.foldersFirstInAuto
       );
+    } else {
+      base = applyManualOrder(items, manualOrder);
     }
-    return applyManualOrder(items, manualOrder);
-  }, [items, manualOrder, viewConfig, searchResults]);
+    if (typeQuickFilter === 'folders') return base.filter((i) => i.isDirectory);
+    if (typeQuickFilter === 'files') return base.filter((i) => !i.isDirectory);
+    return base;
+  }, [items, manualOrder, viewConfig, searchResults, typeQuickFilter]);
 
   const groupedItems = useMemo(() => {
     if (viewConfig.orderingMode !== 'custom_groups' || searchResults !== null) return null;
@@ -965,7 +971,7 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
   return (
     <div
       onClick={onActivate}
-      className={`flex flex-col h-full rounded-2xl border bg-white dark:bg-[#161d2d] overflow-hidden ${
+      className={`flex flex-col h-full rounded-2xl border bg-white dark:bg-[#11192c] overflow-hidden ${
         compact
           ? isActive
             ? 'border-blue-500/70 dark:border-blue-400/70'
@@ -973,6 +979,57 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
           : 'border-slate-200 dark:border-slate-800'
       }`}
     >
+      {/* Quick Category Filter Bar (Reference Files Design) */}
+      {!compact && (
+        <div className="px-4 pt-3 pb-2 border-b border-slate-100 dark:border-slate-800/80 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'folders', label: 'Folders' },
+              { id: 'files', label: 'Files' },
+              { id: 'images', label: 'Images' },
+              { id: 'videos', label: 'Videos' },
+              { id: 'audio', label: 'Audio' },
+              { id: 'documents', label: 'Docs' },
+              { id: 'archives', label: 'Archives' },
+            ] as const
+          ).map((chip) => {
+            const isActiveChip =
+              chip.id === 'all'
+                ? !categoryFilter && typeQuickFilter === 'all'
+                : chip.id === 'folders' || chip.id === 'files'
+                ? !categoryFilter && typeQuickFilter === chip.id
+                : categoryFilter === chip.id;
+
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => {
+                  if (chip.id === 'all') {
+                    setCategoryFilter('');
+                    setTypeQuickFilter('all');
+                  } else if (chip.id === 'folders' || chip.id === 'files') {
+                    setCategoryFilter('');
+                    setTypeQuickFilter(chip.id);
+                  } else {
+                    setTypeQuickFilter('all');
+                    setCategoryFilter(chip.id);
+                  }
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors ${
+                  isActiveChip
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Breadcrumb & Primary Toolbar */}
       <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

@@ -7,6 +7,7 @@ import {
   Cloud,
   Columns2,
   CopyCheck,
+  Folder,
   GitCompare,
   HardDrive,
   Home,
@@ -15,16 +16,18 @@ import {
   Moon,
   PieChart,
   MemoryStick,
+  Search,
   Settings,
   Star,
   Sun,
   Trash2,
   Usb,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useFirebase } from './context/FirebaseContext';
 import { api, type OverviewResponse } from './lib/api';
-import { registerAndroidBackButton, syncNativeStatusBar } from './lib/capacitorNative';
+import { onNativeResume, registerAndroidBackButton, syncNativeStatusBar } from './lib/capacitorNative';
 import {
   buildFileTypeKey,
   normalizeExtension,
@@ -62,6 +65,9 @@ import { CloudStorageView } from './components/CloudStorageView';
 import { GoogleDriveView } from './components/GoogleDriveView';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { SettingsView } from './components/SettingsView';
+import { ToolsHubView } from './components/ToolsHubView';
+import { ArchivesView } from './components/ArchivesView';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 
 const DEFAULT_PREFS: UserPreferences = {
   theme: 'dark',
@@ -91,6 +97,7 @@ export const App: React.FC = () => {
   } = useFirebase();
   const [section, setSection] = useState<NavSection>('home');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [driveTarget, setDriveTarget] = useState<{ folderId?: string; folderName?: string }>({});
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -133,8 +140,8 @@ export const App: React.FC = () => {
   } | null>(null);
   const [propertiesItem, setPropertiesItem] = useState<StorageItem | null>(null);
   const [comparePaths, setComparePaths] = useState<{ left: string; right: string }>({
-    left: 'Documents/Report_v1.md',
-    right: 'Documents/Report_v2.md',
+    left: '',
+    right: '',
   });
 
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -179,6 +186,14 @@ export const App: React.FC = () => {
     refreshOverview();
   }, [refreshOverview]);
 
+  // Refresh real Android storage stats & files when returning from system settings (e.g. All Files Access)
+  useEffect(() => {
+    return onNativeResume(() => {
+      void refreshOverview();
+      setBrowserRefreshTick((t) => t + 1);
+    });
+  }, [refreshOverview]);
+
   // Apply light/dark class on <html> and sync native Android StatusBar
   useEffect(() => {
     const isDark =
@@ -212,6 +227,10 @@ export const App: React.FC = () => {
         setPropertiesItem(null);
         return true;
       }
+      if (globalSearchOpen) {
+        setGlobalSearchOpen(false);
+        return true;
+      }
       if (mobileDrawerOpen) {
         setMobileDrawerOpen(false);
         return true;
@@ -228,6 +247,7 @@ export const App: React.FC = () => {
     compressPayload,
     openWithTarget,
     propertiesItem,
+    globalSearchOpen,
     mobileDrawerOpen,
     section,
   ]);
@@ -378,16 +398,6 @@ export const App: React.FC = () => {
         path,
         categoryFilter: category,
       });
-    } else if (nextSection === 'archives') {
-      setBrowserTarget({
-        providerId: 'local_internal',
-        accountId: null,
-        label: 'Internal Storage',
-        path: 'Archives',
-        categoryFilter: '',
-      });
-      setSection('internal');
-      return;
     }
     setSection(nextSection);
   };
@@ -447,6 +457,7 @@ export const App: React.FC = () => {
     {
       title: 'Tools',
       items: [
+        { id: 'tools', label: 'Tools Hub', icon: Wrench },
         { id: 'transfers', label: 'Transfers', icon: ArrowLeftRight },
         {
           id: 'recycle_bin',
@@ -464,31 +475,48 @@ export const App: React.FC = () => {
 
   const renderSidebarNav = () => (
     <div className="flex flex-col h-full">
-      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
+      <div className="px-3.5 py-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between gap-1.5">
         <button
           type="button"
           onClick={() => navigateTo('home')}
-          className="text-left flex items-center gap-2.5"
+          className="text-left flex items-center gap-2.5 min-w-0"
         >
-          <span className="w-9 h-9 rounded-xl bg-blue-600 text-white inline-flex items-center justify-center font-display font-bold text-base shadow-xs">
-            N
+          <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white inline-flex items-center justify-center shadow-md shadow-blue-500/25 shrink-0">
+            <Folder className="w-5 h-5 fill-white/25" />
           </span>
-          <span className="font-display font-bold text-base tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
-            Nexus Files
-          </span>
+          <div className="min-w-0">
+            <div className="font-display font-bold text-sm tracking-tight text-slate-900 dark:text-white truncate">
+              Nexus Files
+            </div>
+            <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+              File Manager
+            </div>
+          </div>
         </button>
-        <button
-          type="button"
-          onClick={() =>
-            handleUpdatePreferences({
-              theme: preferences.theme === 'dark' ? 'light' : 'dark',
-            })
-          }
-          aria-label={preferences.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-          className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          {preferences.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setGlobalSearchOpen(true)}
+            aria-label="Global file search"
+            title="Search all files"
+            className="p-1.5 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdatePreferences({
+                theme: preferences.theme === 'dark' ? 'light' : 'dark',
+              })
+            }
+            aria-label={preferences.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            title={preferences.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            className="p-1.5 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            {preferences.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
       </div>
 
       <nav aria-label="Main navigation" className="flex-1 overflow-y-auto p-3 space-y-5">
@@ -592,16 +620,16 @@ export const App: React.FC = () => {
   const usbLoc = overview?.locations.find((l) => l.providerId === 'local_usb');
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0e131f] text-slate-900 dark:text-slate-100">
+    <div className="min-h-screen flex bg-[#f4f7fb] dark:bg-[#070b14] text-slate-900 dark:text-slate-100">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:shrink-0 flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131a29] h-screen sticky top-0">
+      <aside className="hidden lg:flex lg:w-64 lg:shrink-0 flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0d1324] h-screen sticky top-0">
         {renderSidebarNav()}
       </aside>
 
       {/* Mobile Slide-Out Drawer */}
       {mobileDrawerOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-72 max-w-[82vw] bg-white dark:bg-[#131a29] h-full shadow-2xl border-r border-slate-200 dark:border-slate-800 relative">
+          <div className="w-72 max-w-[84vw] bg-white dark:bg-[#0d1324] h-full shadow-2xl border-r border-slate-200 dark:border-slate-800 relative pt-safe pb-safe">
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
@@ -616,44 +644,70 @@ export const App: React.FC = () => {
             type="button"
             aria-label="Dismiss menu backdrop"
             onClick={() => setMobileDrawerOpen(false)}
-            className="flex-1 bg-black/50 backdrop-blur-xs"
+            className="flex-1 bg-black/55 backdrop-blur-xs"
           />
         </div>
       )}
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* Compact Mobile Top Header */}
-        <header className="lg:hidden sticky top-0 z-30 h-14 px-4 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#131a29]/90 backdrop-blur-md flex items-center justify-between">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileDrawerOpen(true)}
-              aria-label="Open navigation menu"
-              className="min-h-[44px] min-w-[44px] -ml-2 inline-flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <span className="font-display font-bold text-base truncate text-slate-900 dark:text-slate-50">
-              Nexus Files
-            </span>
+        {/* Compact Mobile Top Header (Safe-Area Aware) */}
+        <header className="lg:hidden sticky top-0 z-30 pt-safe border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0b1120]/95 backdrop-blur-md">
+          <div className="h-14 px-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(true)}
+                aria-label="Open navigation menu"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateTo('home')}
+                className="flex items-center gap-2.5 min-w-0 text-left"
+              >
+                <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-400 via-blue-500 to-indigo-600 text-white inline-flex items-center justify-center shadow-sm shadow-blue-500/30 shrink-0">
+                  <Folder className="w-4 h-4 fill-white/25" />
+                </span>
+                <div className="min-w-0 leading-tight">
+                  <div className="font-display font-bold text-sm text-slate-900 dark:text-white truncate">
+                    Nexus Files
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Manage · Organize · Access
+                  </div>
+                </div>
+              </button>
+            </div>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                aria-label="Search files"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Search className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdatePreferences({
+                    theme: preferences.theme === 'dark' ? 'light' : 'dark',
+                  })
+                }
+                aria-label="Toggle theme"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                {preferences.theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              handleUpdatePreferences({
-                theme: preferences.theme === 'dark' ? 'light' : 'dark',
-              })
-            }
-            aria-label="Toggle theme"
-            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300"
-          >
-            {preferences.theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-          </button>
         </header>
 
         {/* Active Screen Viewport */}
-        <main className="flex-1 min-w-0 pb-20 lg:pb-6">
+        <main className="flex-1 min-w-0 pb-22 lg:pb-6">
           {section === 'home' && (
             <HomeView
               overview={overview}
@@ -663,6 +717,7 @@ export const App: React.FC = () => {
               onOpenCloudAccount={(pid, aid) => openCloudAccountBrowser(pid, aid)}
               onOpenItem={handleOpenFile}
               onOpenWithItem={(item) => setOpenWithTarget({ item })}
+              onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
             />
           )}
 
@@ -815,6 +870,22 @@ export const App: React.FC = () => {
             />
           )}
 
+          {section === 'tools' && (
+            <ToolsHubView
+              overview={overview}
+              onNavigate={navigateTo}
+              onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+            />
+          )}
+
+          {section === 'archives' && (
+            <ArchivesView
+              onInspectArchive={(item) => setActiveArchiveItem(item)}
+              onBrowseInternal={(folderPath) => navigateTo('internal', folderPath)}
+              onNotify={notify}
+            />
+          )}
+
           {section === 'settings' && (
             <SettingsView
               preferences={preferences}
@@ -830,37 +901,62 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Mobile Fixed Bottom Navigation Bar (4 primary tabs, <= 60px) */}
+        {/* Mobile Fixed Bottom Navigation Bar (5 tabs matching Reference Image 1, Safe-Area Aware) */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-15 bg-white/95 dark:bg-[#131a29]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-30 pb-safe bg-white/95 dark:bg-[#0b1120]/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800/80"
         >
-          {(
-            [
-              { id: 'home', label: 'Home', icon: Home },
-              { id: 'internal', label: 'Storage', icon: HardDrive },
-              { id: 'cloud', label: 'Cloud', icon: Cloud },
-              { id: 'settings', label: 'Settings', icon: Settings },
-            ] as Array<{ id: NavSection; label: string; icon: React.ComponentType<{ className?: string }> }>
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = section === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => navigateTo(tab.id)}
-                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-                  active
-                    ? 'text-blue-600 dark:text-blue-400'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                <Icon className="w-5 h-5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+          <div className="h-[58px] grid grid-cols-5 items-center">
+            {(
+              [
+                { id: 'home', label: 'Home', icon: Home },
+                { id: 'internal', label: 'Files', icon: Folder },
+                { id: 'cloud', label: 'Cloud', icon: Cloud },
+                { id: 'tools', label: 'Tools', icon: Wrench },
+                { id: 'settings', label: 'Settings', icon: Settings },
+              ] as Array<{
+                id: NavSection;
+                label: string;
+                icon: React.ComponentType<{ className?: string }>;
+              }>
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const active =
+                section === tab.id ||
+                (tab.id === 'cloud' && section === 'google_drive') ||
+                (tab.id === 'tools' &&
+                  [
+                    'dual_pane',
+                    'archives',
+                    'transfers',
+                    'recycle_bin',
+                    'duplicates',
+                    'compare',
+                    'storage_analyzer',
+                    'recent',
+                    'favorites',
+                    'bookmarks',
+                  ].includes(section));
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => navigateTo(tab.id)}
+                  className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                    active
+                      ? 'text-blue-600 dark:text-sky-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-blue-600 dark:bg-sky-400" />
+                  )}
+                  <Icon className="w-5 h-5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
       </div>
 
@@ -935,6 +1031,20 @@ export const App: React.FC = () => {
           onClose={() => setPropertiesItem(null)}
           onOpenWith={(item) => setOpenWithTarget({ item })}
           onNotify={notify}
+        />
+      )}
+
+      {globalSearchOpen && (
+        <GlobalSearchModal
+          onClose={() => setGlobalSearchOpen(false)}
+          onOpenFile={(item) => {
+            setGlobalSearchOpen(false);
+            handleOpenFile(item);
+          }}
+          onOpenFolder={(folderPath) => {
+            setGlobalSearchOpen(false);
+            navigateTo('internal', folderPath);
+          }}
         />
       )}
 

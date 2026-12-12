@@ -123,3 +123,39 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.jks/);
   assert.match(gitignore, /\*\.keystore/);
 });
+
+test('Version bumped to 1.1.0 and Android Google Sign-In & edge-to-edge insets are configured', () => {
+  const pkg = JSON.parse(readFile('package.json')) as { version: string };
+  assert.equal(pkg.version, '1.1.0');
+
+  const buildGradle = readFile('android/app/build.gradle');
+  assert.match(buildGradle, /:\s*"1\.1\.0"/);
+  assert.match(buildGradle, /:\s*2\b/);
+
+  const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
+  assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
+  assert.match(mainActivity, /WindowInsetsCompat\.Type\.systemBars/);
+  assert.match(mainActivity, /setAcceptThirdPartyCookies/);
+  assert.match(mainActivity, /StatFs/);
+  assert.match(mainActivity, /isExternalStorageManager/);
+  assert.match(mainActivity, /ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION/);
+  assert.match(mainActivity, /addJavascriptInterface\(.+NexusNative/);
+
+  const standaloneCode = readFile('src/lib/standaloneStorage.ts');
+  assert.doesNotMatch(standaloneCode, /Welcome\.md/, 'Must not seed dummy Welcome.md file');
+
+  const serverStorageCode = readFile('server/lib/storageService.ts');
+  assert.doesNotMatch(serverStorageCode, /Report_v1\.md/, 'Must not seed dummy Report_v1.md file');
+
+  const capConfig = readFile('capacitor.config.ts');
+  assert.match(capConfig, /allowNavigation/);
+  assert.match(capConfig, /accounts\.google\.com/);
+  assert.match(capConfig, /firebaseapp\.com/);
+
+  const firebaseCode = readFile('src/lib/firebase.ts');
+  assert.match(firebaseCode, /signInWithRedirect/);
+  assert.match(firebaseCode, /getRedirectResult/);
+  assert.match(firebaseCode, /Capacitor\.isNativePlatform/);
+});
+
+

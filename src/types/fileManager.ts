@@ -403,6 +403,7 @@ export type NavSection =
   | 'sdcard'
   | 'usb'
   | 'cloud'
+  | 'tools'
   | 'dual_pane'
   | 'recent'
   | 'favorites'

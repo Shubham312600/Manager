@@ -3,7 +3,6 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import mime from 'mime-types';
-import JSZip from 'jszip';
 import type {
   DuplicateGroup,
   FileCompareResult,
@@ -74,201 +73,14 @@ export const UNAVAILABLE_REMOVABLE_CAPABILITIES: StorageCapabilities = {
 };
 
 /**
- * Generates a real, minimal, standards-compliant PDF document containing readable text
- * so the built-in PDF viewer renders an actual PDF file from disk.
- */
-function buildMinimalValidPdf(title: string, bodyLines: string[]): Buffer {
-  const escaped = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
-  const textCommands = [
-    'BT',
-    '/F1 18 Tf',
-    '54 740 Td',
-    `(${escaped(title)}) Tj`,
-    '/F1 11 Tf',
-    '0 -28 Td',
-    ...bodyLines.flatMap((line) => [`(${escaped(line)}) Tj`, '0 -18 Td']),
-    'ET',
-  ].join('\n');
-
-  const objects: string[] = [
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
-    `4 0 obj\n<< /Length ${Buffer.byteLength(textCommands, 'utf8')} >>\nstream\n${textCommands}\nendstream\nendobj\n`,
-    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
-  ];
-
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-  for (const obj of objects) {
-    offsets.push(Buffer.byteLength(pdf, 'utf8'));
-    pdf += obj;
-  }
-  const xrefOffset = Buffer.byteLength(pdf, 'utf8');
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) {
-    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
-  return Buffer.from(pdf, 'utf8');
-}
-
-/**
- * Ensures the real local storage directories exist on disk and populates initial
- * starter files once on first launch so all real filesystem workflows are immediately usable.
+ * Ensures the real local storage directories exist on disk without seeding dummy files.
  */
 export async function ensureStorageInitialized(): Promise<void> {
+  await fsp.mkdir(INTERNAL_ROOT, { recursive: true });
   await fsp.mkdir(RECYCLE_BIN_DIR, { recursive: true });
   await fsp.mkdir(BACKUPS_DIR, { recursive: true });
   await fsp.mkdir(OFFLINE_CACHE_DIR, { recursive: true });
   await fsp.mkdir(DEV_CLOUD_ROOT, { recursive: true });
-
-  const alreadyInitialized = fs.existsSync(INTERNAL_ROOT);
-  await fsp.mkdir(INTERNAL_ROOT, { recursive: true });
-  if (alreadyInitialized) return;
-
-  const folders = ['Documents', 'Downloads', 'Pictures', 'Projects', 'Archives', 'Music', 'Videos'];
-  for (const folder of folders) {
-    await fsp.mkdir(path.join(INTERNAL_ROOT, folder), { recursive: true });
-  }
-
-  const reportV1 = [
-    '# Q4 Storage Architecture Review',
-    '',
-    'Status: Draft v1',
-    'Author: Engineering Team',
-    '',
-    '## Summary',
-    '- Persistent manual file ordering stored in SQLite',
-    '- ZIP and TAR archive engine with ZIP Slip protection',
-    '- Dual-pane cross-storage operations',
-    '- SHA-256 content-based duplicate scanner',
-  ].join('\n');
-
-  const reportV2 = [
-    '# Q4 Storage Architecture Review',
-    '',
-    'Status: Final v2 (Approved)',
-    'Author: Engineering Team',
-    '',
-    '## Summary',
-    '- Persistent manual file ordering stored in SQLite with custom groups',
-    '- ZIP, TAR, and TAR.GZ archive engine with ZIP Slip & bomb protection',
-    '- Dual-pane cross-storage operations and line-level file diff',
-    '- SHA-256 content-based duplicate scanner with recycle bin recovery',
-    '- Selective App Association (Open With) coordinator',
-  ].join('\n');
-
-  await fsp.writeFile(path.join(INTERNAL_ROOT, 'Documents', 'Report_v1.md'), reportV1, 'utf8');
-  await fsp.writeFile(path.join(INTERNAL_ROOT, 'Documents', 'Report_v2.md'), reportV2, 'utf8');
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Documents', 'Project_Notes.txt'),
-    'Welcome to Nexus File Manager.\n\n1. Drag items in Manual Order mode to arrange files and folders freely.\n2. Edit text and code files directly in the built-in editor.\n3. Compress or extract ZIP and TAR archives with path-traversal protection.\n4. Compare any two files with real SHA-256 hashing and line-level diff.\n',
-    'utf8'
-  );
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Documents', 'Project_Report.pdf'),
-    buildMinimalValidPdf('Nexus File Manager - Technical Overview', [
-      'This is a real PDF document stored on the local workspace volume.',
-      'You can open it with the built-in PDF viewer, assign a preferred',
-      'handler in App Associations, compress it into a ZIP archive,',
-      'or compare its SHA-256 digest against another file.',
-    ])
-  );
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Documents', 'Inventory_2026.csv'),
-    'Item,Category,Units,Status\nInternal Storage,Local,1,Mounted\nArchive Engine,Core,3,ZIP/TAR/TAR.GZ\nManual Ordering,Core,3,Manual/Auto/Groups\nRecycle Bin,Recovery,1,Active\n',
-    'utf8'
-  );
-
-  // Real duplicate copy in Downloads so SHA-256 Duplicate Finder finds an authentic byte-identical match
-  await fsp.writeFile(path.join(INTERNAL_ROOT, 'Downloads', 'Report_v1_copy.md'), reportV1, 'utf8');
-
-  // Code files in Projects
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Projects', 'manualOrder.ts'),
-    `export interface OrderEntry {\n  childItemId: string;\n  orderIndex: number;\n}\n\nexport function moveItem(entries: OrderEntry[], from: number, to: number): OrderEntry[] {\n  const next = [...entries];\n  const [moved] = next.splice(from, 1);\n  next.splice(to, 0, moved);\n  return next.map((e, idx) => ({ ...e, orderIndex: idx }));\n}\n`,
-    'utf8'
-  );
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Projects', 'storage_manifest.json'),
-    JSON.stringify(
-      {
-        schemaVersion: 1,
-        orderingModes: ['manual', 'auto', 'custom_groups'],
-        supportedArchives: ['zip', 'tar', 'tar.gz'],
-        hashingAlgorithm: 'sha256',
-      },
-      null,
-      2
-    ),
-    'utf8'
-  );
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Projects', '.env.sample'),
-    '# Hidden dotfile example (visible when "Show Hidden Files" is enabled)\nAPP_MODE=production\n',
-    'utf8'
-  );
-
-  // Real SVG images in Pictures for the Image Viewer
-  const alpineSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 750">
-  <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0f294a"/>
-      <stop offset="55%" stop-color="#2b6cb0"/>
-      <stop offset="100%" stop-color="#90cdf4"/>
-    </linearGradient>
-    <linearGradient id="lake" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1e4e8c"/>
-      <stop offset="100%" stop-color="#0b1f3a"/>
-    </linearGradient>
-  </defs>
-  <rect width="1200" height="480" fill="url(#sky)"/>
-  <circle cx="940" cy="140" r="56" fill="#fef08a" opacity="0.9"/>
-  <polygon points="0,480 260,190 520,480" fill="#1e293b"/>
-  <polygon points="260,190 340,280 290,295 245,260 210,290" fill="#f8fafc"/>
-  <polygon points="340,480 650,140 980,480" fill="#334155"/>
-  <polygon points="650,140 735,235 680,255 645,220 590,248" fill="#ffffff"/>
-  <polygon points="780,480 1020,230 1200,480" fill="#1e293b"/>
-  <rect y="480" width="1200" height="270" fill="url(#lake)"/>
-  <line x1="180" y1="535" x2="420" y2="535" stroke="#93c5fd" stroke-width="3" opacity="0.45"/>
-  <line x1="560" y1="575" x2="880" y2="575" stroke="#bfdbfe" stroke-width="3" opacity="0.35"/>
-  <line x1="300" y1="625" x2="720" y2="625" stroke="#60a5fa" stroke-width="2" opacity="0.3"/>
-</svg>`;
-
-  const topologySvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620">
-  <rect width="1000" height="620" fill="#0e131f"/>
-  <g stroke="#243047" stroke-width="1">
-    <line x1="0" y1="120" x2="1000" y2="120"/><line x1="0" y1="240" x2="1000" y2="240"/>
-    <line x1="0" y1="360" x2="1000" y2="360"/><line x1="0" y1="480" x2="1000" y2="480"/>
-  </g>
-  <rect x="80" y="210" width="210" height="130" rx="18" fill="#161d2d" stroke="#3b82f6" stroke-width="2.5"/>
-  <text x="185" y="268" fill="#f8fafc" font-family="sans-serif" font-size="22" font-weight="600" text-anchor="middle">Local Storage</text>
-  <text x="185" y="298" fill="#94a3b8" font-family="monospace" font-size="14" text-anchor="middle">SQLite Manual Order</text>
-  <rect x="395" y="210" width="210" height="130" rx="18" fill="#161d2d" stroke="#10b981" stroke-width="2.5"/>
-  <text x="500" y="268" fill="#f8fafc" font-family="sans-serif" font-size="22" font-weight="600" text-anchor="middle">Storage Engine</text>
-  <text x="500" y="298" fill="#94a3b8" font-family="monospace" font-size="14" text-anchor="middle">SHA-256 · ZIP · Diff</text>
-  <rect x="710" y="210" width="210" height="130" rx="18" fill="#161d2d" stroke="#8b5cf6" stroke-width="2.5"/>
-  <text x="815" y="268" fill="#f8fafc" font-family="sans-serif" font-size="22" font-weight="600" text-anchor="middle">Cloud Providers</text>
-  <text x="815" y="298" fill="#94a3b8" font-family="monospace" font-size="14" text-anchor="middle">WebDAV · Sync · Vault</text>
-  <line x1="290" y1="275" x2="395" y2="275" stroke="#60a5fa" stroke-width="3"/>
-  <line x1="605" y1="275" x2="710" y2="275" stroke="#34d399" stroke-width="3"/>
-</svg>`;
-
-  await fsp.writeFile(path.join(INTERNAL_ROOT, 'Pictures', 'Alpine_Lake.svg'), alpineSvg, 'utf8');
-  await fsp.writeFile(
-    path.join(INTERNAL_ROOT, 'Pictures', 'Storage_Architecture.svg'),
-    topologySvg,
-    'utf8'
-  );
-
-  // Create a real starter ZIP archive in Archives/
-  const zip = new JSZip();
-  zip.file('README.txt', 'Starter ZIP archive created on local storage.\nVerify integrity or extract entries using the Archive Explorer.\n');
-  zip.file('docs/summary.md', '# Archive Summary\nContains verified test documents.\n');
-  zip.file('data/metrics.json', JSON.stringify({ engine: 'JSZip', zipSlipGuard: true }, null, 2));
-  const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-  await fsp.writeFile(path.join(INTERNAL_ROOT, 'Archives', 'Release_Bundle.zip'), zipBuf);
 }
 
 export function getRootDirForProvider(
@@ -1019,25 +831,28 @@ export async function compareTwoFiles(
 }
 
 function classifyCategory(ext: string, mimeType: string): { key: string; label: string; color: string } {
-  if (mimeType.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) {
-    return { key: 'images', label: 'Images', color: '#3b82f6' };
+  if (mimeType.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'heic'].includes(ext)) {
+    return { key: 'images', label: 'Images', color: '#ec4899' };
   }
   if (mimeType.startsWith('video/') || ['mp4', 'mkv', 'webm', 'mov', 'avi'].includes(ext)) {
     return { key: 'videos', label: 'Videos', color: '#8b5cf6' };
   }
-  if (mimeType.startsWith('audio/') || ['mp3', 'wav', 'flac', 'ogg', 'm4a'].includes(ext)) {
-    return { key: 'audio', label: 'Audio', color: '#ec4899' };
+  if (mimeType.startsWith('audio/') || ['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac'].includes(ext)) {
+    return { key: 'audio', label: 'Music', color: '#10b981' };
+  }
+  if (['apk', 'aab', 'xapk', 'apkm'].includes(ext)) {
+    return { key: 'apps', label: 'Apps', color: '#06b6d4' };
   }
   if (['zip', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'rar'].includes(ext)) {
     return { key: 'archives', label: 'Archives', color: '#f59e0b' };
   }
-  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv'].includes(ext)) {
-    return { key: 'documents', label: 'Documents', color: '#10b981' };
+  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md', 'csv', 'rtf'].includes(ext)) {
+    return { key: 'documents', label: 'Documents', color: '#3b82f6' };
   }
   if (['js', 'ts', 'tsx', 'jsx', 'kt', 'java', 'py', 'json', 'xml', 'html', 'css', 'yaml', 'yml', 'sql'].includes(ext)) {
-    return { key: 'code', label: 'Code & Config', color: '#06b6d4' };
+    return { key: 'code', label: 'Code & Config', color: '#0ea5e9' };
   }
-  return { key: 'other', label: 'Other', color: '#64748b' };
+  return { key: 'other', label: 'Others', color: '#64748b' };
 }
 
 export async function analyzeStorage(): Promise<StorageAnalysisReport> {
@@ -1081,6 +896,20 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
         existing.bytes += st.size;
         existing.fileCount++;
         categoriesMap.set(cat.key, existing);
+
+        const lowerRel = rel.toLowerCase();
+        if (lowerRel.startsWith('download/') || lowerRel.startsWith('downloads/')) {
+          const dl = categoriesMap.get('downloads') ?? {
+            key: 'downloads',
+            label: 'Downloads',
+            color: '#6366f1',
+            bytes: 0,
+            fileCount: 0,
+          };
+          dl.bytes += st.size;
+          dl.fileCount++;
+          categoriesMap.set('downloads', dl);
+        }
 
         allFiles.push({
           path: rel,
@@ -1166,6 +995,9 @@ export async function searchFiles(params: {
       if (matches && params.category && params.category !== 'all') {
         if (isDirectory) {
           matches = false;
+        } else if (params.category === 'downloads') {
+          const lowerRel = rel.toLowerCase();
+          matches = lowerRel.startsWith('download/') || lowerRel.startsWith('downloads/');
         } else {
           matches = classifyCategory(ext, mimeType).key === params.category;
         }
