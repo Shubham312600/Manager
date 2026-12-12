@@ -1,11 +1,17 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
+import { getAuthProviderInfo, type AuthProviderInfo } from '../lib/authHelpers';
 import {
   clearAccessToken,
+  emailSignIn,
+  emailSignUp,
   getAccessToken,
   googleSignIn,
   initAuth,
   logout,
+  reloadCurrentUser,
+  resendEmailVerification,
+  resetPasswordByEmail,
 } from '../lib/firebase';
 import {
   createCloudBookmark,
@@ -28,6 +34,7 @@ import type { UserPreferences } from '../types/fileManager';
 
 interface FirebaseContextValue {
   user: User | null;
+  authProvider: AuthProviderInfo;
   authReady: boolean;
   hasDriveToken: boolean;
   isLoggingIn: boolean;
@@ -39,6 +46,12 @@ interface FirebaseContextValue {
   syncingCloud: boolean;
   lastSyncedAt: number | null;
   signInWithGoogle: () => Promise<{ user: User; accessToken: string } | null>;
+  signInWithEmail: (email: string, password: string) => Promise<User | null>;
+  signUpWithEmail: (email: string, password: string, displayName?: string) => Promise<User | null>;
+  sendPasswordReset: (email: string) => Promise<boolean>;
+  sendVerificationEmail: () => Promise<boolean>;
+  refreshAuthUser: () => Promise<User | null>;
+  clearAuthError: () => void;
   signOutUser: () => Promise<void>;
   getDriveToken: () => Promise<string | null>;
   invalidateDriveToken: () => void;
@@ -141,6 +154,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [authReady, user?.uid, refreshCloudData]);
 
+  const authProvider = useMemo(() => getAuthProviderInfo(user), [user]);
+
   const signInWithGoogle = useCallback(async () => {
     setIsLoggingIn(true);
     setAuthError(null);
@@ -163,10 +178,94 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
+  const signInWithEmail = useCallback(async (email: string, password: string) => {
+    setIsLoggingIn(true);
+    setAuthError(null);
+    try {
+      const signedInUser = await emailSignIn(email, password);
+      setUser(signedInUser);
+      setHasDriveToken(false);
+      setAuthReady(true);
+      return signedInUser;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Email sign-in failed.';
+      setAuthError(msg);
+      return null;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }, []);
+
+  const signUpWithEmail = useCallback(
+    async (email: string, password: string, displayName?: string) => {
+      setIsLoggingIn(true);
+      setAuthError(null);
+      try {
+        const createdUser = await emailSignUp(email, password, displayName);
+        setUser(createdUser);
+        setHasDriveToken(false);
+        setAuthReady(true);
+        return createdUser;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Account creation failed.';
+        setAuthError(msg);
+        return null;
+      } finally {
+        setIsLoggingIn(false);
+      }
+    },
+    []
+  );
+
+  const sendPasswordReset = useCallback(async (email: string) => {
+    setIsLoggingIn(true);
+    setAuthError(null);
+    try {
+      await resetPasswordByEmail(email);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not send password reset email.';
+      setAuthError(msg);
+      return false;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }, []);
+
+  const sendVerificationEmail = useCallback(async () => {
+    setAuthError(null);
+    try {
+      await resendEmailVerification();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not send verification email.';
+      setAuthError(msg);
+      return false;
+    }
+  }, []);
+
+  const refreshAuthUser = useCallback(async () => {
+    try {
+      const refreshed = await reloadCurrentUser();
+      if (refreshed) {
+        // Trigger React re-render with updated emailVerified / profile fields
+        setUser({ ...refreshed } as User);
+      }
+      return refreshed;
+    } catch {
+      return user;
+    }
+  }, [user]);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
+
   const signOutUser = useCallback(async () => {
     await logout();
     setUser(null);
     setHasDriveToken(false);
+    setAuthError(null);
     setCloudProfile(null);
     setCloudBookmarks([]);
     setDriveFavorites([]);
@@ -271,6 +370,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     <FirebaseContext.Provider
       value={{
         user,
+        authProvider,
         authReady,
         hasDriveToken,
         isLoggingIn,
@@ -282,6 +382,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         syncingCloud,
         lastSyncedAt,
         signInWithGoogle,
+        signInWithEmail,
+        signUpWithEmail,
+        sendPasswordReset,
+        sendVerificationEmail,
+        refreshAuthUser,
+        clearAuthError,
         signOutUser,
         getDriveToken,
         invalidateDriveToken,

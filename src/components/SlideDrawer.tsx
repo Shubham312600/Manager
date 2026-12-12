@@ -10,9 +10,11 @@ import {
   CopyCheck,
   Folder,
   GitCompare,
+  Hammer,
   HardDrive,
   Home,
   LogOut,
+  Mail,
   MemoryStick,
   Moon,
   PieChart,
@@ -38,6 +40,7 @@ interface SlideDrawerProps {
   preferences: UserPreferences;
   onNavigate: (section: NavSection, path?: string, categoryFilter?: string) => void;
   onToggleTheme: () => void;
+  onOpenEmailSignIn: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -52,10 +55,12 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   preferences,
   onNavigate,
   onToggleTheme,
+  onOpenEmailSignIn,
   onNotify,
 }) => {
   const {
     user: firebaseUser,
+    authProvider,
     hasDriveToken,
     isLoggingIn,
     signInWithGoogle,
@@ -230,6 +235,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   }> = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'internal', label: 'Dual-Pane Files', icon: Columns2 },
+    { id: 'app_builder', label: 'App Builder Studio', icon: Hammer },
     {
       id: 'recycle_bin',
       label: 'Recycle Bin',
@@ -298,7 +304,9 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
                 Nexus Files
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {firebaseUser ? firebaseUser.email || firebaseUser.displayName : 'Not signed in'}
+                {firebaseUser
+                  ? `${firebaseUser.email || firebaseUser.displayName} · ${authProvider.shortLabel}`
+                  : 'Not signed in'}
               </div>
             </div>
           </button>
@@ -537,35 +545,50 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
           </div>
         </div>
 
-        {/* Google Sign-In Footer */}
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800/90 bg-slate-50/70 dark:bg-[#0d111a]">
+        {/* Account Sign-In Footer (Email & Password + Google) */}
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800/90 bg-slate-50/70 dark:bg-[#0d111a] space-y-2">
           {firebaseUser ? (
             <button
               type="button"
               onClick={async () => {
                 await signOutUser();
-                onNotify('Signed out of Google account', 'info');
+                onNotify('Signed out of account', 'info');
                 onOpenChange(false);
               }}
               className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700/80 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              <LogOut className="w-4 h-4" />
-              Sign Out ({firebaseUser.email || firebaseUser.displayName})
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                Sign Out ({authProvider.shortLabel})
+              </span>
             </button>
           ) : (
-            <GoogleSignInButton
-              compact
-              loading={isLoggingIn}
-              label="Sign in with Google"
-              className="w-full"
-              onClick={async () => {
-                onOpenChange(false);
-                const res = await signInWithGoogle();
-                if (res) {
-                  onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
-                }
-              }}
-            />
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenEmailSignIn();
+                }}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
+              >
+                <Mail className="w-4 h-4" />
+                Sign in with Email
+              </button>
+              <GoogleSignInButton
+                compact
+                loading={isLoggingIn}
+                label="Sign in with Google"
+                className="w-full"
+                onClick={async () => {
+                  onOpenChange(false);
+                  const res = await signInWithGoogle();
+                  if (res) {
+                    onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                  }
+                }}
+              />
+            </>
           )}
         </div>
       </aside>

@@ -99,7 +99,7 @@ async function startServer() {
   const db = getDb();
 
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   const defaultAllowedOrigins = new Set([
     'https://localhost',
@@ -428,6 +428,38 @@ async function startServer() {
     }
   });
 
+  app.put('/api/files/binary', async (req, res) => {
+    try {
+      const {
+        providerId = 'local_internal',
+        accountId = null,
+        itemPath,
+        base64,
+      } = req.body as {
+        providerId?: StorageProviderId;
+        accountId?: string | null;
+        itemPath: string;
+        base64: string;
+      };
+      if (!itemPath || typeof base64 !== 'string') {
+        return res.status(400).json({ error: 'itemPath and base64 payload are required.' });
+      }
+      const rootDir = getRootDirForProvider(providerId, accountId);
+      const cleanRel = normalizeRelPath(itemPath);
+      const fullPath = resolveSafeSubpath(rootDir, cleanRel);
+      await fsp.mkdir(path.dirname(fullPath), { recursive: true });
+      const cleanedBase64 = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+      const buf = Buffer.from(cleanedBase64.replace(/\s+/g, ''), 'base64');
+      const tempPath = `${fullPath}.tmp_${Date.now()}`;
+      await fsp.writeFile(tempPath, buf);
+      await fsp.rename(tempPath, fullPath);
+      const stat = await fsp.stat(fullPath);
+      res.json({ path: cleanRel, size: stat.size, modifiedAt: Math.round(stat.mtimeMs) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   app.get('/api/files/raw', async (req, res) => {
     try {
       const providerId = (req.query.providerId as StorageProviderId) || 'local_internal';
@@ -454,6 +486,107 @@ async function startServer() {
     }
   });
 
+  const uidNameCache = new Map<number, string>();
+  const gidNameCache = new Map<number, string>();
+  try {
+    if (fs.existsSync('/etc/passwd')) {
+      for (const line of fs.readFileSync('/etc/passwd', 'utf8').split('\n')) {
+        const parts = line.split(':');
+        if (parts.length >= 3 && parts[0]) {
+          const id = Number(parts[2]);
+          if (Number.isFinite(id)) uidNameCache.set(id, parts[0]);
+        }
+      }
+    }
+    if (fs.existsSync('/etc/group')) {
+      for (const line of fs.readFileSync('/etc/group', 'utf8').split('\n')) {
+        const parts = line.split(':');
+        if (parts.length >= 3 && parts[0]) {
+          const id = Number(parts[2]);
+          if (Number.isFinite(id)) gidNameCache.set(id, parts[0]);
+        }
+      }
+    }
+  } catch {
+    // Ignore non-POSIX hosts
+  }
+
+  async function walkRecursiveStats(
+    dirPath: string,
+    acc: { size: number; fileCount: number; folderCount: number; visited: number },
+    depth = 0
+  ): Promise<void> {
+    if (depth > 20 || acc.visited > 20000) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (acc.visited > 20000) break;
+      acc.visited++;
+      const childPath = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        acc.folderCount++;
+        await walkRecursiveStats(childPath, acc, depth + 1);
+      } else {
+        acc.fileCount++;
+        try {
+          const st = await fsp.lstat(childPath);
+          acc.size += st.size;
+        } catch {
+          // Ignore transient unreadable entries
+        }
+      }
+    }
+  }
+
+  async function walkRecursiveApply(
+    dirPath: string,
+    applyToSubFiles: boolean,
+    applyToSubFolders: boolean,
+    fn: (entryPath: string, isDir: boolean) => Promise<void>,
+    acc: { count: number; visited: number },
+    depth = 0
+  ): Promise<void> {
+    if (depth > 20 || acc.visited > 20000) return;
+    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      if (acc.visited > 20000) break;
+      acc.visited++;
+      const childPath = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        if (applyToSubFolders) {
+          await fn(childPath, true);
+          acc.count++;
+        }
+        if (applyToSubFiles || applyToSubFolders) {
+          await walkRecursiveApply(
+            childPath,
+            applyToSubFiles,
+            applyToSubFolders,
+            fn,
+            acc,
+            depth + 1
+          );
+        }
+      } else if (applyToSubFiles) {
+        await fn(childPath, false);
+        acc.count++;
+      }
+    }
+  }
+
+  function formatModeSymbolicServer(modeBits: number, isDirectory: boolean): string {
+    const r = (b: number) => (modeBits & b ? 'r' : '-');
+    const w = (b: number) => (modeBits & b ? 'w' : '-');
+    const ox = modeBits & 0o4000 ? (modeBits & 0o100 ? 's' : 'S') : modeBits & 0o100 ? 'x' : '-';
+    const gx = modeBits & 0o2000 ? (modeBits & 0o010 ? 's' : 'S') : modeBits & 0o010 ? 'x' : '-';
+    const tx = modeBits & 0o1000 ? (modeBits & 0o001 ? 't' : 'T') : modeBits & 0o001 ? 'x' : '-';
+    return `${isDirectory ? 'd' : '-'}${r(0o400)}${w(0o200)}${ox}${r(0o040)}${w(0o020)}${gx}${r(0o004)}${w(0o002)}${tx}`;
+  }
+
   app.get('/api/files/properties', async (req, res) => {
     try {
       const providerId = (req.query.providerId as StorageProviderId) || 'local_internal';
@@ -464,22 +597,172 @@ async function startServer() {
       const stat = await fsp.stat(fullPath);
       const isDirectory = stat.isDirectory();
       const sha256 = isDirectory ? null : await hashFileSha256(fullPath);
+
+      let totalSize = stat.size;
+      let fileCount = 0;
+      let folderCount = 0;
+      if (isDirectory) {
+        const acc = { size: 0, fileCount: 0, folderCount: 0, visited: 0 };
+        await walkRecursiveStats(fullPath, acc);
+        totalSize = acc.size;
+        fileCount = acc.fileCount;
+        folderCount = acc.folderCount;
+      }
+
+      const modeBits = stat.mode & 0o7777;
+      const permissions = modeBits.toString(8).padStart(4, '0');
+      const parentRel = relPath.includes('/')
+        ? relPath.slice(0, relPath.lastIndexOf('/'))
+        : '';
+      const parentPath = parentRel ? `/Internal Storage/${parentRel}/` : '/Internal Storage/';
+
       res.json({
         name: path.basename(fullPath),
         path: relPath,
+        parentPath,
         storageProviderId: providerId,
         isDirectory,
-        size: stat.size,
+        size: totalSize,
         modifiedAt: Math.round(stat.mtimeMs),
         createdAt: Math.round(stat.birthtimeMs || stat.ctimeMs),
         mimeType: isDirectory
           ? 'inode/directory'
           : (mime.lookup(fullPath) || 'application/octet-stream').toString(),
         sha256,
-        permissions: (stat.mode & 0o777).toString(8),
+        permissions,
+        symbolicMode: formatModeSymbolicServer(modeBits, isDirectory),
+        ownerUid: stat.uid,
+        ownerName: uidNameCache.get(stat.uid) || String(stat.uid),
+        groupGid: stat.gid,
+        groupName: gidNameCache.get(stat.gid) || String(stat.gid),
+        fileCount,
+        folderCount,
       });
     } catch (err) {
       res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/files/modify-time', async (req, res) => {
+    try {
+      const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
+      const accountId = req.body.accountId ? String(req.body.accountId) : null;
+      const relPath = normalizeRelPath(String(req.body.path || ''));
+      const modifiedAt = Number(req.body.modifiedAt);
+      const applyToSubFiles = Boolean(req.body.applyToSubFiles);
+      const applyToSubFolders = Boolean(req.body.applyToSubFolders);
+
+      if (!Number.isFinite(modifiedAt) || modifiedAt <= 0) {
+        return res.status(400).json({ error: 'Invalid modification timestamp.' });
+      }
+
+      const rootDir = getRootDirForProvider(providerId, accountId);
+      const fullPath = resolveSafeSubpath(rootDir, relPath);
+      const st = await fsp.stat(fullPath);
+      const targetDate = new Date(modifiedAt);
+      await fsp.utimes(fullPath, targetDate, targetDate);
+
+      const acc = { count: 1, visited: 0 };
+      if (st.isDirectory() && (applyToSubFiles || applyToSubFolders)) {
+        await walkRecursiveApply(
+          fullPath,
+          applyToSubFiles,
+          applyToSubFolders,
+          async (entryPath) => {
+            await fsp.utimes(entryPath, targetDate, targetDate);
+          },
+          acc
+        );
+      }
+
+      res.json({ ok: true, updatedCount: acc.count, modifiedAt: Math.round(modifiedAt) });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/files/permissions', async (req, res) => {
+    try {
+      const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
+      const accountId = req.body.accountId ? String(req.body.accountId) : null;
+      const relPath = normalizeRelPath(String(req.body.path || ''));
+      const modeOctal = String(req.body.modeOctal || '').trim();
+      const applyToSubFiles = Boolean(req.body.applyToSubFiles);
+      const applyToSubFolders = Boolean(req.body.applyToSubFolders);
+
+      if (!/^[0-7]{3,4}$/.test(modeOctal)) {
+        return res.status(400).json({ error: 'Invalid octal permission mode (expected 3 or 4 octal digits).' });
+      }
+      const modeNum = parseInt(modeOctal, 8) & 0o7777;
+
+      const rootDir = getRootDirForProvider(providerId, accountId);
+      const fullPath = resolveSafeSubpath(rootDir, relPath);
+      const st = await fsp.stat(fullPath);
+      await fsp.chmod(fullPath, modeNum);
+
+      const acc = { count: 1, visited: 0 };
+      if (st.isDirectory() && (applyToSubFiles || applyToSubFolders)) {
+        await walkRecursiveApply(
+          fullPath,
+          applyToSubFiles,
+          applyToSubFolders,
+          async (entryPath) => {
+            await fsp.chmod(entryPath, modeNum);
+          },
+          acc
+        );
+      }
+
+      res.json({
+        ok: true,
+        updatedCount: acc.count,
+        permissions: modeNum.toString(8).padStart(4, '0'),
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/files/owner', async (req, res) => {
+    try {
+      const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
+      const accountId = req.body.accountId ? String(req.body.accountId) : null;
+      const relPath = normalizeRelPath(String(req.body.path || ''));
+      const uid = Number(req.body.uid);
+      const gid = Number(req.body.gid);
+      const applyToSubFiles = Boolean(req.body.applyToSubFiles);
+      const applyToSubFolders = Boolean(req.body.applyToSubFolders);
+
+      if (!Number.isInteger(uid) || uid < 0 || !Number.isInteger(gid) || gid < 0) {
+        return res.status(400).json({ error: 'Invalid owner UID or group GID.' });
+      }
+
+      const rootDir = getRootDirForProvider(providerId, accountId);
+      const fullPath = resolveSafeSubpath(rootDir, relPath);
+      const st = await fsp.stat(fullPath);
+      await fsp.chown(fullPath, uid, gid);
+
+      const acc = { count: 1, visited: 0 };
+      if (st.isDirectory() && (applyToSubFiles || applyToSubFolders)) {
+        await walkRecursiveApply(
+          fullPath,
+          applyToSubFiles,
+          applyToSubFolders,
+          async (entryPath) => {
+            await fsp.chown(entryPath, uid, gid);
+          },
+          acc
+        );
+      }
+
+      res.json({ ok: true, updatedCount: acc.count, uid, gid });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          (err as NodeJS.ErrnoException)?.code === 'EPERM'
+            ? 'Changing owner/group requires elevated root permissions on this host.'
+            : (err as Error).message,
+      });
     }
   });
 

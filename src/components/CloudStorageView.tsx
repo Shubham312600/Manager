@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   Bookmark,
@@ -10,6 +10,7 @@ import {
   HardDrive,
   Lock,
   LogOut,
+  Mail,
   RefreshCw,
   ShieldCheck,
   Star,
@@ -18,6 +19,7 @@ import {
 import { useFirebase } from '../context/FirebaseContext';
 import { formatRelativeTime } from '../lib/format';
 import type { StorageProviderId } from '../types/fileManager';
+import { AuthProviderBadge, EmailAuthForm } from './EmailAuthForm';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface CloudStorageViewProps {
@@ -63,6 +65,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
 }) => {
   const {
     user: firebaseUser,
+    authProvider,
     hasDriveToken,
     isLoggingIn,
     authError,
@@ -72,9 +75,13 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
     syncingCloud,
     lastSyncedAt,
     signInWithGoogle,
+    sendVerificationEmail,
+    refreshAuthUser,
     signOutUser,
     refreshCloudData,
   } = useFirebase();
+
+  const [sendingVerify, setSendingVerify] = useState(false);
 
   const handleGoogleSignIn = async () => {
     const res = await signInWithGoogle();
@@ -88,7 +95,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
   const handleSignOut = async () => {
     await signOutUser();
     onAccountsChanged?.();
-    onNotify('Signed out of Google account', 'info');
+    onNotify('Signed out of account', 'info');
   };
 
   const driveQuickLinks = [
@@ -135,124 +142,219 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         </span>
         <div>
           <h1 className="text-xl sm:text-2xl font-display font-bold text-slate-900 dark:text-white tracking-tight">
-            Cloud Storage
+            Cloud Storage &amp; Account
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            One-tap Google Sign-In for Google Drive &amp; Firebase Cloud Sync
+            Sign in with Email &amp; Password or Google for Cloud Sync &amp; Google Drive
           </p>
         </div>
       </div>
 
-      {/* Primary One-Tap Google Sign-In / Connected Account Card */}
-      <section className="rounded-3xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-700 p-5 sm:p-6 text-white shadow-lg shadow-indigo-600/20 space-y-5">
-        {firebaseUser ? (
-          <>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-center gap-3.5 min-w-0">
-                {firebaseUser.photoURL ? (
-                  <img
-                    src={firebaseUser.photoURL}
-                    alt={firebaseUser.displayName || 'Google account'}
-                    referrerPolicy="no-referrer"
-                    className="w-13 h-13 rounded-2xl object-cover ring-2 ring-white/30 shrink-0"
-                  />
-                ) : (
-                  <span className="w-13 h-13 rounded-2xl bg-white/15 backdrop-blur-xs inline-flex items-center justify-center shrink-0">
+      {/* Connected Account Banner OR Dual Sign-In (Email & Password + Google) */}
+      {firebaseUser ? (
+        <section className="rounded-3xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-700 p-5 sm:p-6 text-white shadow-lg shadow-indigo-600/20 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              {firebaseUser.photoURL ? (
+                <img
+                  src={firebaseUser.photoURL}
+                  alt={firebaseUser.displayName || 'Account avatar'}
+                  referrerPolicy="no-referrer"
+                  className="w-13 h-13 rounded-2xl object-cover ring-2 ring-white/30 shrink-0"
+                />
+              ) : (
+                <span className="w-13 h-13 rounded-2xl bg-white/15 backdrop-blur-xs inline-flex items-center justify-center shrink-0">
+                  {authProvider.isEmailPassword && !authProvider.isGoogle ? (
+                    <Mail className="w-6 h-6 text-white" />
+                  ) : (
                     <GoogleDriveGlyph className="w-7 h-7" />
-                  </span>
-                )}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-base sm:text-lg font-display font-bold text-white truncate">
-                      {firebaseUser.displayName || 'Google Account'}
-                    </h2>
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/15 text-white">
-                      <CheckCircle2 className="w-3 h-3 text-emerald-300" />
-                      {hasDriveToken ? 'Drive Active' : 'Signed In'}
-                    </span>
-                  </div>
-                  <p className="text-xs sm:text-sm text-indigo-100 truncate mt-0.5">
-                    {firebaseUser.email}
-                  </p>
-                  {lastSyncedAt && (
-                    <p className="text-[11px] text-indigo-200/90 mt-1">
-                      Last synced {formatRelativeTime(lastSyncedAt)}
-                    </p>
                   )}
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-base sm:text-lg font-display font-bold text-white truncate">
+                    {firebaseUser.displayName ||
+                      (authProvider.isEmailPassword ? 'Email Account' : 'Google Account')}
+                  </h2>
+                  <AuthProviderBadge provider={authProvider} onDarkSurface />
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/15 text-white">
+                    <CheckCircle2 className="w-3 h-3 text-emerald-300" />
+                    {hasDriveToken ? 'Drive Active' : 'Signed In'}
+                  </span>
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {hasDriveToken ? (
-                  <button
-                    type="button"
-                    onClick={onOpenGoogleDrive}
-                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white text-indigo-700 text-xs sm:text-sm font-bold hover:bg-indigo-50 transition-colors cursor-pointer"
-                  >
-                    <FolderOpen className="w-4 h-4" />
-                    Open Google Drive
-                  </button>
-                ) : (
-                  <GoogleSignInButton
-                    compact
-                    loading={isLoggingIn}
-                    label="Reconnect Google Drive"
-                    onClick={handleGoogleSignIn}
-                  />
+                <p className="text-xs sm:text-sm text-indigo-100 truncate mt-0.5">
+                  {firebaseUser.email}
+                </p>
+                {lastSyncedAt && (
+                  <p className="text-[11px] text-indigo-200/90 mt-1">
+                    Last synced {formatRelativeTime(lastSyncedAt)}
+                  </p>
                 )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {hasDriveToken ? (
                 <button
                   type="button"
-                  onClick={() => void refreshCloudData()}
-                  disabled={syncingCloud}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  onClick={onOpenGoogleDrive}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white text-indigo-700 text-xs sm:text-sm font-bold hover:bg-indigo-50 transition-colors cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
-                  Sync
+                  <FolderOpen className="w-4 h-4" />
+                  Open Google Drive
+                </button>
+              ) : (
+                <GoogleSignInButton
+                  compact
+                  loading={isLoggingIn}
+                  label="Connect Google Drive"
+                  onClick={handleGoogleSignIn}
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => void refreshCloudData()}
+                disabled={syncingCloud}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingCloud ? 'animate-spin' : ''}`} />
+                Sync
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-black/20 hover:bg-black/30 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          </div>
+
+          {authProvider.isEmailPassword && !firebaseUser.emailVerified && (
+            <div className="rounded-2xl bg-amber-400/20 border border-amber-200/35 px-4 py-3 text-xs text-amber-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Mail className="w-4 h-4 text-amber-200 shrink-0 mt-0.5" />
+                <span>
+                  Your email is not verified yet. Verify <strong>{firebaseUser.email}</strong> to
+                  enable saving cloud bookmarks and preferences.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={sendingVerify}
+                  onClick={async () => {
+                    setSendingVerify(true);
+                    const ok = await sendVerificationEmail();
+                    setSendingVerify(false);
+                    if (ok) {
+                      onNotify(`Verification email sent to ${firebaseUser.email}`, 'success');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white text-indigo-800 font-semibold text-xs hover:bg-indigo-50 cursor-pointer disabled:opacity-60"
+                >
+                  {sendingVerify ? 'Sending...' : 'Send Verification Email'}
                 </button>
                 <button
                   type="button"
-                  onClick={handleSignOut}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-black/20 hover:bg-black/30 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  onClick={async () => {
+                    const updated = await refreshAuthUser();
+                    if (updated?.emailVerified) {
+                      onNotify('Email verified! Cloud sync writes are enabled.', 'success');
+                      void refreshCloudData();
+                    } else {
+                      onNotify('Still unverified — check your inbox link, then refresh.', 'info');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-semibold text-xs cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  Sign Out
+                  Refresh Status
                 </button>
               </div>
             </div>
-          </>
-        ) : (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
-            <div className="flex items-start gap-4 min-w-0">
-              <span className="w-12 h-12 rounded-2xl bg-white inline-flex items-center justify-center shadow-sm shrink-0">
-                <GoogleDriveGlyph className="w-7 h-7" />
+          )}
+
+          {authError && (
+            <div className="rounded-2xl bg-rose-950/50 border border-rose-300/30 px-4 py-3 text-xs text-rose-100 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+          )}
+        </section>
+      ) : (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Email & Password Provider Card */}
+          <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-5 sm:p-6 shadow-sm space-y-4">
+            <div className="flex items-start gap-3">
+              <span className="w-11 h-11 rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 inline-flex items-center justify-center shrink-0">
+                <Mail className="w-5 h-5" />
               </span>
               <div className="min-w-0">
-                <h2 className="text-lg font-display font-bold text-white">
-                  Sign in with Google
-                </h2>
-                <p className="text-xs sm:text-sm text-indigo-100 mt-1 leading-relaxed">
-                  No server URLs, passwords, or manual setup. Connect your Google account in one tap
-                  to browse Google Drive and sync bookmarks &amp; settings across devices.
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-base sm:text-lg font-display font-bold text-slate-900 dark:text-white">
+                    Sign in with Email
+                  </h2>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300">
+                    Email/Password Provider
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Sign in directly with your Firebase email and password — no Google OAuth redirect
+                  required.
                 </p>
               </div>
             </div>
-            <div className="shrink-0">
+
+            <EmailAuthForm
+              variant="card"
+              onSuccess={(msg) => {
+                onNotify(msg, 'success');
+                onAccountsChanged?.();
+              }}
+            />
+          </div>
+
+          {/* Google OAuth Provider Card */}
+          <div className="rounded-3xl bg-gradient-to-br from-blue-600 via-indigo-600 to-violet-700 p-5 sm:p-6 text-white shadow-lg shadow-indigo-600/20 flex flex-col justify-between gap-5">
+            <div className="space-y-4">
+              <div className="flex items-start gap-3.5">
+                <span className="w-12 h-12 rounded-2xl bg-white inline-flex items-center justify-center shadow-sm shrink-0">
+                  <GoogleDriveGlyph className="w-7 h-7" />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base sm:text-lg font-display font-bold text-white">
+                      Sign in with Google
+                    </h2>
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/15 text-white">
+                      Google Provider
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-indigo-100 mt-1 leading-relaxed">
+                    Connect your Google account in one tap to browse Google Drive files, upload
+                    documents, and sync bookmarks across devices.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3">
               <GoogleSignInButton
                 loading={isLoggingIn}
                 label="Sign in with Google"
+                className="w-full"
                 onClick={handleGoogleSignIn}
               />
+              <p className="text-[11px] text-indigo-100/90 leading-relaxed">
+                Tip: If a Gmail account uses Firebase Email/Password instead of Google OAuth, use
+                the <strong>Sign in with Email</strong> form.
+              </p>
             </div>
           </div>
-        )}
-
-        {authError && (
-          <div className="rounded-2xl bg-rose-950/50 border border-rose-300/30 px-4 py-3 text-xs text-rose-100 flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
-            <span>{authError}</span>
-          </div>
-        )}
-      </section>
+        </section>
+      )}
 
       {/* Google Drive Quick Access */}
       <section className="space-y-3">
@@ -265,7 +367,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             onClick={firebaseUser && hasDriveToken ? onOpenGoogleDrive : handleGoogleSignIn}
             className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
           >
-            {firebaseUser && hasDriveToken ? 'Open Drive' : 'Sign in to open'}
+            {firebaseUser && hasDriveToken ? 'Open Drive' : 'Connect Google Drive'}
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -315,8 +417,8 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
             </div>
             {cloudBookmarks.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                No synced cloud bookmarks yet. Star or bookmark any folder in Google Drive to sync
-                it across your devices.
+                No synced cloud bookmarks yet. Star or bookmark any folder to sync it across your
+                devices.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -332,7 +434,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
                         {bm.label}
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        {bm.targetPath || 'Google Drive'}
+                        {bm.targetPath || 'Cloud Folder'}
                       </div>
                     </div>
                     <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
@@ -343,16 +445,18 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
           </div>
 
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-4 sm:p-5 space-y-3">
-            <div className="flex items-center gap-2">
-              <Clock className="w-4 h-4 text-blue-500" />
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Recent Cloud Activity ({cloudActivity.length})
-              </h3>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-blue-500" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Recent Cloud Activity ({cloudActivity.length})
+                </h3>
+              </div>
             </div>
             {cloudActivity.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Your recent Google Drive uploads, renames, and preference sync events will appear
-                here automatically.
+                Your recent cloud uploads, renames, and preference sync events will appear here
+                automatically.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -385,11 +489,11 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
           </span>
           <div className="min-w-0">
             <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-              Secure Google Sign-In
+              Protected by Firebase Authentication
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-              Protected by official Google OAuth 2.0 over HTTPS. Access tokens stay strictly in
-              memory and no passwords are ever stored on disk.
+              Supports both Firebase Email/Password and Google Sign-In over HTTPS. Passwords are
+              verified directly by Firebase and never stored in plain text.
             </p>
           </div>
         </div>

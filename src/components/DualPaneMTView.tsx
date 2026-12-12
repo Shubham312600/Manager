@@ -33,18 +33,21 @@ import {
   X,
 } from 'lucide-react';
 import { api, type DirectoryResponse, type OverviewResponse } from '../lib/api';
+import { shareItemExternally } from '../lib/fileMediaLoader';
 import { formatBytes } from '../lib/format';
 import type {
   StorageItem,
   StorageProviderId,
 } from '../types/fileManager';
 import { FileIcon } from './FileIcon';
+import { MtContextMenuModal } from './MtContextMenuModal';
 
 type SortField = 'name' | 'modified' | 'size' | 'type';
 
 interface DualPaneMTViewProps {
   initialPath?: string;
   initialCategoryFilter?: string;
+  defaultShowHidden?: boolean;
   overview: OverviewResponse | null;
   refreshSignal?: number;
   onOpenDrawer: () => void;
@@ -131,6 +134,7 @@ function matchesQuickFilter(item: StorageItem, category: string, query: string):
 export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   initialPath,
   initialCategoryFilter = '',
+  defaultShowHidden = false,
   overview,
   refreshSignal = 0,
   onOpenDrawer,
@@ -148,7 +152,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const startPath = initialPath !== undefined && initialPath !== '' ? initialPath : readSavedHomePath();
 
   const [activeSide, setActiveSide] = useState<PaneSide>('left');
-  const [showHidden, setShowHidden] = useState(false);
+  const [showHidden, setShowHidden] = useState(defaultShowHidden);
   const [sortBy, setSortBy] = useState<SortField>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
@@ -164,6 +168,12 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
 
   const [renameTarget, setRenameTarget] = useState<StorageItem | null>(null);
   const [renameValue, setRenameValue] = useState('');
+
+  const [singleWindowOp, setSingleWindowOp] = useState<{
+    action: 'copy' | 'move';
+    item: StorageItem;
+    destPath: string;
+  } | null>(null);
 
   const [contextItem, setContextItem] = useState<{ item: StorageItem; side: PaneSide } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -189,6 +199,20 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
 
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const lastInitialPathRef = useRef<string | undefined>(initialPath);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setShowHidden(defaultShowHidden);
+  }, [defaultShowHidden]);
 
   const loadPane = useCallback(
     async (side: PaneSide, targetPath: string) => {
@@ -216,13 +240,39 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
     [showHidden]
   );
 
-  // Sync external initialPath / initialCategoryFilter when navigating from Home categories or bookmarks
+  // Sync external initialCategoryFilter when navigating from Home categories
   useEffect(() => {
     if (initialCategoryFilter) {
       setFilterCategory(initialCategoryFilter);
       setFilterBarOpen(true);
+    } else {
+      setFilterCategory('all');
     }
   }, [initialCategoryFilter]);
+
+  // Sync external initialPath when navigating from Bookmarks, Favorites, or Storage Analyzer
+  useEffect(() => {
+    if (initialPath !== undefined && initialPath !== lastInitialPathRef.current) {
+      lastInitialPathRef.current = initialPath;
+      setPanes((prev) => {
+        const cur = prev[activeSide];
+        const nextHistory = cur.history.slice(0, cur.historyIndex + 1);
+        if (nextHistory[nextHistory.length - 1] !== initialPath) {
+          nextHistory.push(initialPath);
+        }
+        return {
+          ...prev,
+          [activeSide]: {
+            ...cur,
+            path: initialPath,
+            history: nextHistory,
+            historyIndex: nextHistory.length - 1,
+          },
+        };
+      });
+      void loadPane(activeSide, initialPath);
+    }
+  }, [initialPath, activeSide, loadPane]);
 
   useEffect(() => {
     void loadPane('left', panes.left.path);
@@ -432,6 +482,14 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
 
   const handleTransferToOpposite = async (mode: 'copy' | 'move', itemsToTransfer: StorageItem[]) => {
     if (itemsToTransfer.length === 0) return;
+    if (mode === 'move' && activePane.path === oppositePane.path && itemsToTransfer.length === 1) {
+      setSingleWindowOp({
+        action: 'move',
+        item: itemsToTransfer[0],
+        destPath: activePane.path,
+      });
+      return;
+    }
     try {
       const paths = itemsToTransfer.map((i) => i.path);
       await api.transferItems({
@@ -448,6 +506,34 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
         `${mode === 'copy' ? 'Copied' : 'Moved'} ${paths.length} item(s) to opposite window`,
         'success'
       );
+      setSelectedIds(new Set());
+      refreshBoth();
+      onStorageMutated();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handleSingleWindowSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!singleWindowOp) return;
+    const cleanDest = singleWindowOp.destPath.trim().replace(/^\/+|\/+$/g, '');
+    try {
+      await api.transferItems({
+        action: singleWindowOp.action,
+        sourceProviderId: 'local_internal',
+        sourceAccountId: null,
+        sourcePaths: [singleWindowOp.item.path],
+        destProviderId: 'local_internal',
+        destAccountId: null,
+        destDir: cleanDest,
+        conflictPolicy: 'rename',
+      });
+      onNotify(
+        `${singleWindowOp.action === 'copy' ? 'Copied' : 'Moved'} "${singleWindowOp.item.name}" to /${cleanDest}`,
+        'success'
+      );
+      setSingleWindowOp(null);
       setSelectedIds(new Set());
       refreshBoth();
       onStorageMutated();
@@ -490,16 +576,17 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
     }
   };
 
-  const handleAddBookmark = async () => {
+  const handleAddBookmark = async (targetPathOverride?: string, labelOverride?: string) => {
     try {
-      const label = activePane.path
-        ? activePane.path.split('/').filter(Boolean).pop() || 'Folder'
-        : 'Internal Storage';
+      const targetPath = targetPathOverride !== undefined ? targetPathOverride : activePane.path;
+      const label =
+        labelOverride ||
+        (targetPath ? targetPath.split('/').filter(Boolean).pop() || 'Folder' : 'Internal Storage');
       await api.addBookmark({
         label,
         storageProviderId: 'local_internal',
         accountId: null,
-        targetPath: activePane.path,
+        targetPath,
       });
       onNotify(`Bookmarked "${label}"`, 'success');
       onStorageMutated();
@@ -654,7 +741,10 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                     setContextItem({ item, side });
                   }}
                   onTouchStart={() => {
+                    longPressTriggeredRef.current = false;
+                    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
                     longPressTimerRef.current = window.setTimeout(() => {
+                      longPressTriggeredRef.current = true;
                       setActiveSide(side);
                       setContextItem({ item, side });
                     }, 460);
@@ -682,6 +772,10 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (longPressTriggeredRef.current) {
+                        longPressTriggeredRef.current = false;
+                        return;
+                      }
                       toggleItemSelection(side, item);
                     }}
                     aria-label={`Select ${item.name}`}
@@ -705,6 +799,10 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (longPressTriggeredRef.current) {
+                        longPressTriggeredRef.current = false;
+                        return;
+                      }
                       handleRowTap(side, item);
                     }}
                     className="min-w-0 flex-1 text-left cursor-pointer"
@@ -727,7 +825,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-[calc(100vh-4.1rem)] lg:h-screen bg-[#f4f7fb] dark:bg-[#070b14] relative overflow-hidden">
+    <div className="flex flex-col h-[calc(100dvh-3.75rem)] lg:h-screen bg-[#f4f7fb] dark:bg-[#070b14] relative overflow-hidden">
       {/* Hidden multi-file upload input */}
       <input
         ref={fileUploadRef}
@@ -1270,104 +1368,132 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
         </div>
       )}
 
-      {/* Long-Press / Right-Click Item Action Sheet */}
-      {contextItem && (
+      {/* Single-Window Copy / Move Destination Modal (Long-press Copy -> ● / Move -> ●) */}
+      {singleWindowOp && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Single-window ${singleWindowOp.action}`}
           onClick={(e) => {
-            if (e.target === e.currentTarget) setContextItem(null);
+            if (e.target === e.currentTarget) setSingleWindowOp(null);
           }}
-          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
+          className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#141b2d] border border-slate-200 dark:border-slate-700 overflow-hidden shadow-2xl">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                {contextItem.item.name}
-              </div>
+          <form
+            onSubmit={handleSingleWindowSubmit}
+            className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#2c2e34] border border-slate-200 dark:border-white/10 p-5 space-y-4 shadow-2xl"
+          >
+            <div>
+              <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                {singleWindowOp.action === 'copy' ? 'Copy in Single Window' : 'Move in Single Window'}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                Item: {singleWindowOp.item.name}
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Target folder path (leave blank for root)
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={singleWindowOp.destPath}
+                onChange={(e) =>
+                  setSingleWindowOp((prev) => (prev ? { ...prev, destPath: e.target.value } : null))
+                }
+                placeholder="e.g. Documents/Backup"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setContextItem(null)}
-                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => setSingleWindowOp(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 cursor-pointer"
+              >
+                {singleWindowOp.action === 'copy' ? 'Copy Here' : 'Move Here'}
               </button>
             </div>
-            <div className="py-1 text-sm">
-              {[
-                {
-                  label: 'Copy to opposite window',
-                  icon: Copy,
-                  onClick: () => void handleTransferToOpposite('copy', [contextItem.item]),
-                },
-                {
-                  label: 'Move to opposite window',
-                  icon: MoveRight,
-                  onClick: () => void handleTransferToOpposite('move', [contextItem.item]),
-                },
-                ...(!contextItem.item.isDirectory
-                  ? [
-                      {
-                        label: 'Open With',
-                        icon: SlidersHorizontal,
-                        onClick: () => onOpenWithFile(contextItem.item),
-                      },
-                    ]
-                  : []),
-                {
-                  label: 'Rename',
-                  icon: Pencil,
-                  onClick: () => {
-                    setRenameTarget(contextItem.item);
-                    setRenameValue(contextItem.item.name);
-                  },
-                },
-                {
-                  label: 'Add to Favorites',
-                  icon: Star,
-                  onClick: () => void handleToggleFavorite(contextItem.item),
-                },
-                {
-                  label: 'Compress to ZIP',
-                  icon: Archive,
-                  onClick: () =>
-                    onOpenCompressModal('local_internal', null, panes[contextItem.side].path, [
-                      contextItem.item.path,
-                    ]),
-                },
-                {
-                  label: 'Properties',
-                  icon: Info,
-                  onClick: () => onOpenProperties(contextItem.item),
-                },
-                {
-                  label: 'Delete to Recycle Bin',
-                  icon: Trash2,
-                  danger: true,
-                  onClick: () => void handleDeleteItems([contextItem.item]),
-                },
-              ].map((action) => {
-                const Icon = action.icon;
-                return (
-                  <button
-                    key={action.label}
-                    type="button"
-                    onClick={() => {
-                      setContextItem(null);
-                      action.onClick();
-                    }}
-                    className={`w-full px-4 py-2.5 flex items-center gap-3 text-left transition-colors cursor-pointer ${
-                      action.danger
-                        ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                        : 'text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/80'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{action.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          </form>
         </div>
+      )}
+
+      {/* MT Manager 2-Column Context Menu (Reference Screenshot 5) */}
+      {contextItem && (
+        <MtContextMenuModal
+          item={contextItem.item}
+          sideLabel={contextItem.side}
+          sameFolderInOpposite={panes.left.path === panes.right.path}
+          onClose={() => setContextItem(null)}
+          onCopyToOpposite={() => void handleTransferToOpposite('copy', [contextItem.item])}
+          onCopySingleWindow={() =>
+            setSingleWindowOp({
+              action: 'copy',
+              item: contextItem.item,
+              destPath: panes[contextItem.side].path,
+            })
+          }
+          onMoveToOpposite={() => void handleTransferToOpposite('move', [contextItem.item])}
+          onMoveSingleWindow={() =>
+            setSingleWindowOp({
+              action: 'move',
+              item: contextItem.item,
+              destPath: panes[contextItem.side].path,
+            })
+          }
+          onDelete={() => void handleDeleteItems([contextItem.item])}
+          onRename={() => {
+            setRenameTarget(contextItem.item);
+            setRenameValue(contextItem.item.name);
+          }}
+          onCompress={() =>
+            onOpenCompressModal('local_internal', null, panes[contextItem.side].path, [
+              contextItem.item.path,
+            ])
+          }
+          onProperties={() => onOpenProperties(contextItem.item)}
+          onShare={() => {
+            void shareItemExternally(contextItem.item).then((res) => {
+              onNotify(res.message, res.ok ? 'info' : 'error');
+            });
+          }}
+          onOpenWith={() => onOpenWithFile(contextItem.item)}
+          onAddBookmark={() =>
+            void handleAddBookmark(
+              contextItem.item.isDirectory
+                ? contextItem.item.path
+                : getParentPath(contextItem.item.path),
+              contextItem.item.name
+            )
+          }
+          onToggleFavorite={() => void handleToggleFavorite(contextItem.item)}
+          onCopyPath={() => {
+            const fullDisplay = `${baseRootPath}/${contextItem.item.path}`;
+            void navigator.clipboard?.writeText(fullDisplay);
+            onNotify(`Text has been copied to the clipboard: ${fullDisplay}`, 'info');
+          }}
+          onCompareWithOpposite={
+            !contextItem.item.isDirectory
+              ? () => {
+                  const otherItems = (contextItem.side === 'left' ? rightItems : leftItems).filter(
+                    (i) => !i.isDirectory
+                  );
+                  if (otherItems.length > 0) {
+                    onCompareFiles(contextItem.item, otherItems[0]);
+                  } else {
+                    onCompareFiles(contextItem.item, contextItem.item);
+                  }
+                }
+              : undefined
+          }
+        />
       )}
     </div>
   );

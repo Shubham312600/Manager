@@ -9,9 +9,11 @@ import {
   CopyCheck,
   Folder,
   GitCompare,
+  Hammer,
   HardDrive,
   Home,
   LogOut,
+  Mail,
   Menu,
   Moon,
   PieChart,
@@ -27,6 +29,7 @@ import {
 import { useFirebase } from './context/FirebaseContext';
 import { api, type OverviewResponse } from './lib/api';
 import { onNativeResume, registerAndroidBackButton, syncNativeStatusBar } from './lib/capacitorNative';
+import { openItemWithExternalApp, resolveFileMediaSource } from './lib/fileMediaLoader';
 import {
   buildFileTypeKey,
   normalizeExtension,
@@ -68,6 +71,8 @@ import { ArchivesView } from './components/ArchivesView';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { SlideDrawer } from './components/SlideDrawer';
 import { DualPaneMTView } from './components/DualPaneMTView';
+import { EmailAuthModal } from './components/EmailAuthModal';
+import { AppBuilderView } from './components/AppBuilderView';
 
 const DEFAULT_PREFS: UserPreferences = {
   theme: 'dark',
@@ -90,6 +95,7 @@ interface Toast {
 export const App: React.FC = () => {
   const {
     user: firebaseUser,
+    authProvider,
     hasDriveToken,
     isLoggingIn,
     signInWithGoogle,
@@ -97,6 +103,7 @@ export const App: React.FC = () => {
   } = useFirebase();
   const [section, setSection] = useState<NavSection>('home');
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [emailAuthModalOpen, setEmailAuthModalOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [driveTarget, setDriveTarget] = useState<{ folderId?: string; folderName?: string }>({});
 
@@ -227,6 +234,10 @@ export const App: React.FC = () => {
         setPropertiesItem(null);
         return true;
       }
+      if (emailAuthModalOpen) {
+        setEmailAuthModalOpen(false);
+        return true;
+      }
       if (globalSearchOpen) {
         setGlobalSearchOpen(false);
         return true;
@@ -247,6 +258,7 @@ export const App: React.FC = () => {
     compressPayload,
     openWithTarget,
     propertiesItem,
+    emailAuthModalOpen,
     globalSearchOpen,
     mobileDrawerOpen,
     section,
@@ -270,6 +282,15 @@ export const App: React.FC = () => {
         case 'builtin_text_editor':
           setActiveViewer({ item, kind: 'editor' });
           break;
+        case 'builtin_document_editor':
+          setActiveViewer({ item, kind: 'document' });
+          break;
+        case 'builtin_spreadsheet_editor':
+          setActiveViewer({ item, kind: 'spreadsheet' });
+          break;
+        case 'builtin_presentation_editor':
+          setActiveViewer({ item, kind: 'presentation' });
+          break;
         case 'builtin_image_viewer':
           setActiveViewer({ item, kind: 'image' });
           break;
@@ -279,30 +300,41 @@ export const App: React.FC = () => {
         case 'builtin_video_player':
           setActiveViewer({ item, kind: 'video' });
           break;
+        case 'builtin_universal_studio':
+          setActiveViewer({ item, kind: 'universal' });
+          break;
         case 'builtin_archive_browser':
           setActiveArchiveItem(item);
           break;
         case 'browser_inline_tab': {
-          const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false);
-          const a = document.createElement('a');
-          a.href = url;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          a.click();
-          notify(`Opened "${item.name}" in browser viewer`, 'info');
+          void (async () => {
+            try {
+              const media = await resolveFileMediaSource(item);
+              if (media.nativeUri) {
+                const res = await openItemWithExternalApp(item);
+                notify(res.message, res.ok ? 'info' : 'error');
+                return;
+              }
+              const a = document.createElement('a');
+              a.href = media.url;
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+              a.click();
+              notify(`Opened "${item.name}" in browser viewer`, 'info');
+            } catch (err) {
+              notify(err instanceof Error ? err.message : 'Unable to open file.', 'error');
+            }
+          })();
           break;
         }
         case 'system_download_handler': {
-          const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, true);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = item.name;
-          a.click();
-          notify(`Downloading "${item.name}" for OS default app`, 'info');
+          void openItemWithExternalApp(item).then((res) => {
+            notify(res.message, res.ok ? 'info' : 'error');
+          });
           break;
         }
         default:
-          notify(`Handler "${handler.label}" is not available.`, 'error');
+          setActiveViewer({ item, kind: 'other' });
       }
     },
     [notify]
@@ -458,6 +490,7 @@ export const App: React.FC = () => {
       title: 'Tools',
       items: [
         { id: 'tools', label: 'Tools Hub', icon: Wrench },
+        { id: 'app_builder', label: 'App Builder Studio', icon: Hammer },
         { id: 'transfers', label: 'Transfers', icon: ArrowLeftRight },
         {
           id: 'recycle_bin',
@@ -579,10 +612,13 @@ export const App: React.FC = () => {
               )}
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  {firebaseUser.displayName || 'Google User'}
+                  {firebaseUser.displayName ||
+                    (authProvider.isEmailPassword ? 'Email Account' : 'Google User')}
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {hasDriveToken ? 'Drive & Firebase active' : firebaseUser.email || 'Firebase signed in'}
+                  {hasDriveToken
+                    ? `Drive · ${authProvider.shortLabel}`
+                    : `${firebaseUser.email || 'Signed in'} · ${authProvider.shortLabel}`}
                 </div>
               </div>
             </div>
@@ -590,27 +626,37 @@ export const App: React.FC = () => {
               type="button"
               onClick={async () => {
                 await signOutUser();
-                notify('Signed out of Google & Firebase', 'info');
+                notify('Signed out of account', 'info');
               }}
-              aria-label="Sign out of Google account"
+              aria-label="Sign out of account"
               title="Sign out"
-              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-200/60 dark:hover:bg-slate-800 shrink-0"
+              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-200/60 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
         ) : (
-          <GoogleSignInButton
-            compact
-            loading={isLoggingIn}
-            onClick={async () => {
-              const res = await signInWithGoogle();
-              if (res) {
-                notify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
-              }
-            }}
-            className="w-full"
-          />
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setEmailAuthModalOpen(true)}
+              className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Sign in with Email
+            </button>
+            <GoogleSignInButton
+              compact
+              loading={isLoggingIn}
+              onClick={async () => {
+                const res = await signInWithGoogle();
+                if (res) {
+                  notify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                }
+              }}
+              className="w-full"
+            />
+          </div>
         )}
       </div>
     </div>
@@ -626,7 +672,7 @@ export const App: React.FC = () => {
         {renderSidebarNav()}
       </aside>
 
-      {/* Touch-Slidable Left-to-Right Navigation Drawer (No VIP / No Premium) */}
+      {/* Touch-Slidable Left-to-Right Navigation Drawer */}
       <SlideDrawer
         open={mobileDrawerOpen}
         onOpenChange={setMobileDrawerOpen}
@@ -639,6 +685,7 @@ export const App: React.FC = () => {
             theme: preferences.theme === 'dark' ? 'light' : 'dark',
           })
         }
+        onOpenEmailSignIn={() => setEmailAuthModalOpen(true)}
         onNotify={notify}
       />
 
@@ -731,6 +778,7 @@ export const App: React.FC = () => {
             <DualPaneMTView
               initialPath={browserTarget.path}
               initialCategoryFilter={browserTarget.categoryFilter}
+              defaultShowHidden={preferences.showHiddenFiles}
               overview={overview}
               refreshSignal={browserRefreshTick}
               onOpenDrawer={() => setMobileDrawerOpen(true)}
@@ -892,6 +940,17 @@ export const App: React.FC = () => {
             />
           )}
 
+          {section === 'app_builder' && (
+            <AppBuilderView
+              onOpenFile={handleOpenFile}
+              onStorageChanged={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
+              onNotify={notify}
+            />
+          )}
+
           {section === 'archives' && (
             <ArchivesView
               onInspectArchive={(item) => setActiveArchiveItem(item)}
@@ -910,6 +969,7 @@ export const App: React.FC = () => {
                 setDriveTarget({ folderId, folderName });
                 navigateTo('google_drive');
               }}
+              onOpenEmailSignIn={() => setEmailAuthModalOpen(true)}
               onNotify={notify}
             />
           )}
@@ -947,6 +1007,7 @@ export const App: React.FC = () => {
                     'duplicates',
                     'compare',
                     'storage_analyzer',
+                    'app_builder',
                     'recent',
                     'favorites',
                     'bookmarks',
@@ -1045,6 +1106,10 @@ export const App: React.FC = () => {
           onClose={() => setPropertiesItem(null)}
           onOpenWith={(item) => setOpenWithTarget({ item })}
           onNotify={notify}
+          onMutated={() => {
+            setBrowserRefreshTick((t) => t + 1);
+            void refreshOverview();
+          }}
         />
       )}
 
@@ -1061,6 +1126,12 @@ export const App: React.FC = () => {
           }}
         />
       )}
+
+      <EmailAuthModal
+        open={emailAuthModalOpen}
+        onClose={() => setEmailAuthModalOpen(false)}
+        onNotify={notify}
+      />
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (

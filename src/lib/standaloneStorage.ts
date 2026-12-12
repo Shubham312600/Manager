@@ -2,7 +2,15 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import JSZip from 'jszip';
 import { computeLineDiff } from './diffEngine';
-import { getNativeStorageStats, type NativeStorageStats } from './capacitorNative';
+import {
+  changeNativeFileOwner,
+  changeNativeFilePermissions,
+  getNativeDetailedProperties,
+  getNativeStorageStats,
+  modifyNativeFileTime,
+  type NativeStorageStats,
+} from './capacitorNative';
+import { formatPosixSymbolic, normalizeOctalModeString } from './posixUtils';
 import type {
   AppAssociationMode,
   AppAssociationRecord,
@@ -61,6 +69,11 @@ interface VirtualFileNode {
   size: number;
   createdAt: number;
   modifiedAt: number;
+  permissions?: string;
+  ownerName?: string;
+  ownerUid?: number;
+  groupName?: string;
+  groupGid?: number;
 }
 
 interface StandaloneState {
@@ -1136,13 +1149,54 @@ export const standaloneApi = {
     return { path: cleanPath, size, modifiedAt: now };
   },
 
+  async saveBinaryContent(
+    _providerId: StorageProviderId,
+    _accountId: string | null,
+    itemPath: string,
+    base64: string
+  ): Promise<{ path: string; size: number; modifiedAt: number }> {
+    const cleanPath = normalizePath(itemPath);
+    const cleaned = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
+    const normalized = cleaned.replace(/\s+/g, '');
+    const padding = normalized.endsWith('==') ? 2 : normalized.endsWith('=') ? 1 : 0;
+    const size = Math.max(0, Math.floor((normalized.length * 3) / 4) - padding);
+    const now = Date.now();
+
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      await Filesystem.writeFile({
+        path: cleanPath,
+        data: normalized,
+        directory,
+        recursive: true,
+      });
+    } else {
+      const state = loadState();
+      const existing = state.virtualFiles[cleanPath];
+      state.virtualFiles[cleanPath] = {
+        ...existing,
+        path: cleanPath,
+        isDirectory: false,
+        content: normalized,
+        isBase64: true,
+        size,
+        createdAt: existing?.createdAt ?? now,
+        modifiedAt: now,
+      };
+      saveState(state);
+    }
+
+    return { path: cleanPath, size, modifiedAt: now };
+  },
+
   async getProperties(
     providerId: StorageProviderId,
-    accountId: string | null,
+    _accountId: string | null,
     itemPath: string
   ): Promise<{
     name: string;
     path: string;
+    parentPath: string;
     storageProviderId: StorageProviderId;
     isDirectory: boolean;
     size: number;
@@ -1151,12 +1205,64 @@ export const standaloneApi = {
     mimeType: string;
     sha256: string | null;
     permissions: string;
+    symbolicMode: string;
+    ownerUid: number;
+    ownerName: string;
+    groupGid: number;
+    groupName: string;
+    fileCount: number;
+    folderCount: number;
   }> {
     const cleanPath = normalizePath(itemPath);
     const name = getBaseName(cleanPath);
+    const parentRel = getParentPath(cleanPath);
 
     if (isNativeFilesystemAvailable()) {
       const directory = await getNativeBaseDirectory();
+      const nativeUri = await this.getNativeFileUri(cleanPath);
+      const detailed = getNativeDetailedProperties(nativeUri || cleanPath);
+
+      if (detailed && detailed.ok) {
+        const isDirectory = Boolean(detailed.isDirectory);
+        let sha256: string | null = null;
+        if (!isDirectory && (detailed.size || 0) <= 2 * 1024 * 1024) {
+          try {
+            const read = await Filesystem.readFile({ path: cleanPath, directory });
+            if (typeof read.data === 'string') {
+              const binaryStr = atob(read.data);
+              const bytes = new Uint8Array(binaryStr.length);
+              for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+              sha256 = await sha256Hex(bytes);
+            } else if (read.data instanceof Blob) {
+              sha256 = await sha256Hex(new Uint8Array(await read.data.arrayBuffer()));
+            }
+          } catch {
+            sha256 = null;
+          }
+        }
+        const octal = normalizeOctalModeString(detailed.permissions, isDirectory);
+        return {
+          name: detailed.name || name,
+          path: cleanPath,
+          parentPath: detailed.parentPath || (parentRel ? `/storage/emulated/0/${parentRel}/` : '/storage/emulated/0/'),
+          storageProviderId: providerId,
+          isDirectory,
+          size: detailed.size || 0,
+          modifiedAt: detailed.modifiedAt || Date.now(),
+          createdAt: detailed.createdAt || detailed.modifiedAt || Date.now(),
+          mimeType: inferMimeType(name, isDirectory),
+          sha256,
+          permissions: octal,
+          symbolicMode: formatPosixSymbolic(octal, isDirectory),
+          ownerUid: detailed.ownerUid ?? 10000,
+          ownerName: detailed.ownerName || 'u0_a0',
+          groupGid: detailed.groupGid ?? 1023,
+          groupName: detailed.groupName || 'media_rw',
+          fileCount: detailed.fileCount || 0,
+          folderCount: detailed.folderCount || 0,
+        };
+      }
+
       const st = await Filesystem.stat({ path: cleanPath, directory });
       const isDirectory = st.type === 'directory';
       let sha256: string | null = null;
@@ -1164,15 +1270,20 @@ export const standaloneApi = {
         try {
           const read = await Filesystem.readFile({ path: cleanPath, directory });
           if (typeof read.data === 'string') {
-            sha256 = await sha256Hex(read.data);
+            const binaryStr = atob(read.data);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+            sha256 = await sha256Hex(bytes);
           }
         } catch {
           sha256 = null;
         }
       }
+      const octal = isDirectory ? '0755' : '0644';
       return {
         name,
         path: cleanPath,
+        parentPath: parentRel ? `/storage/emulated/0/${parentRel}/` : '/storage/emulated/0/',
         storageProviderId: providerId,
         isDirectory,
         size: st.size || 0,
@@ -1180,26 +1291,217 @@ export const standaloneApi = {
         createdAt: st.ctime || st.mtime || Date.now(),
         mimeType: inferMimeType(name, isDirectory),
         sha256,
-        permissions: isDirectory ? 'drwxr-xr-x' : '-rw-r--r--',
+        permissions: octal,
+        symbolicMode: formatPosixSymbolic(octal, isDirectory),
+        ownerUid: 10000,
+        ownerName: 'u0_a0',
+        groupGid: 1023,
+        groupName: 'media_rw',
+        fileCount: 0,
+        folderCount: 0,
       };
     }
 
     const state = loadState();
     const node = state.virtualFiles[cleanPath];
     if (!node) throw new Error('Item not found');
-    const sha256 = node.isDirectory ? null : await sha256Hex(node.content);
+
+    let size = node.size;
+    let fileCount = 0;
+    let folderCount = 0;
+    if (node.isDirectory) {
+      size = 0;
+      const prefix = `${cleanPath}/`;
+      for (const other of Object.values(state.virtualFiles)) {
+        if (other.path.startsWith(prefix)) {
+          if (other.isDirectory) folderCount++;
+          else {
+            fileCount++;
+            size += other.size;
+          }
+        }
+      }
+    }
+
+    let sha256: string | null = null;
+    if (!node.isDirectory) {
+      if (node.isBase64) {
+        try {
+          const bin = atob(node.content);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          sha256 = await sha256Hex(bytes);
+        } catch {
+          sha256 = await sha256Hex(node.content);
+        }
+      } else {
+        sha256 = await sha256Hex(node.content);
+      }
+    }
+    const octal = normalizeOctalModeString(node.permissions, node.isDirectory);
     return {
       name,
       path: cleanPath,
+      parentPath: parentRel ? `/Internal Storage/${parentRel}/` : '/Internal Storage/',
       storageProviderId: providerId,
       isDirectory: node.isDirectory,
-      size: node.size,
+      size,
       modifiedAt: node.modifiedAt,
       createdAt: node.createdAt,
       mimeType: inferMimeType(name, node.isDirectory),
       sha256,
-      permissions: node.isDirectory ? 'drwxr-xr-x' : '-rw-r--r--',
+      permissions: octal,
+      symbolicMode: formatPosixSymbolic(octal, node.isDirectory),
+      ownerUid: node.ownerUid ?? 10000,
+      ownerName: node.ownerName || 'u0_a0',
+      groupGid: node.groupGid ?? 1023,
+      groupName: node.groupName || 'media_rw',
+      fileCount,
+      folderCount,
     };
+  },
+
+  async modifyFileTime(params: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    modifiedAt: number;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }): Promise<{ ok: boolean; updatedCount: number; modifiedAt: number }> {
+    const cleanPath = normalizePath(params.path);
+    if (isNativeFilesystemAvailable()) {
+      const nativeUri = await this.getNativeFileUri(cleanPath);
+      const res = modifyNativeFileTime(
+        nativeUri || cleanPath,
+        params.modifiedAt,
+        params.applyToSubFiles,
+        params.applyToSubFolders
+      );
+      if (!res.ok) throw new Error(res.error || 'Unable to update modification time.');
+      return { ok: true, updatedCount: res.updatedCount || 1, modifiedAt: params.modifiedAt };
+    }
+
+    const state = loadState();
+    const node = state.virtualFiles[cleanPath];
+    if (!node) throw new Error('Item not found');
+    node.modifiedAt = params.modifiedAt;
+    let updatedCount = 1;
+    if (node.isDirectory && (params.applyToSubFiles || params.applyToSubFolders)) {
+      const prefix = `${cleanPath}/`;
+      for (const other of Object.values(state.virtualFiles)) {
+        if (!other.path.startsWith(prefix)) continue;
+        if (other.isDirectory && params.applyToSubFolders) {
+          other.modifiedAt = params.modifiedAt;
+          updatedCount++;
+        } else if (!other.isDirectory && params.applyToSubFiles) {
+          other.modifiedAt = params.modifiedAt;
+          updatedCount++;
+        }
+      }
+    }
+    saveState(state);
+    return { ok: true, updatedCount, modifiedAt: params.modifiedAt };
+  },
+
+  async updateFilePermissions(params: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    modeOctal: string;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }): Promise<{ ok: boolean; updatedCount: number; permissions: string }> {
+    const cleanPath = normalizePath(params.path);
+    const normalized = normalizeOctalModeString(params.modeOctal, false);
+    if (isNativeFilesystemAvailable()) {
+      const nativeUri = await this.getNativeFileUri(cleanPath);
+      const res = changeNativeFilePermissions(
+        nativeUri || cleanPath,
+        normalized,
+        params.applyToSubFiles,
+        params.applyToSubFolders
+      );
+      if (!res.ok) throw new Error(res.error || 'Unable to update permissions.');
+      return { ok: true, updatedCount: res.updatedCount || 1, permissions: normalized };
+    }
+
+    const state = loadState();
+    const node = state.virtualFiles[cleanPath];
+    if (!node) throw new Error('Item not found');
+    node.permissions = normalized;
+    let updatedCount = 1;
+    if (node.isDirectory && (params.applyToSubFiles || params.applyToSubFolders)) {
+      const prefix = `${cleanPath}/`;
+      for (const other of Object.values(state.virtualFiles)) {
+        if (!other.path.startsWith(prefix)) continue;
+        if (other.isDirectory && params.applyToSubFolders) {
+          other.permissions = normalized;
+          updatedCount++;
+        } else if (!other.isDirectory && params.applyToSubFiles) {
+          other.permissions = normalized;
+          updatedCount++;
+        }
+      }
+    }
+    saveState(state);
+    return { ok: true, updatedCount, permissions: normalized };
+  },
+
+  async updateFileOwner(params: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    uid: number;
+    ownerName: string;
+    gid: number;
+    groupName: string;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }): Promise<{ ok: boolean; updatedCount: number; uid: number; gid: number }> {
+    const cleanPath = normalizePath(params.path);
+    if (isNativeFilesystemAvailable()) {
+      const nativeUri = await this.getNativeFileUri(cleanPath);
+      const res = changeNativeFileOwner(
+        nativeUri || cleanPath,
+        params.uid,
+        params.gid,
+        params.applyToSubFiles,
+        params.applyToSubFolders
+      );
+      if (!res.ok) throw new Error(res.error || 'Unable to change owner and group.');
+      return { ok: true, updatedCount: res.updatedCount || 1, uid: params.uid, gid: params.gid };
+    }
+
+    const state = loadState();
+    const node = state.virtualFiles[cleanPath];
+    if (!node) throw new Error('Item not found');
+    node.ownerUid = params.uid;
+    node.ownerName = params.ownerName;
+    node.groupGid = params.gid;
+    node.groupName = params.groupName;
+    let updatedCount = 1;
+    if (node.isDirectory && (params.applyToSubFiles || params.applyToSubFolders)) {
+      const prefix = `${cleanPath}/`;
+      for (const other of Object.values(state.virtualFiles)) {
+        if (!other.path.startsWith(prefix)) continue;
+        if (other.isDirectory && params.applyToSubFolders) {
+          other.ownerUid = params.uid;
+          other.ownerName = params.ownerName;
+          other.groupGid = params.gid;
+          other.groupName = params.groupName;
+          updatedCount++;
+        } else if (!other.isDirectory && params.applyToSubFiles) {
+          other.ownerUid = params.uid;
+          other.ownerName = params.ownerName;
+          other.groupGid = params.gid;
+          other.groupName = params.groupName;
+          updatedCount++;
+        }
+      }
+    }
+    saveState(state);
+    return { ok: true, updatedCount, uid: params.uid, gid: params.gid };
   },
 
   async search(params: {
@@ -1975,5 +2277,48 @@ export const standaloneApi = {
       enabledByUser: state.preferences.rootModeEnabled,
       reason: 'Root access is disabled in standard Android APK sandbox mode.',
     };
+  },
+
+  async getNativeFileUri(itemPath: string): Promise<string | null> {
+    const clean = normalizePath(itemPath);
+    if (!clean || !isNativeFilesystemAvailable()) return null;
+    try {
+      const directory = await getNativeBaseDirectory();
+      const res = await Filesystem.getUri({ path: clean, directory });
+      return res.uri || null;
+    } catch {
+      return null;
+    }
+  },
+
+  async readRawFileData(
+    _providerId: StorageProviderId,
+    _accountId: string | null,
+    itemPath: string
+  ): Promise<{ base64?: string; text?: string; blob?: Blob; mimeType: string }> {
+    const clean = normalizePath(itemPath);
+    const mimeType = inferMimeType(getBaseName(clean), false);
+
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      const res = await Filesystem.readFile({ path: clean, directory });
+      if (typeof res.data === 'string') {
+        return { base64: res.data, mimeType };
+      }
+      if (res.data instanceof Blob) {
+        return { blob: res.data, mimeType };
+      }
+      throw new Error('Could not read file bytes from device storage.');
+    }
+
+    const state = loadState();
+    const node = state.virtualFiles[clean];
+    if (!node || node.isDirectory) {
+      throw new Error('File not found in local workspace.');
+    }
+    if (node.isBase64) {
+      return { base64: node.content, mimeType };
+    }
+    return { text: node.content, mimeType };
   },
 };

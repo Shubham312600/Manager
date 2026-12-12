@@ -8,6 +8,7 @@ import {
   Columns2,
   CopyCheck,
   GitCompare,
+  Hammer,
   PieChart,
   Search,
   Settings,
@@ -39,6 +40,14 @@ export const ToolsHubView: React.FC<ToolsHubViewProps> = ({
     tint: string;
     onClick: () => void;
   }> = [
+    {
+      id: 'app_builder',
+      title: 'App Builder Studio',
+      description: 'Build & live-preview web apps from source, or create & edit any file format.',
+      icon: Hammer,
+      tint: 'bg-violet-500/12 text-violet-600 dark:text-violet-400',
+      onClick: () => onNavigate('app_builder'),
+    },
     {
       id: 'storage_analyzer',
       title: 'Storage Analyzer',

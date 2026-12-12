@@ -106,6 +106,8 @@ test('GitHub Actions workflow avoids missing-lockfile crash and builds signed AP
   assert.match(workflow, /\.\/gradlew assembleRelease assembleDebug/);
   assert.match(workflow, /SHA256SUMS\.txt/);
   assert.match(workflow, /softprops\/action-gh-release@v2/);
+  assert.match(workflow, /prerelease:\s*\$\{\{\s*inputs\.prerelease == true\s*\}\}/);
+  assert.match(workflow, /make_latest:/);
   assert.match(workflow, /release-assets\/\*\.apk/);
   assert.match(workflow, /openssl rand -hex 16/);
   assert.match(workflow, /::add-mask::/);
@@ -124,13 +126,19 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.2.0 and Android Google Sign-In, slidable drawer, and dual-pane 2nd page are configured', () => {
-  const pkg = JSON.parse(readFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.2.0');
+test('Version bumped to 1.2.3 and universal multi-format editors, PDF/Office/Image/3D/CAD editing, App Builder Studio, and MT context menu are configured', () => {
+  const pkg = JSON.parse(readFile('package.json')) as {
+    version: string;
+    dependencies: Record<string, string>;
+  };
+  assert.equal(pkg.version, '1.2.3');
+  assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
+  assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
+  assert.ok(pkg.dependencies['xlsx'], 'xlsx must be installed for spreadsheet reading and saving');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.2\.0"/);
-  assert.match(buildGradle, /:\s*5\b/);
+  assert.match(buildGradle, /:\s*"1\.2\.3"/);
+  assert.match(buildGradle, /:\s*8\b/);
 
   const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
   assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
@@ -141,9 +149,29 @@ test('Version bumped to 1.2.0 and Android Google Sign-In, slidable drawer, and d
   assert.match(mainActivity, /isExternalStorageManager/);
   assert.match(mainActivity, /ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION/);
   assert.match(mainActivity, /addJavascriptInterface\(.+NexusNative/);
+  assert.match(mainActivity, /openFileWithApp/);
+  assert.match(mainActivity, /shareFile/);
+  assert.match(mainActivity, /FileProvider\.getUriForFile/);
+  assert.match(mainActivity, /getDetailedProperties/);
+  assert.match(mainActivity, /modifyFileTime/);
+  assert.match(mainActivity, /changeFilePermissions/);
+  assert.match(mainActivity, /changeFileOwner/);
+
+  const filePaths = readFile('android/app/src/main/res/xml/file_paths.xml');
+  assert.match(filePaths, /<root-path/);
 
   const standaloneCode = readFile('src/lib/standaloneStorage.ts');
   assert.doesNotMatch(standaloneCode, /Welcome\.md/, 'Must not seed dummy Welcome.md file');
+  assert.match(standaloneCode, /getNativeFileUri/);
+  assert.match(standaloneCode, /readRawFileData/);
+  assert.match(standaloneCode, /modifyFileTime/);
+  assert.match(standaloneCode, /updateFilePermissions/);
+  assert.match(standaloneCode, /updateFileOwner/);
+
+  const serverCode = readFile('server.ts');
+  assert.match(serverCode, /\/api\/files\/modify-time/);
+  assert.match(serverCode, /\/api\/files\/permissions/);
+  assert.match(serverCode, /\/api\/files\/owner/);
 
   const serverStorageCode = readFile('server/lib/storageService.ts');
   assert.doesNotMatch(serverStorageCode, /Report_v1\.md/, 'Must not seed dummy Report_v1.md file');
@@ -160,20 +188,57 @@ test('Version bumped to 1.2.0 and Android Google Sign-In, slidable drawer, and d
   const firebaseCode = readFile('src/lib/firebase.ts');
   assert.match(firebaseCode, /signInWithRedirect/);
   assert.match(firebaseCode, /getRedirectResult/);
+  assert.match(firebaseCode, /signInWithEmailAndPassword/);
+  assert.match(firebaseCode, /createUserWithEmailAndPassword/);
+  assert.match(firebaseCode, /sendPasswordResetEmail/);
+  assert.match(firebaseCode, /sendEmailVerification/);
   assert.match(firebaseCode, /formatFirebaseAuthError/);
   assert.match(firebaseCode, /Capacitor\.isNativePlatform/);
 
   const cloudViewCode = readFile('src/components/CloudStorageView.tsx');
   assert.doesNotMatch(cloudViewCode, /VITE_API_BASE_URL/, 'Cloud view must not show backend proxy error modal');
+  assert.match(cloudViewCode, /EmailAuthForm/);
+  assert.match(cloudViewCode, /AuthProviderBadge/);
 
   const drawerCode = readFile('src/components/SlideDrawer.tsx');
   assert.match(drawerCode, /touchstart/);
   assert.match(drawerCode, /touchmove/);
+  assert.match(drawerCode, /Sign in with Email/);
   assert.doesNotMatch(drawerCode, /Purchase VIP|VIP|Premium/i, 'Drawer must not contain any VIP/Premium system');
 
   const dualPaneCode = readFile('src/components/DualPaneMTView.tsx');
   assert.match(dualPaneCode, /grid-cols-2/);
   assert.match(dualPaneCode, /Swap windows/);
+  assert.match(dualPaneCode, /MtContextMenuModal/);
+  assert.match(dualPaneCode, /longPressTriggeredRef/);
+
+  const mtMenuCode = readFile('src/components/MtContextMenuModal.tsx');
+  assert.match(mtMenuCode, /single-window operation/);
+  assert.match(mtMenuCode, /Add bookmark/);
+
+  const propertiesCode = readFile('src/components/PropertiesModal.tsx');
+  assert.match(propertiesCode, /Modify time/);
+  assert.match(propertiesCode, /Special Permissions/);
+  assert.match(propertiesCode, /Owner and group/);
+  assert.match(propertiesCode, /Also apply to all sub-files/);
+  assert.match(propertiesCode, /Text has been copied to the clipboard/);
+
+  const pdfViewerCode = readFile('src/components/PdfCanvasViewer.tsx');
+  assert.match(pdfViewerCode, /pdfjs-dist/);
+  assert.match(pdfViewerCode, /pdf\.worker\.min\.mjs\?url/);
+
+  const builtInViewersCode = readFile('src/components/BuiltInViewersModal.tsx');
+  assert.match(builtInViewersCode, /PdfCanvasViewer/);
+  assert.match(builtInViewersCode, /DocumentStudioEditor/);
+  assert.match(builtInViewersCode, /SpreadsheetStudioEditor/);
+  assert.match(builtInViewersCode, /PresentationStudioEditor/);
+  assert.match(builtInViewersCode, /ImageStudioEditor/);
+  assert.match(builtInViewersCode, /UniversalFormatStudio/);
+  assert.match(builtInViewersCode, /openItemWithExternalApp/);
+
+  const appBuilderCode = readFile('src/components/AppBuilderView.tsx');
+  assert.match(appBuilderCode, /bundleWebProjectToHtml/);
+  assert.match(appBuilderCode, /Build &amp; Run/);
 });
 
 

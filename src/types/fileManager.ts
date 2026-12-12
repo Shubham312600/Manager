@@ -414,4 +414,5 @@ export type NavSection =
   | 'duplicates'
   | 'compare'
   | 'storage_analyzer'
+  | 'app_builder'
   | 'settings';

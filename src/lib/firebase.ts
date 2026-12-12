@@ -3,19 +3,27 @@ import { initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   browserPopupRedirectResolver,
+  createUserWithEmailAndPassword,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
   onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
+  updateProfile,
   type Auth,
   type User,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { formatFirebaseAuthError } from './authHelpers';
+
+export { formatFirebaseAuthError } from './authHelpers';
 
 // Google Workspace OAuth scopes requested via Firebase Auth
 export const SCOPES = ['https://www.googleapis.com/auth/drive'];
@@ -141,27 +149,7 @@ function setPendingGoogleRedirect(pending: boolean): void {
   }
 }
 
-export function formatFirebaseAuthError(error: unknown): string {
-  const code = (error as { code?: string })?.code || '';
-  const rawMessage = error instanceof Error ? error.message : String(error || '');
-  if (rawMessage.toLowerCase().includes('access_denied')) {
-    return 'Google blocked this account because the OAuth app is still in Testing mode. Sign in with an approved test account or add this email under Test Users / Publish App in Google Cloud Console.';
-  }
-  switch (code) {
-    case 'auth/popup-closed-by-user':
-    case 'auth/cancelled-popup-request':
-    case 'auth/redirect-cancelled-by-user':
-      return 'Google sign-in was cancelled. Tap "Sign in with Google" to try again.';
-    case 'auth/network-request-failed':
-      return 'Network error during Google sign-in. Check your internet connection and try again.';
-    case 'auth/unauthorized-domain':
-      return 'This app build uses an unauthorized sign-in domain. Please update to the latest APK release (v1.1.2+).';
-    case 'auth/account-exists-with-different-credential':
-      return 'An account already exists with this email using a different sign-in method.';
-    default:
-      return rawMessage || 'Google sign-in failed. Please try again.';
-  }
-}
+// formatFirebaseAuthError is imported and re-exported from ./authHelpers
 
 export const initAuth = (
   onAuthChange?: (state: {
@@ -272,6 +260,64 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
   } finally {
     isSigningIn = false;
   }
+};
+
+export const emailSignIn = async (email: string, password: string): Promise<User> => {
+  try {
+    isSigningIn = true;
+    const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+    return result.user;
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  } finally {
+    isSigningIn = false;
+  }
+};
+
+export const emailSignUp = async (
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<User> => {
+  try {
+    isSigningIn = true;
+    const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+    const trimmedName = displayName?.trim();
+    if (trimmedName) {
+      await updateProfile(result.user, { displayName: trimmedName }).catch(() => {});
+    }
+    await sendEmailVerification(result.user).catch(() => {});
+    return result.user;
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  } finally {
+    isSigningIn = false;
+  }
+};
+
+export const resetPasswordByEmail = async (email: string): Promise<void> => {
+  try {
+    await sendPasswordResetEmail(auth, email.trim());
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+};
+
+export const resendEmailVerification = async (): Promise<void> => {
+  if (!auth.currentUser) {
+    throw new Error('Sign in first to send a verification email.');
+  }
+  try {
+    await sendEmailVerification(auth.currentUser);
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+};
+
+export const reloadCurrentUser = async (): Promise<User | null> => {
+  if (!auth.currentUser) return null;
+  await auth.currentUser.reload();
+  return auth.currentUser;
 };
 
 export const getAccessToken = async (): Promise<string | null> => {

@@ -90,7 +90,7 @@ jobs:
             TAG_NAME="${{ github.event.inputs.release_tag }}"
             VERSION_NAME="${TAG_NAME#v}"
           else
-            TAG_NAME="v${PKG_VERSION}-build.${GITHUB_RUN_NUMBER}"
+            TAG_NAME="v${PKG_VERSION}"
             VERSION_NAME="${PKG_VERSION}"
           fi
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
@@ -182,7 +182,8 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag_name }}
           name: Nexus File Manager ${{ steps.version.outputs.tag_name }}
           generate_release_notes: true
-          prerelease: ${{ inputs.prerelease == true || (!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch') }}
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: ${{ inputs.prerelease != true && 'true' || 'false' }}
           files: |
             release-assets/*.apk
             release-assets/SHA256SUMS.txt

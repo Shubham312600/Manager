@@ -153,6 +153,27 @@ export interface CloudProviderCatalogItem {
   description: string;
 }
 
+export interface ItemPropertiesResponse {
+  name: string;
+  path: string;
+  parentPath: string;
+  storageProviderId: StorageProviderId;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  createdAt: number;
+  mimeType: string;
+  sha256: string | null;
+  permissions: string;
+  symbolicMode: string;
+  ownerUid: number;
+  ownerName: string;
+  groupGid: number;
+  groupName: string;
+  fileCount: number;
+  folderCount: number;
+}
+
 export const api = {
   getOverview: () =>
     withFallback(
@@ -312,6 +333,21 @@ export const api = {
       () => standaloneApi.saveTextContent(providerId, accountId, itemPath, content)
     ),
 
+  saveBinaryContent: (
+    providerId: StorageProviderId,
+    accountId: string | null,
+    itemPath: string,
+    base64: string
+  ) =>
+    withFallback(
+      () =>
+        request<{ path: string; size: number; modifiedAt: number }>('/api/files/binary', {
+          method: 'PUT',
+          body: JSON.stringify({ providerId, accountId, itemPath, base64 }),
+        }),
+      () => standaloneApi.saveBinaryContent(providerId, accountId, itemPath, base64)
+    ),
+
   getRawFileUrl: (
     providerId: StorageProviderId,
     accountId: string | null,
@@ -328,22 +364,73 @@ export const api = {
     const params = new URLSearchParams({ providerId, path: itemPath });
     if (accountId) params.set('accountId', accountId);
     return withFallback(
-      () =>
-        request<{
-          name: string;
-          path: string;
-          storageProviderId: StorageProviderId;
-          isDirectory: boolean;
-          size: number;
-          modifiedAt: number;
-          createdAt: number;
-          mimeType: string;
-          sha256: string | null;
-          permissions: string;
-        }>(`/api/files/properties?${params.toString()}`),
+      () => request<ItemPropertiesResponse>(`/api/files/properties?${params.toString()}`),
       () => standaloneApi.getProperties(providerId, accountId, itemPath)
     );
   },
+
+  modifyFileTime: (payload: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    modifiedAt: number;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }) =>
+    withFallback(
+      () =>
+        request<{ ok: boolean; updatedCount: number; modifiedAt: number }>(
+          '/api/files/modify-time',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneApi.modifyFileTime(payload)
+    ),
+
+  updateFilePermissions: (payload: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    modeOctal: string;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }) =>
+    withFallback(
+      () =>
+        request<{ ok: boolean; updatedCount: number; permissions: string }>(
+          '/api/files/permissions',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneApi.updateFilePermissions(payload)
+    ),
+
+  updateFileOwner: (payload: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    path: string;
+    uid: number;
+    ownerName: string;
+    gid: number;
+    groupName: string;
+    applyToSubFiles: boolean;
+    applyToSubFolders: boolean;
+  }) =>
+    withFallback(
+      () =>
+        request<{ ok: boolean; updatedCount: number; uid: number; gid: number }>(
+          '/api/files/owner',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneApi.updateFileOwner(payload)
+    ),
 
   search: (params: {
     providerId: StorageProviderId;
