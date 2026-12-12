@@ -114,20 +114,84 @@ export function handleFirestoreError(
 
 // ==================== In-Memory Google Workspace Token Management ====================
 
+const REDIRECT_PENDING_KEY = 'nexus_google_redirect_pending';
 let isSigningIn = false;
 // Strictly in-memory OAuth access token cache — NEVER persisted in localStorage/sessionStorage
 let cachedAccessToken: string | null = null;
 let redirectChecked = false;
 
+export function hasPendingGoogleRedirect(): boolean {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(REDIRECT_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setPendingGoogleRedirect(pending: boolean): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (pending) {
+      sessionStorage.setItem(REDIRECT_PENDING_KEY, '1');
+    } else {
+      sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code = (error as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Google sign-in was cancelled. Tap "Sign in with Google" to try again.';
+    case 'auth/network-request-failed':
+      return 'Network error during Google sign-in. Check your internet connection and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This app build uses an unauthorized sign-in domain. Please update to the latest APK release (v1.1.1+).';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in method.';
+    default:
+      return error instanceof Error ? error.message : 'Google sign-in failed. Please try again.';
+  }
+}
+
 export const initAuth = (
-  onAuthChange?: (state: { user: User | null; accessToken: string | null; error?: string | null }) => void
+  onAuthChange?: (state: {
+    user: User | null;
+    accessToken: string | null;
+    error?: string | null;
+    redirectComplete?: boolean;
+    pendingRedirect?: boolean;
+  }) => void
 ): (() => void) => {
+  const hadPendingRedirect = hasPendingGoogleRedirect();
+
   // Resolve any pending Google OAuth redirect result (critical on native Android & mobile browsers)
   if (!redirectChecked) {
     redirectChecked = true;
+    if (hadPendingRedirect) {
+      onAuthChange?.({
+        user: auth.currentUser,
+        accessToken: cachedAccessToken,
+        pendingRedirect: true,
+      });
+    }
     void getRedirectResult(auth, browserPopupRedirectResolver)
       .then((result) => {
-        if (!result) return;
+        setPendingGoogleRedirect(false);
+        if (!result) {
+          if (hadPendingRedirect) {
+            onAuthChange?.({
+              user: auth.currentUser,
+              accessToken: cachedAccessToken,
+              pendingRedirect: false,
+            });
+          }
+          return;
+        }
         const credential = GoogleAuthProvider.credentialFromResult(result);
         if (credential?.accessToken) {
           cachedAccessToken = credential.accessToken;
@@ -136,14 +200,17 @@ export const initAuth = (
           user: result.user,
           accessToken: cachedAccessToken,
           error: null,
+          redirectComplete: true,
+          pendingRedirect: false,
         });
       })
       .catch((err) => {
-        const msg = err instanceof Error ? err.message : 'Google redirect sign-in failed.';
+        setPendingGoogleRedirect(false);
         onAuthChange?.({
           user: auth.currentUser,
           accessToken: cachedAccessToken,
-          error: msg,
+          error: formatFirebaseAuthError(err),
+          pendingRedirect: false,
         });
       });
   }
@@ -166,9 +233,10 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
   try {
     isSigningIn = true;
 
-    // On native Android / Capacitor WebView, signInWithPopup opens external Chrome without
-    // window.opener and fails with "The requested action is invalid." Use redirect flow instead.
+    // On native Android / Capacitor WebView, use redirect inside the authorized app origin
+    // (https://arched-axle-n6t0w.web.app) so Google OAuth returns directly to the app.
     if (Capacitor.isNativePlatform()) {
+      setPendingGoogleRedirect(true);
       await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
       return null;
     }
@@ -187,11 +255,15 @@ export const googleSignIn = async (): Promise<{ user: User; accessToken: string 
         code === 'auth/popup-blocked' ||
         code === 'auth/operation-not-supported-in-this-environment'
       ) {
+        setPendingGoogleRedirect(true);
         await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
         return null;
       }
-      throw popupErr;
+      throw new Error(formatFirebaseAuthError(popupErr));
     }
+  } catch (err) {
+    setPendingGoogleRedirect(false);
+    throw err instanceof Error ? err : new Error(formatFirebaseAuthError(err));
   } finally {
     isSigningIn = false;
   }
@@ -206,6 +278,7 @@ export const clearAccessToken = (): void => {
 };
 
 export const logout = async (): Promise<void> => {
+  setPendingGoogleRedirect(false);
   cachedAccessToken = null;
   await auth.signOut();
 };

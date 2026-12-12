@@ -124,18 +124,19 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.1.0 and Android Google Sign-In & edge-to-edge insets are configured', () => {
+test('Version bumped to 1.1.1 and Android Google Sign-In & edge-to-edge insets are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.1.0');
+  assert.equal(pkg.version, '1.1.1');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.1\.0"/);
-  assert.match(buildGradle, /:\s*2\b/);
+  assert.match(buildGradle, /:\s*"1\.1\.1"/);
+  assert.match(buildGradle, /:\s*3\b/);
 
   const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
   assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
   assert.match(mainActivity, /WindowInsetsCompat\.Type\.systemBars/);
   assert.match(mainActivity, /setAcceptThirdPartyCookies/);
+  assert.match(mainActivity, /setSupportMultipleWindows\(false\)/);
   assert.match(mainActivity, /StatFs/);
   assert.match(mainActivity, /isExternalStorageManager/);
   assert.match(mainActivity, /ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION/);
@@ -148,6 +149,8 @@ test('Version bumped to 1.1.0 and Android Google Sign-In & edge-to-edge insets a
   assert.doesNotMatch(serverStorageCode, /Report_v1\.md/, 'Must not seed dummy Report_v1.md file');
 
   const capConfig = readFile('capacitor.config.ts');
+  assert.match(capConfig, /hostname:\s*'arched-axle-n6t0w\.web\.app'/);
+  assert.match(capConfig, /overrideUserAgent:/);
   assert.match(capConfig, /allowNavigation/);
   assert.match(capConfig, /accounts\.google\.com/);
   assert.match(capConfig, /firebaseapp\.com/);
@@ -155,7 +158,11 @@ test('Version bumped to 1.1.0 and Android Google Sign-In & edge-to-edge insets a
   const firebaseCode = readFile('src/lib/firebase.ts');
   assert.match(firebaseCode, /signInWithRedirect/);
   assert.match(firebaseCode, /getRedirectResult/);
+  assert.match(firebaseCode, /formatFirebaseAuthError/);
   assert.match(firebaseCode, /Capacitor\.isNativePlatform/);
+
+  const cloudViewCode = readFile('src/components/CloudStorageView.tsx');
+  assert.doesNotMatch(cloudViewCode, /VITE_API_BASE_URL/, 'Cloud view must not show backend proxy error modal');
 });
 
 

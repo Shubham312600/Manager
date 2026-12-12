@@ -103,6 +103,7 @@ async function startServer() {
 
   const defaultAllowedOrigins = new Set([
     'https://localhost',
+    'https://arched-axle-n6t0w.web.app',
     'http://localhost',
     'capacitor://localhost',
     'http://localhost:3000',

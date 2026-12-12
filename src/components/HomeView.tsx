@@ -581,7 +581,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </section>
 
-      {/* Connect Cloud Storage Banner (Matching Reference Mockup 1) */}
+      {/* Connect Google Drive Banner */}
       <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-r from-blue-600 via-blue-600 to-sky-500 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5 min-w-0">
           <div className="w-11 h-11 rounded-2xl bg-white/15 backdrop-blur-xs flex items-center justify-center shrink-0">
@@ -591,12 +591,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <div className="font-display font-bold text-base leading-tight">
               {firebaseUser && hasDriveToken
                 ? `Google Drive Connected (${firebaseUser.email || firebaseUser.displayName})`
-                : 'Connect Cloud Storage'}
+                : 'Connect Google Drive'}
             </div>
             <p className="text-xs sm:text-sm text-blue-100 mt-0.5 truncate">
               {firebaseUser && hasDriveToken
                 ? 'Browse, upload, and sync your Google Drive files seamlessly.'
-                : 'Access Google Drive, WebDAV, SFTP & more in one place.'}
+                : 'Sign in with Google in one tap to access Google Drive & cloud sync.'}
             </p>
           </div>
         </div>
@@ -605,7 +605,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           onClick={() => onNavigate(firebaseUser ? 'google_drive' : 'cloud')}
           className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full bg-white text-blue-700 font-semibold text-sm hover:bg-blue-50 active:scale-[0.98] transition-all shrink-0 cursor-pointer whitespace-nowrap"
         >
-          <span>{firebaseUser ? 'Open Drive' : 'Connect Now'}</span>
+          <span>{firebaseUser ? 'Open Drive' : 'Sign in with Google'}</span>
           <ArrowRight className="w-4 h-4" />
         </button>
       </div>

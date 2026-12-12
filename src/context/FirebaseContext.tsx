@@ -85,21 +85,30 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
   useEffect(() => {
-    const unsubscribe = initAuth(({ user: nextUser, accessToken, error }) => {
-      if (error) {
-        setAuthError(error);
+    const unsubscribe = initAuth(
+      ({ user: nextUser, accessToken, error, pendingRedirect, redirectComplete }) => {
+        if (typeof pendingRedirect === 'boolean') {
+          setIsLoggingIn(pendingRedirect);
+        }
+        if (error) {
+          setAuthError(error);
+        } else if (redirectComplete) {
+          setAuthError(null);
+        }
+        setUser(nextUser);
+        setHasDriveToken(Boolean(accessToken));
+        if (!pendingRedirect) {
+          setAuthReady(true);
+        }
+        if (!nextUser && !pendingRedirect) {
+          setCloudProfile(null);
+          setCloudBookmarks([]);
+          setDriveFavorites([]);
+          setCloudActivity([]);
+          setLastSyncedAt(null);
+        }
       }
-      setUser(nextUser);
-      setHasDriveToken(Boolean(accessToken));
-      setAuthReady(true);
-      if (!nextUser) {
-        setCloudProfile(null);
-        setCloudBookmarks([]);
-        setDriveFavorites([]);
-        setCloudActivity([]);
-        setLastSyncedAt(null);
-      }
-    });
+    );
     return unsubscribe;
   }, []);
 

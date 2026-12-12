@@ -190,10 +190,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div>
         <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Settings</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Appearance, file-type app associations, versioned backups, exclusions, and isolated root
-          controls.
+          Google account, appearance, file-type app associations, backups, and security controls.
         </p>
       </div>
+
+      {/* One-Tap Google Account Card */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#11192c] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          {firebaseUser?.photoURL ? (
+            <img
+              src={firebaseUser.photoURL}
+              alt={firebaseUser.displayName || 'Google account'}
+              referrerPolicy="no-referrer"
+              className="w-11 h-11 rounded-2xl object-cover shrink-0"
+            />
+          ) : (
+            <span className="w-11 h-11 rounded-2xl bg-blue-500/15 text-blue-600 dark:text-blue-400 inline-flex items-center justify-center shrink-0">
+              <Cloud className="w-5 h-5" />
+            </span>
+          )}
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+              {firebaseUser ? firebaseUser.displayName || 'Google Account' : 'Google Account'}
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              {firebaseUser
+                ? `${firebaseUser.email || ''} · ${hasDriveToken ? 'Google Drive connected' : 'Signed in'}`
+                : 'Sign in with Google for Google Drive & cloud sync'}
+            </div>
+          </div>
+        </div>
+        <div className="shrink-0">
+          {firebaseUser ? (
+            <button
+              type="button"
+              onClick={async () => {
+                await signOutUser();
+                onNotify('Signed out of Google account', 'info');
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          ) : (
+            <GoogleSignInButton
+              compact
+              loading={isLoggingIn}
+              label="Sign in with Google"
+              onClick={async () => {
+                const res = await signInWithGoogle();
+                if (res) {
+                  onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                }
+              }}
+            />
+          )}
+        </div>
+      </section>
 
       {/* Settings Tabs */}
       <div
@@ -240,7 +294,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch seamlessly between Light, Dark, or System appearance (v1.1.0).
+                Switch seamlessly between Light, Dark, or System appearance (v1.1.1).
               </div>
             </div>
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">

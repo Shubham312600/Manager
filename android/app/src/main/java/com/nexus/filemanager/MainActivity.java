@@ -52,6 +52,7 @@ public class MainActivity extends BridgeActivity {
                 );
             }
             settings.setJavaScriptCanOpenWindowsAutomatically(true);
+            settings.setSupportMultipleWindows(false);
             settings.setDomStorageEnabled(true);
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
@@ -59,6 +60,12 @@ public class MainActivity extends BridgeActivity {
 
             webView.addJavascriptInterface(new NexusNativeBridge(), "NexusNative");
         }
+    }
+
+    @Override
+    public void onPause() {
+        CookieManager.getInstance().flush();
+        super.onPause();
     }
 
     @Override

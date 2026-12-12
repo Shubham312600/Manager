@@ -6,6 +6,7 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   server: {
     androidScheme: 'https',
+    hostname: 'arched-axle-n6t0w.web.app',
     cleartext: true,
     allowNavigation: [
       'arched-axle-n6t0w.firebaseapp.com',
@@ -14,12 +15,15 @@ const config: CapacitorConfig = {
       '*.google.com',
       '*.googleapis.com',
       '*.googleusercontent.com',
+      '*.gstatic.com',
     ],
   },
   android: {
     allowMixedContent: true,
     captureInput: true,
     webContentsDebuggingEnabled: false,
+    overrideUserAgent:
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
   },
   plugins: {
     StatusBar: {
