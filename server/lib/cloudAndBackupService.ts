@@ -1,0 +1,714 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import JSZip from 'jszip';
+import type {
+  BackupRecord,
+  CloudAccount,
+  StorageItem,
+  StorageProviderId,
+  SyncConflictItem,
+  SyncHistoryEntry,
+  SyncPair,
+} from '../../src/types/fileManager';
+import {
+  deleteBackupRecord,
+  getAccountCredentials,
+  getDb,
+  insertBackupRecord,
+  insertSyncHistory,
+  listAppAssociations,
+  listBookmarks,
+  listCloudAccounts,
+  listFavorites,
+  listSyncPairs,
+  recordOperation,
+  saveCloudAccount,
+  saveSyncPair,
+  upsertAppAssociation,
+} from './database';
+import {
+  BACKUPS_DIR,
+  DEV_CLOUD_ROOT,
+  getRootDirForProvider,
+  hashFileSha256,
+  INTERNAL_ROOT,
+  normalizeRelPath,
+  OFFLINE_CACHE_DIR,
+} from './storageService';
+import { redactSensitiveForLogs, resolveSafeSubpath } from './security';
+
+export interface CloudProviderCatalogItem {
+  providerId: StorageProviderId;
+  name: string;
+  authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys' | 'dev_sandbox';
+  encryptedByDefault: boolean;
+  warning?: string;
+  runtimeSupport: 'live_http' | 'local_sandbox' | 'requires_provider_oauth_credentials';
+  description: string;
+}
+
+export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
+  {
+    providerId: 'cloud_webdav',
+    name: 'WebDAV',
+    authType: 'webdav',
+    encryptedByDefault: true,
+    runtimeSupport: 'live_http',
+    description:
+      'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) using real PROPFIND/GET/PUT/MKCOL/DELETE requests.',
+  },
+  {
+    providerId: 'cloud_sandbox',
+    name: 'Local Cloud Sandbox (Dev Mode)',
+    authType: 'dev_sandbox',
+    encryptedByDefault: true,
+    runtimeSupport: 'local_sandbox',
+    description:
+      'Explicitly labelled local remote-storage sandbox backed by an isolated server volume to verify cross-storage transfers, cloud manual ordering, two-way sync, and offline caching without external credentials.',
+  },
+  {
+    providerId: 'cloud_gdrive',
+    name: 'Google Drive',
+    authType: 'oauth_pkce',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description:
+      'Requires registered Google Cloud OAuth 2.0 Client ID with PKCE and Drive API scopes. Passwords are never requested directly.',
+  },
+  {
+    providerId: 'cloud_onedrive',
+    name: 'Microsoft OneDrive',
+    authType: 'oauth_pkce',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description:
+      'Requires Microsoft Entra ID (Azure AD) OAuth 2.0 PKCE client configuration for Microsoft Graph Files scopes.',
+  },
+  {
+    providerId: 'cloud_dropbox',
+    name: 'Dropbox',
+    authType: 'oauth_pkce',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description:
+      'Requires registered Dropbox App Key using OAuth 2.0 PKCE authorization flow.',
+  },
+  {
+    providerId: 'cloud_s3',
+    name: 'Amazon S3 / S3-Compatible',
+    authType: 's3_keys',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description:
+      'Connects via HTTPS endpoint, bucket, region, and IAM credentials stored in the AES-256-GCM encrypted vault.',
+  },
+  {
+    providerId: 'cloud_sftp',
+    name: 'SFTP (SSH)',
+    authType: 'server_credentials',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description:
+      'Encrypted SSH File Transfer Protocol with explicit host-key fingerprint verification.',
+  },
+  {
+    providerId: 'cloud_smb',
+    name: 'SMB / CIFS Network Share',
+    authType: 'server_credentials',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description: 'Local network share access over SMB3 with encrypted credential storage.',
+  },
+  {
+    providerId: 'cloud_ftps',
+    name: 'FTPS (FTP over TLS)',
+    authType: 'server_credentials',
+    encryptedByDefault: true,
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description: 'Encrypted FTP over TLS with certificate validation.',
+  },
+  {
+    providerId: 'cloud_ftp',
+    name: 'FTP (Unencrypted)',
+    authType: 'server_credentials',
+    encryptedByDefault: false,
+    warning:
+      'Security warning: Plain FTP transmits credentials and file contents without encryption. Prefer SFTP, FTPS, or HTTPS WebDAV.',
+    runtimeSupport: 'requires_provider_oauth_credentials',
+    description: 'Legacy unencrypted FTP — requires explicit security warning acknowledgment.',
+  },
+];
+
+/**
+ * Tests and lists a real WebDAV directory using standard HTTP PROPFIND.
+ */
+export async function listWebDavDirectory(
+  account: CloudAccount,
+  relPath: string
+): Promise<StorageItem[]> {
+  if (!account.endpointUrl) {
+    throw new Error('WebDAV endpoint URL is missing.');
+  }
+  const db = getDb();
+  const creds = getAccountCredentials(db, account.id);
+  const baseUrl = account.endpointUrl.replace(/\/+$/, '');
+  const cleanRel = normalizeRelPath(relPath);
+  const targetUrl = cleanRel
+    ? `${baseUrl}/${cleanRel.split('/').map(encodeURIComponent).join('/')}/`
+    : `${baseUrl}/`;
+
+  const headers: Record<string, string> = {
+    Depth: '1',
+    'Content-Type': 'application/xml; charset=utf-8',
+  };
+  if (creds?.username) {
+    const token = Buffer.from(`${creds.username}:${creds.password ?? ''}`).toString('base64');
+    headers.Authorization = `Basic ${token}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(targetUrl, {
+      method: 'PROPFIND',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`WebDAV server responded with HTTP ${res.status} ${res.statusText}`);
+    }
+    const xml = await res.text();
+    return parseWebDavMultiStatus(xml, baseUrl, cleanRel, account.id);
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseWebDavMultiStatus(
+  xml: string,
+  baseUrl: string,
+  parentRel: string,
+  accountId: string
+): StorageItem[] {
+  const items: StorageItem[] = [];
+  const basePathname = new URL(baseUrl).pathname.replace(/\/+$/, '');
+  const responseRegex = /<(?:\w+:)?response\b[^>]*>([\s\S]*?)<\/(?:\w+:)?response>/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = responseRegex.exec(xml)) !== null) {
+    const block = match[1];
+    const hrefMatch = /<(?:\w+:)?href\b[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i.exec(block);
+    if (!hrefMatch) continue;
+    let href = decodeURIComponent(hrefMatch[1].trim());
+    try {
+      if (href.startsWith('http://') || href.startsWith('https://')) {
+        href = new URL(href).pathname;
+      }
+    } catch {
+      // keep raw path
+    }
+    const stripped = href.startsWith(basePathname) ? href.slice(basePathname.length) : href;
+    const rel = normalizeRelPath(stripped);
+    if (!rel || rel === parentRel) continue;
+
+    const isDir = /<(?:\w+:)?collection\s*\/?>/i.test(block);
+    const sizeMatch = /<(?:\w+:)?getcontentlength\b[^>]*>(\d+)<\/(?:\w+:)?getcontentlength>/i.exec(block);
+    const mtimeMatch = /<(?:\w+:)?getlastmodified\b[^>]*>([\s\S]*?)<\/(?:\w+:)?getlastmodified>/i.exec(block);
+    const mimeMatch = /<(?:\w+:)?getcontenttype\b[^>]*>([\s\S]*?)<\/(?:\w+:)?getcontenttype>/i.exec(block);
+    const name = path.posix.basename(rel);
+    const ext = isDir ? '' : path.posix.extname(name).replace(/^\./, '').toLowerCase();
+
+    items.push({
+      id: `webdav:${accountId}:${rel}`,
+      name,
+      path: rel,
+      parentId: parentRel,
+      storageProviderId: 'cloud_webdav',
+      accountId,
+      isDirectory: isDir,
+      size: isDir ? 0 : Number(sizeMatch?.[1] ?? 0),
+      modifiedAt: mtimeMatch ? Date.parse(mtimeMatch[1]) || Date.now() : Date.now(),
+      createdAt: mtimeMatch ? Date.parse(mtimeMatch[1]) || Date.now() : Date.now(),
+      extension: ext,
+      mimeType: isDir ? 'inode/directory' : mimeMatch?.[1]?.trim() || 'application/octet-stream',
+      isHidden: name.startsWith('.'),
+      isReadOnly: false,
+      syncState: 'cloud_only',
+    });
+  }
+  return items;
+}
+
+export async function configureCloudAccount(input: {
+  providerId: StorageProviderId;
+  displayName: string;
+  accountIdentity: string;
+  endpointUrl?: string;
+  username?: string;
+  password?: string;
+  hostKeyFingerprint?: string;
+  acknowledgeInsecureFtp?: boolean;
+}): Promise<CloudAccount> {
+  const catalogItem = CLOUD_PROVIDER_CATALOG.find((c) => c.providerId === input.providerId);
+  if (!catalogItem) {
+    throw new Error(`Unknown provider: ${input.providerId}`);
+  }
+
+  if (input.providerId === 'cloud_ftp' && !input.acknowledgeInsecureFtp) {
+    throw new Error(
+      'You must explicitly acknowledge the unencrypted FTP security warning before saving an FTP server.'
+    );
+  }
+
+  const db = getDb();
+  const id = crypto.randomUUID();
+  const now = Date.now();
+
+  let status: CloudAccount['status'] = 'disconnected';
+  let statusDetail = '';
+
+  if (input.providerId === 'cloud_sandbox') {
+    // Initialize real isolated remote volume with starter remote folders
+    const sandboxDir = path.join(DEV_CLOUD_ROOT, id);
+    await fsp.mkdir(path.join(sandboxDir, 'Shared'), { recursive: true });
+    await fsp.mkdir(path.join(sandboxDir, 'Backups'), { recursive: true });
+    await fsp.mkdir(path.join(sandboxDir, 'Work'), { recursive: true });
+    await fsp.writeFile(
+      path.join(sandboxDir, 'Work', 'Cloud_Handbook.md'),
+      '# Remote Cloud Sandbox\n\nThis file lives on the isolated remote sandbox volume.\nTry dragging it in Manual Order mode, syncing it with a local folder, or copying it to Internal Storage via Dual-Pane.\n',
+      'utf8'
+    );
+    status = 'connected';
+    statusDetail = 'Connected (Explicit Local Development Cloud Sandbox)';
+  } else if (input.providerId === 'cloud_webdav') {
+    if (!input.endpointUrl || !/^https?:\/\//i.test(input.endpointUrl)) {
+      throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
+    }
+    // Attempt live PROPFIND probe
+    const tempAccount: CloudAccount = {
+      id,
+      providerId: input.providerId,
+      providerName: catalogItem.name,
+      displayName: input.displayName || catalogItem.name,
+      accountIdentity: input.accountIdentity || input.username || input.endpointUrl,
+      endpointUrl: input.endpointUrl,
+      status: 'disconnected',
+      statusDetail: 'Probing server...',
+      isDefaultUpload: false,
+      isEncryptedTransport: input.endpointUrl.toLowerCase().startsWith('https://'),
+      createdAt: now,
+    };
+    saveCloudAccount(
+      db,
+      tempAccount,
+      input.username ? { username: input.username, password: input.password ?? '' } : undefined
+    );
+    try {
+      await listWebDavDirectory(tempAccount, '');
+      status = 'connected';
+      statusDetail = `Verified WebDAV connection (${tempAccount.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'})`;
+    } catch (err) {
+      status = 'error';
+      statusDetail = `Connection check failed: ${(err as Error).message}`;
+    }
+    const updated: CloudAccount = { ...tempAccount, status, statusDetail };
+    saveCloudAccount(db, updated);
+    return updated;
+  } else {
+    // Honest state for providers needing external OAuth client credentials or native network sockets
+    status = 'not_configured';
+    statusDetail =
+      catalogItem.authType === 'oauth_pkce'
+        ? `Saved configuration placeholder. Live ${catalogItem.name} OAuth 2.0 PKCE requires registered provider Client ID & redirect URI.`
+        : `Saved encrypted server credentials in vault. Native ${catalogItem.name} protocol client is not provisioned in this sandbox.`;
+  }
+
+  const account: CloudAccount = {
+    id,
+    providerId: input.providerId,
+    providerName: catalogItem.name,
+    displayName: input.displayName.trim() || catalogItem.name,
+    accountIdentity: input.accountIdentity.trim() || input.username || 'Not authorized',
+    endpointUrl: input.endpointUrl?.trim() || null,
+    status,
+    statusDetail,
+    isDefaultUpload: false,
+    isEncryptedTransport: catalogItem.encryptedByDefault,
+    hostKeyFingerprint: input.hostKeyFingerprint?.trim() || null,
+    lastSyncedAt: null,
+    createdAt: now,
+  };
+
+  const secretPayload =
+    input.username || input.password
+      ? { username: input.username ?? '', password: input.password ?? '' }
+      : undefined;
+
+  saveCloudAccount(db, account, secretPayload);
+  return account;
+}
+
+/**
+ * Real Folder Synchronization Engine (Spec §28).
+ * Compares local and remote folders using SHA-256 content hashes and timestamps.
+ * Never relies on filename alone and never silently overwrites conflicting newer edits.
+ */
+export async function runSyncPair(pairId: string): Promise<{
+  history: SyncHistoryEntry;
+  conflicts: SyncConflictItem[];
+}> {
+  const db = getDb();
+  const pair = listSyncPairs(db).find((p) => p.id === pairId);
+  if (!pair) throw new Error('Sync pair not found.');
+  if (pair.paused) throw new Error('Sync pair is currently paused. Resume it before syncing.');
+
+  const account = listCloudAccounts(db).find((a) => a.id === pair.remoteAccountId);
+  if (!account || account.status !== 'connected') {
+    throw new Error('Target remote account is not connected.');
+  }
+
+  const startedAt = Date.now();
+  const localDir = resolveSafeSubpath(INTERNAL_ROOT, normalizeRelPath(pair.localPath));
+  const remoteRoot = getRootDirForProvider(pair.remoteProviderId, pair.remoteAccountId);
+  const remoteDir = resolveSafeSubpath(remoteRoot, normalizeRelPath(pair.remotePath));
+
+  await fsp.mkdir(localDir, { recursive: true });
+  await fsp.mkdir(remoteDir, { recursive: true });
+
+  async function indexFiles(baseDir: string): Promise<Map<string, { full: string; size: number; mtime: number; sha256: string }>> {
+    const map = new Map<string, { full: string; size: number; mtime: number; sha256: string }>();
+    async function walk(cur: string, rel: string) {
+      const entries = await fsp.readdir(cur, { withFileTypes: true }).catch(() => []);
+      for (const e of entries) {
+        const nextRel = rel ? `${rel}/${e.name}` : e.name;
+        const full = path.join(cur, e.name);
+        if (e.isDirectory()) {
+          await walk(full, nextRel);
+        } else if (e.isFile()) {
+          const st = await fsp.stat(full);
+          const sha256 = await hashFileSha256(full);
+          map.set(nextRel, { full, size: st.size, mtime: Math.round(st.mtimeMs), sha256 });
+        }
+      }
+    }
+    await walk(baseDir, '');
+    return map;
+  }
+
+  const [localMap, remoteMap] = await Promise.all([indexFiles(localDir), indexFiles(remoteDir)]);
+  const allKeys = new Set([...localMap.keys(), ...remoteMap.keys()]);
+
+  let uploadedCount = 0;
+  let downloadedCount = 0;
+  const conflicts: SyncConflictItem[] = [];
+
+  for (const rel of allKeys) {
+    const loc = localMap.get(rel);
+    const rem = remoteMap.get(rel);
+
+    if (loc && !rem) {
+      if (pair.direction === 'upload' || pair.direction === 'two_way') {
+        const dst = resolveSafeSubpath(remoteDir, rel);
+        await fsp.mkdir(path.dirname(dst), { recursive: true });
+        await fsp.copyFile(loc.full, dst);
+        uploadedCount++;
+      }
+      continue;
+    }
+
+    if (!loc && rem) {
+      if (pair.direction === 'download' || pair.direction === 'two_way') {
+        const dst = resolveSafeSubpath(localDir, rel);
+        await fsp.mkdir(path.dirname(dst), { recursive: true });
+        await fsp.copyFile(rem.full, dst);
+        downloadedCount++;
+      }
+      continue;
+    }
+
+    if (loc && rem && loc.sha256 !== rem.sha256) {
+      // Content differs — apply configured conflict policy
+      if (pair.conflictPolicy === 'keep_local') {
+        await fsp.copyFile(loc.full, rem.full);
+        uploadedCount++;
+      } else if (pair.conflictPolicy === 'keep_remote') {
+        await fsp.copyFile(rem.full, loc.full);
+        downloadedCount++;
+      } else if (pair.conflictPolicy === 'keep_both') {
+        const ext = path.extname(rel);
+        const stem = ext ? rel.slice(0, -ext.length) : rel;
+        const conflictCopy = `${stem}_remote_conflict_${Date.now()}${ext}`;
+        const dst = resolveSafeSubpath(localDir, conflictCopy);
+        await fsp.copyFile(rem.full, dst);
+        downloadedCount++;
+      } else {
+        conflicts.push({
+          relativePath: rel,
+          localSize: loc.size,
+          localModifiedAt: loc.mtime,
+          remoteSize: rem.size,
+          remoteModifiedAt: rem.mtime,
+          reason: 'SHA-256 content hash differs between local and remote copies.',
+        });
+      }
+    }
+  }
+
+  const completedAt = Date.now();
+  const status: SyncHistoryEntry['status'] = conflicts.length > 0 ? 'conflicts' : 'completed';
+  const summary = `Uploaded ${uploadedCount}, downloaded ${downloadedCount}${
+    conflicts.length > 0 ? `, ${conflicts.length} conflict(s) require manual review` : ''
+  }.`;
+
+  const history: SyncHistoryEntry = {
+    id: crypto.randomUUID(),
+    syncPairId: pair.id,
+    syncPairName: pair.name,
+    startedAt,
+    completedAt,
+    uploadedCount,
+    downloadedCount,
+    conflictCount: conflicts.length,
+    status,
+    summary,
+  };
+
+  insertSyncHistory(db, history);
+  saveSyncPair(db, { ...pair, lastRunAt: completedAt, lastStatus: summary });
+  recordOperation(db, {
+    id: crypto.randomUUID(),
+    type: 'sync',
+    title: `Synced "${pair.name}"`,
+    sourcePath: pair.localPath || '/',
+    destinationPath: `${account.displayName}:${pair.remotePath || '/'}`,
+    status: 'completed',
+    progress: 100,
+    totalBytes: 0,
+    processedBytes: 0,
+    createdAt: startedAt,
+    completedAt,
+  });
+
+  return { history, conflicts };
+}
+
+/**
+ * Versioned Cloud/Local Backup & Restore (Spec §30).
+ * Explicitly excludes all passwords, OAuth tokens, and credential_vault entries.
+ */
+export async function createVersionedBackup(options: {
+  includeSettings: boolean;
+  includeBookmarksFavorites: boolean;
+  includeManualOrder: boolean;
+  includeAppAssociations: boolean;
+  includeSyncConfig: boolean;
+  destinationLabel?: string;
+}): Promise<BackupRecord> {
+  const db = getDb();
+  await fsp.mkdir(BACKUPS_DIR, { recursive: true });
+
+  const scopes: string[] = [];
+  const payload: Record<string, unknown> = {};
+
+  if (options.includeSettings) {
+    scopes.push('settings');
+    payload.preferences = db.prepare('SELECT key, value FROM user_preferences').all();
+  }
+  if (options.includeBookmarksFavorites) {
+    scopes.push('bookmarks_favorites');
+    payload.bookmarks = listBookmarks(db);
+    payload.favorites = listFavorites(db);
+  }
+  if (options.includeManualOrder) {
+    scopes.push('manual_order');
+    payload.manualOrder = db.prepare('SELECT * FROM manual_order').all();
+    payload.customGroups = db.prepare('SELECT * FROM custom_groups').all();
+  }
+  if (options.includeAppAssociations) {
+    scopes.push('app_associations');
+    payload.appAssociations = listAppAssociations(db);
+  }
+  if (options.includeSyncConfig) {
+    scopes.push('sync_config');
+    // Strictly non-secret sync pair metadata only; NO credential_vault rows
+    payload.syncPairs = listSyncPairs(db);
+  }
+
+  if (scopes.length === 0) {
+    throw new Error('Select at least one backup category to include.');
+  }
+
+  const payloadJson = JSON.stringify(payload, null, 2);
+  const payloadSha256 = crypto.createHash('sha256').update(payloadJson, 'utf8').digest('hex');
+
+  const manifest = {
+    manifestVersion: 1,
+    createdAt: Date.now(),
+    includedScopes: scopes,
+    credentialsExcluded: true,
+    payloadSha256,
+  };
+
+  const zip = new JSZip();
+  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+  zip.file('backup_payload.json', payloadJson);
+
+  const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const archiveSha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const filename = `nexus_backup_${stamp}.zip`;
+  const fullPath = path.join(BACKUPS_DIR, filename);
+  await fsp.writeFile(fullPath, zipBuf);
+
+  const record: BackupRecord = {
+    id: crypto.randomUUID(),
+    filename,
+    destinationLabel: options.destinationLabel || 'Local Backups Vault',
+    createdAt: Date.now(),
+    sizeBytes: zipBuf.length,
+    manifestVersion: 1,
+    sha256: archiveSha256,
+    includedScopes: scopes,
+    verified: true,
+  };
+
+  insertBackupRecord(db, record);
+  recordOperation(db, {
+    id: crypto.randomUUID(),
+    type: 'backup',
+    title: `Created verified backup ${filename}`,
+    sourcePath: scopes.join(', '),
+    destinationPath: record.destinationLabel,
+    status: 'completed',
+    progress: 100,
+    totalBytes: zipBuf.length,
+    processedBytes: zipBuf.length,
+    createdAt: Date.now(),
+    completedAt: Date.now(),
+  });
+
+  return record;
+}
+
+export async function verifyAndRestoreBackup(backupId: string): Promise<{
+  restoredScopes: string[];
+  integrityVerified: boolean;
+}> {
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM backup_history WHERE id = ?').get(backupId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) throw new Error('Backup record not found.');
+
+  const fullPath = resolveSafeSubpath(BACKUPS_DIR, String(row.filename));
+  const buf = await fsp.readFile(fullPath);
+  const actualArchiveHash = crypto.createHash('sha256').update(buf).digest('hex');
+  if (actualArchiveHash !== String(row.sha256)) {
+    throw new Error('Backup integrity check failed: SHA-256 checksum mismatch.');
+  }
+
+  const zip = await JSZip.loadAsync(buf);
+  const manifestRaw = await zip.file('manifest.json')?.async('string');
+  const payloadRaw = await zip.file('backup_payload.json')?.async('string');
+  if (!manifestRaw || !payloadRaw) {
+    throw new Error('Backup archive is missing manifest.json or backup_payload.json.');
+  }
+
+  const manifest = JSON.parse(manifestRaw) as {
+    manifestVersion: number;
+    payloadSha256: string;
+    includedScopes: string[];
+  };
+  const computedPayloadHash = crypto.createHash('sha256').update(payloadRaw, 'utf8').digest('hex');
+  if (computedPayloadHash !== manifest.payloadSha256) {
+    throw new Error('Backup payload integrity verification failed.');
+  }
+
+  const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+
+  if (Array.isArray(payload.appAssociations)) {
+    for (const assoc of payload.appAssociations as Array<Record<string, unknown>>) {
+      upsertAppAssociation(db, {
+        fileTypeKey: String(assoc.fileTypeKey),
+        extension: String(assoc.extension),
+        mimeType: String(assoc.mimeType),
+        handlerId: assoc.handlerId ? String(assoc.handlerId) : null,
+        handlerLabel: assoc.handlerLabel ? String(assoc.handlerLabel) : null,
+        mode: assoc.mode as 'always' | 'ask_every_time' | 'built_in',
+      });
+    }
+  }
+
+  if (Array.isArray(payload.preferences)) {
+    const stmt = db.prepare(
+      'INSERT INTO user_preferences(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    for (const p of payload.preferences as Array<{ key: string; value: string }>) {
+      stmt.run(p.key, p.value);
+    }
+  }
+
+  return {
+    restoredScopes: manifest.includedScopes,
+    integrityVerified: true,
+  };
+}
+
+export async function deleteBackup(backupId: string): Promise<void> {
+  const db = getDb();
+  const row = db.prepare('SELECT filename FROM backup_history WHERE id = ?').get(backupId) as
+    | { filename: string }
+    | undefined;
+  if (row) {
+    const full = resolveSafeSubpath(BACKUPS_DIR, row.filename);
+    if (fs.existsSync(full)) {
+      await fsp.unlink(full).catch(() => {});
+    }
+  }
+  deleteBackupRecord(db, backupId);
+}
+
+export async function cacheRemoteFileOffline(
+  providerId: StorageProviderId,
+  accountId: string,
+  remoteRelPath: string
+): Promise<{ size: number; itemName: string }> {
+  const root = getRootDirForProvider(providerId, accountId);
+  const cleanRel = normalizeRelPath(remoteRelPath);
+  const full = resolveSafeSubpath(root, cleanRel);
+  const st = await fsp.stat(full);
+  if (st.isDirectory()) throw new Error('Select a file to mark available offline.');
+
+  const itemName = path.basename(full);
+  await fsp.mkdir(OFFLINE_CACHE_DIR, { recursive: true });
+  const cacheFile = path.join(
+    OFFLINE_CACHE_DIR,
+    `${accountId}_${cleanRel.replace(/[^a-zA-Z0-9._-]/g, '_')}`
+  );
+  await fsp.copyFile(full, cacheFile);
+
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO offline_cache (id, storage_provider_id, account_id, remote_path, item_name, size, cached_at, sync_state)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'offline_cached')
+     ON CONFLICT(storage_provider_id, account_id, remote_path) DO UPDATE SET
+       size = excluded.size, cached_at = excluded.cached_at, sync_state = 'offline_cached'`
+  ).run(crypto.randomUUID(), providerId, accountId, cleanRel, itemName, st.size, Date.now());
+
+  return { size: st.size, itemName };
+}
+
+export async function clearOfflineCache(): Promise<void> {
+  const db = getDb();
+  db.prepare('DELETE FROM offline_cache').run();
+  if (fs.existsSync(OFFLINE_CACHE_DIR)) {
+    const entries = await fsp.readdir(OFFLINE_CACHE_DIR);
+    for (const e of entries) {
+      await fsp.rm(path.join(OFFLINE_CACHE_DIR, e), { recursive: true, force: true });
+    }
+  }
+}

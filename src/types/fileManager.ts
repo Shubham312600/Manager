@@ -1,0 +1,415 @@
+export type StorageProviderId =
+  | 'local_internal'
+  | 'local_sdcard'
+  | 'local_usb'
+  | 'cloud_gdrive'
+  | 'cloud_onedrive'
+  | 'cloud_dropbox'
+  | 'cloud_webdav'
+  | 'cloud_s3'
+  | 'cloud_sftp'
+  | 'cloud_smb'
+  | 'cloud_ftps'
+  | 'cloud_ftp'
+  | 'cloud_sandbox';
+
+export type SyncState =
+  | 'local'
+  | 'cloud_only'
+  | 'downloaded'
+  | 'pending_upload'
+  | 'pending_download'
+  | 'conflict'
+  | 'offline_cached';
+
+export interface StorageCapabilities {
+  canRead: boolean;
+  canWrite: boolean;
+  canDelete: boolean;
+  canRename: boolean;
+  canCreateFolder: boolean;
+  canSearch: boolean;
+  canRecycle: boolean;
+  canShare: boolean;
+  supportsServerCopy: boolean;
+  supportsStableIds: boolean;
+  supportsHiddenFiles: boolean;
+  supportsOfflineCache: boolean;
+  requiresCredentials: boolean;
+  encryptedTransport: boolean;
+}
+
+export interface StorageLocation {
+  id: string;
+  providerId: StorageProviderId;
+  accountId: string | null;
+  label: string;
+  subtitle: string;
+  available: boolean;
+  availabilityReason?: string;
+  totalBytes?: number | null;
+  usedBytes?: number | null;
+  freeBytes?: number | null;
+  isEstimated?: boolean;
+  capabilities: StorageCapabilities;
+}
+
+export interface StorageItem {
+  id: string;
+  name: string;
+  path: string;
+  parentId: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  createdAt: number;
+  extension: string;
+  mimeType: string;
+  isHidden: boolean;
+  isReadOnly: boolean;
+  syncState: SyncState;
+  childCount?: number;
+  isFavorite?: boolean;
+  isBookmarked?: boolean;
+  groupId?: string | null;
+}
+
+export type OrderingMode = 'manual' | 'auto' | 'custom_groups';
+export type AutoSortField = 'name' | 'modifiedAt' | 'createdAt' | 'size' | 'type';
+export type SortDirection = 'asc' | 'desc';
+export type ViewMode = 'list' | 'grid';
+
+export interface ManualOrderRecord {
+  id: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  parentFolderId: string;
+  childItemId: string;
+  orderIndex: number;
+  groupId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomGroup {
+  id: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  parentFolderId: string;
+  name: string;
+  color: string;
+  orderIndex: number;
+  collapsed: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FolderViewConfig {
+  orderingMode: OrderingMode;
+  autoSortField: AutoSortField;
+  autoSortDirection: SortDirection;
+  foldersFirstInAuto: boolean;
+  viewMode: ViewMode;
+  gridColumns: number;
+}
+
+export type AppAssociationMode = 'always' | 'ask_every_time' | 'built_in';
+
+export interface AppAssociationRecord {
+  id: string;
+  fileTypeKey: string;
+  extension: string;
+  mimeType: string;
+  handlerId: string | null;
+  handlerLabel: string | null;
+  mode: AppAssociationMode;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HandlerApp {
+  id: string;
+  label: string;
+  description: string;
+  category: 'editor' | 'viewer' | 'archive' | 'browser' | 'download';
+  supportedExtensions: string[];
+  supportedMimePrefixes: string[];
+  isBuiltIn: boolean;
+  isAvailable: boolean;
+  supportsEdit?: boolean;
+}
+
+export interface RecycleBinEntry {
+  id: string;
+  originalPath: string;
+  originalName: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  deletedAt: number;
+  size: number;
+  isDirectory: boolean;
+  mimeType: string;
+  storedBlobName: string;
+}
+
+export interface BookmarkEntry {
+  id: string;
+  label: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  targetPath: string;
+  orderIndex: number;
+  createdAt: number;
+}
+
+export interface FavoriteEntry {
+  id: string;
+  storageProviderId: StorageProviderId;
+  accountId: string | null;
+  itemPath: string;
+  itemName: string;
+  isDirectory: boolean;
+  mimeType: string;
+  createdAt: number;
+}
+
+export type OperationType =
+  | 'copy'
+  | 'move'
+  | 'delete'
+  | 'restore'
+  | 'compress'
+  | 'extract'
+  | 'hash_scan'
+  | 'upload'
+  | 'download'
+  | 'sync'
+  | 'backup'
+  | 'rename';
+
+export type OperationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface OperationRecord {
+  id: string;
+  type: OperationType;
+  title: string;
+  sourcePath: string;
+  destinationPath?: string;
+  status: OperationStatus;
+  progress: number;
+  totalBytes: number;
+  processedBytes: number;
+  errorMessage?: string | null;
+  createdAt: number;
+  completedAt?: number | null;
+}
+
+export type CloudConnectionStatus =
+  | 'disconnected'
+  | 'connected'
+  | 'expired'
+  | 'error'
+  | 'not_configured';
+
+export interface CloudAccount {
+  id: string;
+  providerId: StorageProviderId;
+  providerName: string;
+  displayName: string;
+  accountIdentity: string;
+  endpointUrl?: string | null;
+  status: CloudConnectionStatus;
+  statusDetail: string;
+  isDefaultUpload: boolean;
+  isEncryptedTransport: boolean;
+  hostKeyFingerprint?: string | null;
+  lastSyncedAt?: number | null;
+  createdAt: number;
+}
+
+export type SyncDirection = 'upload' | 'download' | 'two_way';
+export type ConflictPolicy = 'keep_local' | 'keep_remote' | 'keep_both' | 'review';
+
+export interface SyncPair {
+  id: string;
+  name: string;
+  localPath: string;
+  remoteProviderId: StorageProviderId;
+  remoteAccountId: string;
+  remotePath: string;
+  direction: SyncDirection;
+  conflictPolicy: ConflictPolicy;
+  scheduleMinutes: number;
+  paused: boolean;
+  lastRunAt?: number | null;
+  lastStatus?: string | null;
+  createdAt: number;
+}
+
+export interface SyncConflictItem {
+  relativePath: string;
+  localSize: number;
+  localModifiedAt: number;
+  remoteSize: number;
+  remoteModifiedAt: number;
+  reason: string;
+}
+
+export interface SyncHistoryEntry {
+  id: string;
+  syncPairId: string;
+  syncPairName: string;
+  startedAt: number;
+  completedAt: number;
+  uploadedCount: number;
+  downloadedCount: number;
+  conflictCount: number;
+  status: 'completed' | 'conflicts' | 'failed';
+  summary: string;
+}
+
+export interface OfflineCacheEntry {
+  id: string;
+  storageProviderId: StorageProviderId;
+  accountId: string;
+  remotePath: string;
+  itemName: string;
+  size: number;
+  cachedAt: number;
+  syncState: SyncState;
+}
+
+export interface BackupRecord {
+  id: string;
+  filename: string;
+  destinationLabel: string;
+  createdAt: number;
+  sizeBytes: number;
+  manifestVersion: number;
+  sha256: string;
+  includedScopes: string[];
+  verified: boolean;
+}
+
+export interface ArchiveEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  compressedSize: number;
+  modifiedAt: number;
+  isEncrypted?: boolean;
+}
+
+export interface DuplicateGroup {
+  sha256: string;
+  size: number;
+  wastedBytes: number;
+  files: Array<{
+    path: string;
+    name: string;
+    modifiedAt: number;
+    parentPath: string;
+  }>;
+}
+
+export interface DiffLine {
+  type: 'unchanged' | 'added' | 'removed';
+  leftLine: number | null;
+  rightLine: number | null;
+  content: string;
+}
+
+export interface FileCompareResult {
+  left: {
+    name: string;
+    path: string;
+    size: number;
+    modifiedAt: number;
+    mimeType: string;
+    sha256: string;
+    isBinary: boolean;
+  };
+  right: {
+    name: string;
+    path: string;
+    size: number;
+    modifiedAt: number;
+    mimeType: string;
+    sha256: string;
+    isBinary: boolean;
+  };
+  identicalContent: boolean;
+  sameName: boolean;
+  sameSize: boolean;
+  diffLines: DiffLine[];
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+  note?: string;
+}
+
+export interface StorageAnalysisReport {
+  scannedAt: number;
+  volumeTotalBytes: number | null;
+  volumeFreeBytes: number | null;
+  managedUsedBytes: number;
+  isVolumeEstimated: boolean;
+  totalFiles: number;
+  totalFolders: number;
+  categories: Array<{
+    key: string;
+    label: string;
+    bytes: number;
+    fileCount: number;
+    color: string;
+  }>;
+  largestFiles: Array<{
+    path: string;
+    name: string;
+    size: number;
+    mimeType: string;
+    modifiedAt: number;
+  }>;
+  largestFolders: Array<{
+    path: string;
+    name: string;
+    size: number;
+    itemCount: number;
+  }>;
+  duplicateWastedBytes: number;
+  recycleBinBytes: number;
+  offlineCacheBytes: number;
+}
+
+export interface UserPreferences {
+  theme: 'light' | 'dark' | 'system';
+  showHiddenFiles: boolean;
+  defaultOrderingMode: OrderingMode;
+  defaultViewMode: ViewMode;
+  gridColumns: number;
+  recycleBinRetentionDays: number;
+  rootModeEnabled: boolean;
+  confirmBeforeDelete: boolean;
+  maxOfflineCacheMb: number;
+}
+
+export type NavSection =
+  | 'home'
+  | 'internal'
+  | 'sdcard'
+  | 'usb'
+  | 'cloud'
+  | 'dual_pane'
+  | 'recent'
+  | 'favorites'
+  | 'bookmarks'
+  | 'archives'
+  | 'transfers'
+  | 'recycle_bin'
+  | 'duplicates'
+  | 'compare'
+  | 'storage_analyzer'
+  | 'settings';

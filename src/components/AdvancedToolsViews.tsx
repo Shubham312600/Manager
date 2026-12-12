@@ -1,0 +1,1171 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Bookmark,
+  CheckCircle2,
+  CopyCheck,
+  FolderOpen,
+  GitCompare,
+  HardDrive,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../lib/api';
+import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
+import type {
+  BookmarkEntry,
+  DuplicateGroup,
+  FavoriteEntry,
+  FileCompareResult,
+  OperationRecord,
+  RecycleBinEntry,
+  StorageAnalysisReport,
+  StorageItem,
+  StorageProviderId,
+} from '../types/fileManager';
+import { FileIcon } from './FileIcon';
+
+/* ==================== RECYCLE BIN VIEW (Spec §14) ==================== */
+
+export const RecycleBinView: React.FC<{
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onChanged: () => void;
+}> = ({ onNotify, onChanged }) => {
+  const [entries, setEntries] = useState<RecycleBinEntry[]>([]);
+  const [totalBytes, setTotalBytes] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [conflictPolicy, setConflictPolicy] = useState<'rename' | 'replace' | 'skip'>('rename');
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [confirmPermIds, setConfirmPermIds] = useState<string[] | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api.getRecycleBin();
+      setEntries(res.entries);
+      setTotalBytes(res.totalBytes);
+      setSelected(new Set());
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleRestore = async (ids: string[]) => {
+    try {
+      const res = await api.restoreRecycleBin(ids, conflictPolicy);
+      onNotify(`Restored ${res.restored.length} item(s)`, 'success');
+      await load();
+      onChanged();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handlePermDelete = async (ids: string[]) => {
+    try {
+      const res = await api.deleteRecycleBin(ids);
+      onNotify(`Permanently deleted ${res.removed} item(s)`, 'success');
+      setConfirmPermIds(null);
+      await load();
+      onChanged();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handleEmpty = async () => {
+    try {
+      const res = await api.emptyRecycleBin();
+      onNotify(`Emptied Recycle Bin (${res.removed} item(s) permanently deleted)`, 'success');
+      setConfirmEmpty(false);
+      await load();
+      onChanged();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  return (
+    <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Recycle Bin</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+            {entries.length} recoverable item(s) · {formatBytes(totalBytes)} used · Files deleted
+            outside this app cannot be recovered.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Restore conflict policy"
+            value={conflictPolicy}
+            onChange={(e) => setConflictPolicy(e.target.value as 'rename' | 'replace' | 'skip')}
+            className="text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#161d2d] px-3 py-2 text-slate-800 dark:text-slate-100"
+          >
+            <option value="rename">On conflict: Keep both (Rename)</option>
+            <option value="replace">On conflict: Replace existing</option>
+            <option value="skip">On conflict: Skip</option>
+          </select>
+          {selected.size > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleRestore(Array.from(selected))}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Restore ({selected.size})
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmPermIds(Array.from(selected))}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Permanently
+              </button>
+            </>
+          )}
+          {entries.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmEmpty(true)}
+              className="px-3.5 py-2 rounded-xl border border-rose-500/40 text-rose-600 dark:text-rose-400 text-xs font-medium hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              Empty Bin
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+        {loading ? (
+          <div className="p-8 text-center text-sm text-slate-500">Loading recycle bin...</div>
+        ) : entries.length === 0 ? (
+          <div className="p-12 text-center space-y-2">
+            <Trash2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+              Recycle Bin is empty
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Items deleted from Internal Storage appear here so you can restore them safely.
+            </p>
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {entries.map((entry) => (
+              <li
+                key={entry.id}
+                className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(entry.id)}
+                    onChange={() =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(entry.id)) next.delete(entry.id);
+                        else next.add(entry.id);
+                        return next;
+                      })
+                    }
+                    aria-label={`Select deleted item ${entry.originalName}`}
+                    className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                  />
+                  <FileIcon
+                    isDirectory={entry.isDirectory}
+                    extension={entry.originalName.split('.').pop() || ''}
+                    mimeType={entry.mimeType}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {entry.originalName}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                      Original: /{entry.originalPath} · {formatBytes(entry.size)} · Deleted{' '}
+                      {formatRelativeTime(entry.deletedAt)}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRestore([entry.id])}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+                  >
+                    Restore
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmPermIds([entry.id])}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {(confirmEmpty || confirmPermIds) && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Confirm Permanent Deletion
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              {confirmEmpty
+                ? `Permanently delete all ${entries.length} item(s) in the Recycle Bin? This cannot be undone.`
+                : `Permanently delete ${confirmPermIds?.length} selected item(s)? This cannot be undone.`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmEmpty(false);
+                  setConfirmPermIds(null);
+                }}
+                className="px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  confirmEmpty ? handleEmpty() : confirmPermIds && handlePermDelete(confirmPermIds)
+                }
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700"
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ==================== DUPLICATE FINDER VIEW (Spec §15) ==================== */
+
+export const DuplicateFinderView: React.FC<{
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onChanged: () => void;
+}> = ({ onNotify, onChanged }) => {
+  const [scopePath, setScopePath] = useState('');
+  const [excludeExts, setExcludeExts] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [result, setResult] = useState<{
+    scannedFiles: number;
+    groups: DuplicateGroup[];
+    totalWastedBytes: number;
+  } | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+
+  const runScan = async (silent = false) => {
+    setScanning(true);
+    try {
+      const exts = excludeExts
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api.scanDuplicates({ scopePath, excludeExtensions: exts });
+      setResult(res);
+      setSelectedPaths(new Set());
+      if (!silent) {
+        onNotify(
+          `Scanned ${res.scannedFiles} files · Found ${res.groups.length} SHA-256 duplicate group(s)`,
+          'info'
+        );
+      }
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  useEffect(() => {
+    runScan(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSelectExtras = () => {
+    if (!result) return;
+    const next = new Set<string>();
+    for (const g of result.groups) {
+      // Keep the first copy safe, select all additional duplicates
+      g.files.slice(1).forEach((f) => next.add(f.path));
+    }
+    setSelectedPaths(next);
+  };
+
+  const handleRecycleSelected = async () => {
+    if (selectedPaths.size === 0) return;
+    try {
+      await api.deleteItems('local_internal', null, Array.from(selectedPaths), false);
+      onNotify(
+        `Moved ${selectedPaths.size} duplicate file(s) to Recycle Bin (recoverable)`,
+        'success'
+      );
+      onChanged();
+      await runScan();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  return (
+    <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
+            Duplicate Finder
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Verifies byte-identical files using size pre-filtering followed by streaming SHA-256
+            cryptographic hashing. Never deletes automatically.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => runScan(false)}
+          disabled={scanning}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
+        >
+          <Search className="w-4 h-4" />
+          {scanning ? 'Hashing Files...' : 'Scan for Duplicates'}
+        </button>
+      </div>
+
+      {/* Scan Controls */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div>
+          <label htmlFor="dup-scope" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+            Folder Scope (leave blank for entire Internal Storage)
+          </label>
+          <input
+            id="dup-scope"
+            type="text"
+            value={scopePath}
+            onChange={(e) => setScopePath(e.target.value)}
+            placeholder="e.g. Documents"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+          />
+        </div>
+        <div>
+          <label htmlFor="dup-exclude" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+            Exclude Extensions (comma-separated)
+          </label>
+          <input
+            id="dup-exclude"
+            type="text"
+            value={excludeExts}
+            onChange={(e) => setExcludeExts(e.target.value)}
+            placeholder="e.g. tmp, log, bak"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+          />
+        </div>
+      </div>
+
+      {/* Results Summary */}
+      {result && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] px-5 py-4">
+          <div className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
+            <span className="font-semibold">{result.groups.length} duplicate group(s)</span> across{' '}
+            {result.scannedFiles} scanned files · Estimated recoverable space:{' '}
+            <span className="font-semibold text-blue-600 dark:text-blue-400">
+              {formatBytes(result.totalWastedBytes)}
+            </span>
+          </div>
+          {result.groups.length > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSelectExtras}
+                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Select Extra Copies (Keep 1 Each)
+              </button>
+              <button
+                type="button"
+                disabled={selectedPaths.size === 0}
+                onClick={handleRecycleSelected}
+                className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-40"
+              >
+                Move Selected to Recycle Bin ({selectedPaths.size})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Groups List */}
+      {result && result.groups.length === 0 ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-12 text-center space-y-2">
+          <CopyCheck className="w-10 h-10 text-emerald-500 mx-auto" />
+          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            No duplicate files detected
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Every file in the scanned scope has a unique SHA-256 content hash.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {result?.groups.map((group) => (
+            <section
+              key={group.sha256}
+              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden"
+            >
+              <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono text-slate-600 dark:text-slate-300 truncate max-w-lg">
+                  SHA-256: {group.sha256}
+                </span>
+                <span className="text-slate-600 dark:text-slate-300 tabular-nums">
+                  {group.files.length} identical files · {formatBytes(group.size)} each ·{' '}
+                  {formatBytes(group.wastedBytes)} wasted
+                </span>
+              </div>
+              <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {group.files.map((f, idx) => (
+                  <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
+                    <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selectedPaths.has(f.path)}
+                        onChange={() =>
+                          setSelectedPaths((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(f.path)) next.delete(f.path);
+                            else next.add(f.path);
+                            return next;
+                          })
+                        }
+                        className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {f.name}
+                          {idx === 0 && (
+                            <span className="ml-2 text-xs font-normal text-emerald-600 dark:text-emerald-400">
+                              Suggested keep
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+                          /{f.path} · {formatDateTime(f.modifiedAt)}
+                        </div>
+                      </div>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ==================== FILE COMPARISON VIEW (Spec §16) ==================== */
+
+export const FileCompareView: React.FC<{
+  initialLeftPath?: string;
+  initialRightPath?: string;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}> = ({
+  initialLeftPath = 'Documents/Report_v1.md',
+  initialRightPath = 'Documents/Report_v2.md',
+  onNotify,
+}) => {
+  const [leftPath, setLeftPath] = useState(initialLeftPath);
+  const [rightPath, setRightPath] = useState(initialRightPath);
+  const [result, setResult] = useState<FileCompareResult | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    setLeftPath(initialLeftPath);
+    setRightPath(initialRightPath);
+  }, [initialLeftPath, initialRightPath]);
+
+  const runCompare = useCallback(async () => {
+    if (!leftPath.trim() || !rightPath.trim()) return;
+    setLoading(true);
+    try {
+      const res = await api.compareFiles({ leftPath: leftPath.trim(), rightPath: rightPath.trim() });
+      setResult(res);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+      setResult(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [leftPath, rightPath, onNotify]);
+
+  useEffect(() => {
+    runCompare();
+  }, [runCompare]);
+
+  return (
+    <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">File Comparison</h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          Compares metadata, cryptographic SHA-256 digests, and line-level text differences.
+        </p>
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          runCompare();
+        }}
+        className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+      >
+        <div className="md:col-span-5">
+          <label htmlFor="cmp-left" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+            Left File Path
+          </label>
+          <input
+            id="cmp-left"
+            type="text"
+            value={leftPath}
+            onChange={(e) => setLeftPath(e.target.value)}
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
+          />
+        </div>
+        <div className="md:col-span-5">
+          <label htmlFor="cmp-right" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+            Right File Path
+          </label>
+          <input
+            id="cmp-right"
+            type="text"
+            value={rightPath}
+            onChange={(e) => setRightPath(e.target.value)}
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
+          />
+        </div>
+        <div className="md:col-span-2">
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+          >
+            <GitCompare className="w-4 h-4" />
+            Compare
+          </button>
+        </div>
+      </form>
+
+      {result && (
+        <>
+          {/* Verdict Banner */}
+          <div
+            className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
+              result.identicalContent
+                ? 'border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                : 'border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 text-sm font-semibold">
+              {result.identicalContent ? (
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400" />
+              )}
+              <span>
+                {result.identicalContent
+                  ? 'Files are byte-for-byte identical (matching SHA-256 digest)'
+                  : 'Files differ in content'}
+              </span>
+            </div>
+            {!result.left.isBinary && !result.right.isBinary && (
+              <div className="text-xs font-mono tabular-nums space-x-3">
+                <span className="text-emerald-700 dark:text-emerald-400">+{result.addedCount} added</span>
+                <span className="text-rose-700 dark:text-rose-400">-{result.removedCount} removed</span>
+                <span className="text-slate-600 dark:text-slate-400">{result.unchangedCount} unchanged</span>
+              </div>
+            )}
+          </div>
+
+          {/* Metadata Table */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {[
+              { label: 'Left File', data: result.left },
+              { label: 'Right File', data: result.right },
+            ].map((side) => (
+              <div
+                key={side.label}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 space-y-2 text-xs"
+              >
+                <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                  {side.label}: {side.data.name}
+                </div>
+                <div className="text-slate-500 dark:text-slate-400 font-mono truncate">
+                  /{side.data.path}
+                </div>
+                <div className="text-slate-700 dark:text-slate-300 tabular-nums">
+                  Size: {formatBytes(side.data.size)} · Modified: {formatDateTime(side.data.modifiedAt)}
+                </div>
+                <div className="text-slate-600 dark:text-slate-400 font-mono break-all">
+                  SHA-256: {side.data.sha256}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {result.note && (
+            <p className="text-xs text-slate-500 dark:text-slate-400">{result.note}</p>
+          )}
+
+          {/* Line-Level Diff Viewer */}
+          {result.diffLines.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#161d2d] text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Line-by-Line Content Diff
+              </div>
+              <div className="overflow-x-auto font-mono text-xs">
+                {result.diffLines.map((line, i) => (
+                  <div
+                    key={i}
+                    className={`flex items-start px-3 py-1 border-b border-slate-100/60 dark:border-slate-800/40 ${
+                      line.type === 'added'
+                        ? 'bg-emerald-500/15 text-emerald-950 dark:text-emerald-200'
+                        : line.type === 'removed'
+                        ? 'bg-rose-500/15 text-rose-950 dark:text-rose-200'
+                        : 'text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <span className="w-10 shrink-0 text-right pr-2 text-slate-400 select-none tabular-nums">
+                      {line.leftLine ?? ''}
+                    </span>
+                    <span className="w-10 shrink-0 text-right pr-2 text-slate-400 select-none tabular-nums">
+                      {line.rightLine ?? ''}
+                    </span>
+                    <span className="w-5 shrink-0 font-bold select-none">
+                      {line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '}
+                    </span>
+                    <span className="whitespace-pre-wrap break-all flex-1">{line.content}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
+
+/* ==================== STORAGE ANALYZER VIEW (Spec §17) ==================== */
+
+export const StorageAnalyzerView: React.FC<{
+  onNavigateFolder: (folderPath: string) => void;
+}> = ({ onNavigateFolder }) => {
+  const [report, setReport] = useState<StorageAnalysisReport | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      setReport(await api.getStorageAnalysis());
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  if (loading && !report) {
+    return <div className="p-8 text-sm text-slate-500">Analyzing storage volume...</div>;
+  }
+  if (!report) return null;
+
+  const totalCatBytes = Math.max(1, report.managedUsedBytes);
+
+  return (
+    <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
+            Storage Analyzer
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+            Measured at {formatDateTime(report.scannedAt)} ·{' '}
+            {report.isVolumeEstimated
+              ? 'Volume totals unavailable; showing exact managed workspace bytes.'
+              : 'Real host volume and managed workspace measurements.'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={load}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+        >
+          <RefreshCw className="w-4 h-4" />
+          Rescan
+        </button>
+      </div>
+
+      {/* Top Metrics */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Managed Storage</div>
+          <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50 mt-1">
+            {formatBytes(report.managedUsedBytes)}
+          </div>
+          <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {report.totalFiles} files · {report.totalFolders} folders
+          </div>
+        </div>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Volume Free Space</div>
+          <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50 mt-1">
+            {formatBytes(report.volumeFreeBytes)}
+          </div>
+          <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            of {formatBytes(report.volumeTotalBytes)} total
+          </div>
+        </div>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Duplicate Waste (Est.)</div>
+          <div className="text-xl font-bold tabular-nums text-amber-600 dark:text-amber-400 mt-1">
+            {formatBytes(report.duplicateWastedBytes)}
+          </div>
+          <div className="text-xs text-slate-500 mt-0.5">Verified via SHA-256</div>
+        </div>
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Recycle Bin & Cache</div>
+          <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50 mt-1">
+            {formatBytes(report.recycleBinBytes + report.offlineCacheBytes)}
+          </div>
+          <div className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            Bin {formatBytes(report.recycleBinBytes)} · Cache {formatBytes(report.offlineCacheBytes)}
+          </div>
+        </div>
+      </div>
+
+      {/* Category Breakdown */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-4">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+          File Type Breakdown
+        </h2>
+        <div className="w-full h-3 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+          {report.categories.map((cat) => (
+            <div
+              key={cat.key}
+              style={{
+                width: `${Math.max(2, (cat.bytes / totalCatBytes) * 100)}%`,
+                backgroundColor: cat.color,
+              }}
+              title={`${cat.label}: ${formatBytes(cat.bytes)}`}
+            />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {report.categories.map((cat) => (
+            <div
+              key={cat.key}
+              className="flex items-center justify-between p-3 rounded-xl border border-slate-100 dark:border-slate-800"
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="w-3 h-3 rounded-sm" style={{ backgroundColor: cat.color }} />
+                <div>
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {cat.label}
+                  </div>
+                  <div className="text-xs text-slate-500 tabular-nums">{cat.fileCount} files</div>
+                </div>
+              </div>
+              <span className="text-sm font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                {formatBytes(cat.bytes)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Largest Folders & Largest Files */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-slate-100">
+            Largest Folders
+          </div>
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+            {report.largestFolders.map((f) => (
+              <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => onNavigateFolder(f.path)}
+                  className="text-left min-w-0 flex-1 hover:text-blue-600 dark:hover:text-blue-400"
+                >
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {f.name}
+                  </div>
+                  <div className="text-xs text-slate-500 font-mono truncate">
+                    /{f.path} · {f.itemCount} items
+                  </div>
+                </button>
+                <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                  {formatBytes(f.size)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-slate-100">
+            Largest Files
+          </div>
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+            {report.largestFiles.slice(0, 10).map((f) => (
+              <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {f.name}
+                  </div>
+                  <div className="text-xs text-slate-500 font-mono truncate">/{f.path}</div>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                  {formatBytes(f.size)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== BOOKMARKS, FAVORITES, RECENT, TRANSFERS ==================== */
+
+export const BookmarksView: React.FC<{
+  onOpenLocation: (providerId: StorageProviderId, accountId: string | null, path: string) => void;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}> = ({ onOpenLocation, onNotify }) => {
+  const [bookmarks, setBookmarks] = useState<BookmarkEntry[]>([]);
+  const load = async () => setBookmarks((await api.getBookmarks()).bookmarks);
+  useEffect(() => {
+    load();
+  }, []);
+
+  const move = async (idx: number, delta: number) => {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= bookmarks.length) return;
+    const copy = [...bookmarks];
+    const [m] = copy.splice(idx, 1);
+    copy.splice(nextIdx, 0, m);
+    setBookmarks(copy);
+    await api.reorderBookmarks(copy.map((b) => b.id));
+  };
+
+  return (
+    <div className="p-5 lg:p-8 max-w-4xl mx-auto space-y-5">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Bookmarks</h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          Quick-access folder shortcuts with persistent manual ordering.
+        </p>
+      </div>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+        {bookmarks.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            No bookmarks yet. Open any folder&apos;s menu and choose &ldquo;Bookmark Folder&rdquo;.
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {bookmarks.map((b, idx) => (
+              <li key={b.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => onOpenLocation(b.storageProviderId, b.accountId, b.targetPath)}
+                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                >
+                  <Bookmark className="w-5 h-5 text-blue-500 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {b.label}
+                    </div>
+                    <div className="text-xs text-slate-500 font-mono truncate">
+                      {b.storageProviderId} · /{b.targetPath}
+                    </div>
+                  </div>
+                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => move(idx, -1)}
+                    aria-label={`Move bookmark ${b.label} up`}
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === bookmarks.length - 1}
+                    onClick={() => move(idx, 1)}
+                    aria-label={`Move bookmark ${b.label} down`}
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                  >
+                    <ArrowDown className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await api.deleteBookmark(b.id);
+                      onNotify(`Removed bookmark "${b.label}"`, 'info');
+                      load();
+                    }}
+                    aria-label={`Remove bookmark ${b.label}`}
+                    className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const FavoritesView: React.FC<{
+  onOpenLocation: (providerId: StorageProviderId, accountId: string | null, path: string) => void;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}> = ({ onOpenLocation, onNotify }) => {
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
+  const load = async () => setFavorites((await api.getFavorites()).favorites);
+  useEffect(() => {
+    load();
+  }, []);
+
+  return (
+    <div className="p-5 lg:p-8 max-w-4xl mx-auto space-y-5">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Favorites</h1>
+        <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          Pinned files and folders persisted in SQLite.
+        </p>
+      </div>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+        {favorites.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            No favorites yet. Choose &ldquo;Add to Favorites&rdquo; from any item&apos;s context menu.
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {favorites.map((fav) => (
+              <li key={fav.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const folder = fav.isDirectory
+                      ? fav.itemPath
+                      : fav.itemPath.includes('/')
+                      ? fav.itemPath.slice(0, fav.itemPath.lastIndexOf('/'))
+                      : '';
+                    onOpenLocation(fav.storageProviderId, fav.accountId, folder);
+                  }}
+                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                >
+                  <Star className="w-5 h-5 text-amber-500 fill-amber-500 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {fav.itemName}
+                    </div>
+                    <div className="text-xs text-slate-500 font-mono truncate">/{fav.itemPath}</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.toggleFavorite({
+                      storageProviderId: fav.storageProviderId,
+                      accountId: fav.accountId,
+                      itemPath: fav.itemPath,
+                      itemName: fav.itemName,
+                      isDirectory: fav.isDirectory,
+                      mimeType: fav.mimeType,
+                    });
+                    onNotify(`Removed "${fav.itemName}" from Favorites`, 'info');
+                    load();
+                  }}
+                  className="text-xs text-rose-500 hover:underline"
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const TransfersHistoryView: React.FC = () => {
+  const [operations, setOperations] = useState<OperationRecord[]>([]);
+  const load = async () => setOperations((await api.getOperations()).operations);
+  useEffect(() => {
+    load();
+  }, []);
+
+  return (
+    <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-5">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
+            Transfers & Operations
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Unified log of copy, move, archive, delete, restore, upload, sync, and backup tasks.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={load}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Refresh
+        </button>
+      </div>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+        {operations.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            No operations recorded yet.
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {operations.map((op) => (
+              <li key={op.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {op.title}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">
+                    {op.sourcePath}
+                    {op.destinationPath ? ` → ${op.destinationPath}` : ''}
+                  </div>
+                </div>
+                <div className="text-right text-xs tabular-nums">
+                  <div
+                    className={`font-semibold ${
+                      op.status === 'completed'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : op.status === 'failed'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-blue-600 dark:text-blue-400'
+                    }`}
+                  >
+                    {op.status} ({op.progress}%)
+                  </div>
+                  <div className="text-slate-500">
+                    {op.totalBytes > 0 ? `${formatBytes(op.totalBytes)} · ` : ''}
+                    {formatDateTime(op.createdAt)}
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const UnavailableRemovableStorageView: React.FC<{
+  title: string;
+  reason: string;
+  onBrowseInternal: () => void;
+}> = ({ title, reason, onBrowseInternal }) => (
+  <div className="p-6 lg:p-10 max-w-2xl mx-auto">
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-8 text-center space-y-4">
+      <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center mx-auto text-slate-500">
+        <HardDrive className="w-7 h-7" />
+      </div>
+      <h1 className="text-xl font-bold text-slate-900 dark:text-slate-50">{title} Unavailable</h1>
+      <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{reason}</p>
+      <div className="pt-2">
+        <button
+          type="button"
+          onClick={onBrowseInternal}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+        >
+          <FolderOpen className="w-4 h-4" />
+          Open Internal Storage
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
+export const RecentFilesView: React.FC<{
+  files: StorageItem[];
+  onOpenFile: (item: StorageItem) => void;
+  onOpenWith: (item: StorageItem) => void;
+}> = ({ files, onOpenFile, onOpenWith }) => (
+  <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-5">
+    <div>
+      <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Recent Files</h1>
+      <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+        Most recently modified files across Internal Storage.
+      </p>
+    </div>
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+      <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+        {files.map((item) => (
+          <li key={item.id} className="px-5 py-3 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => onOpenFile(item)}
+              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+            >
+              <FileIcon isDirectory={false} extension={item.extension} mimeType={item.mimeType} />
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                  {item.name}
+                </div>
+                <div className="text-xs text-slate-500 tabular-nums truncate">
+                  /{item.parentId || 'Internal'} · {formatBytes(item.size)} ·{' '}
+                  {formatDateTime(item.modifiedAt)}
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenWith(item)}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Open with
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </div>
+);

@@ -1,0 +1,5 @@
+{
+  "name": "Nexus File Manager",
+  "description": "Material 3 file manager with persistent manual ordering, ZIP/TAR archive engine, dual-pane browser, built-in editor and viewers, recycle bin, SHA-256 duplicate finder, file comparison, app associations, and cloud storage integration.",
+  "requestFramePermissions": []
+}

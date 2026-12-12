@@ -1,0 +1,828 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Archive,
+  ArrowLeftRight,
+  Bookmark,
+  Clock,
+  Cloud,
+  Columns2,
+  CopyCheck,
+  GitCompare,
+  HardDrive,
+  Home,
+  Menu,
+  Moon,
+  PieChart,
+  MemoryStick,
+  Settings,
+  Star,
+  Sun,
+  Trash2,
+  Usb,
+  X,
+} from 'lucide-react';
+import { api, type OverviewResponse } from './lib/api';
+import {
+  buildFileTypeKey,
+  normalizeExtension,
+  resolveEffectiveMimeType,
+  resolveOpenAction,
+} from './lib/appAssociationEngine';
+import type {
+  AppAssociationMode,
+  AppAssociationRecord,
+  HandlerApp,
+  NavSection,
+  StorageItem,
+  StorageProviderId,
+  UserPreferences,
+} from './types/fileManager';
+import { HomeView } from './components/HomeView';
+import { FileBrowserPane, type ClipboardState } from './components/FileBrowserPane';
+import { DualPaneView } from './components/DualPaneView';
+import { BuiltInViewersModal, type ViewerKind } from './components/BuiltInViewersModal';
+import { ArchiveExplorerModal, CompressArchiveModal } from './components/ArchiveTools';
+import {
+  BookmarksView,
+  DuplicateFinderView,
+  FavoritesView,
+  FileCompareView,
+  RecentFilesView,
+  RecycleBinView,
+  StorageAnalyzerView,
+  TransfersHistoryView,
+  UnavailableRemovableStorageView,
+} from './components/AdvancedToolsViews';
+import { OpenWithModal } from './components/OpenWithModal';
+import { PropertiesModal } from './components/PropertiesModal';
+import { CloudStorageView } from './components/CloudStorageView';
+import { SettingsView } from './components/SettingsView';
+
+const DEFAULT_PREFS: UserPreferences = {
+  theme: 'dark',
+  showHiddenFiles: false,
+  defaultOrderingMode: 'manual',
+  defaultViewMode: 'list',
+  gridColumns: 4,
+  recycleBinRetentionDays: 30,
+  rootModeEnabled: false,
+  confirmBeforeDelete: true,
+  maxOfflineCacheMb: 512,
+};
+
+interface Toast {
+  id: number;
+  message: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+export const App: React.FC = () => {
+  const [section, setSection] = useState<NavSection>('home');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(true);
+  const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFS);
+  const [associations, setAssociations] = useState<AppAssociationRecord[]>([]);
+
+  // Active browser target state
+  const [browserTarget, setBrowserTarget] = useState<{
+    providerId: StorageProviderId;
+    accountId: string | null;
+    label: string;
+    path: string;
+    categoryFilter: string;
+  }>({
+    providerId: 'local_internal',
+    accountId: null,
+    label: 'Internal Storage',
+    path: '',
+    categoryFilter: '',
+  });
+
+  const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
+  const [browserRefreshTick, setBrowserRefreshTick] = useState(0);
+
+  // Modals & viewers state
+  const [activeViewer, setActiveViewer] = useState<{ item: StorageItem; kind: ViewerKind } | null>(
+    null
+  );
+  const [activeArchiveItem, setActiveArchiveItem] = useState<StorageItem | null>(null);
+  const [compressPayload, setCompressPayload] = useState<{
+    providerId: StorageProviderId;
+    accountId: string | null;
+    destDir: string;
+    sourcePaths: string[];
+  } | null>(null);
+  const [openWithTarget, setOpenWithTarget] = useState<{
+    item: StorageItem;
+    staleReason?: string;
+  } | null>(null);
+  const [propertiesItem, setPropertiesItem] = useState<StorageItem | null>(null);
+  const [comparePaths, setComparePaths] = useState<{ left: string; right: string }>({
+    left: 'Documents/Report_v1.md',
+    right: 'Documents/Report_v2.md',
+  });
+
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => {
+      const filtered = prev.filter((t) => t.message !== message);
+      return [...filtered.slice(-2), { id, message, tone }];
+    });
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const refreshOverview = useCallback(async () => {
+    setOverviewLoading(true);
+    try {
+      const [ov, assocRes] = await Promise.all([api.getOverview(), api.getAppAssociations()]);
+      setOverview(ov);
+      setPreferences(ov.preferences);
+      setAssociations(assocRes.associations);
+    } catch (err) {
+      notify((err as Error).message, 'error');
+    } finally {
+      setOverviewLoading(false);
+    }
+  }, [notify]);
+
+  const refreshAssociations = useCallback(async () => {
+    const res = await api.getAppAssociations();
+    setAssociations(res.associations);
+  }, []);
+
+  useEffect(() => {
+    refreshOverview();
+  }, [refreshOverview]);
+
+  // Apply light/dark class on <html>
+  useEffect(() => {
+    const isDark =
+      preferences.theme === 'dark' ||
+      (preferences.theme === 'system' &&
+        window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    document.documentElement.classList.toggle('dark', isDark);
+  }, [preferences.theme]);
+
+  const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
+    const res = await api.updatePreferences(patch);
+    setPreferences(res.preferences);
+    notify('Preferences saved', 'info');
+  };
+
+  /* ==================== Centralized File-Opening Coordinator (Spec §46.7) ==================== */
+
+  const launchHandlerForItem = useCallback(
+    (item: StorageItem, handler: HandlerApp) => {
+      switch (handler.id) {
+        case 'builtin_text_editor':
+          setActiveViewer({ item, kind: 'editor' });
+          break;
+        case 'builtin_image_viewer':
+          setActiveViewer({ item, kind: 'image' });
+          break;
+        case 'builtin_pdf_viewer':
+          setActiveViewer({ item, kind: 'pdf' });
+          break;
+        case 'builtin_video_player':
+          setActiveViewer({ item, kind: 'video' });
+          break;
+        case 'builtin_archive_browser':
+          setActiveArchiveItem(item);
+          break;
+        case 'browser_inline_tab': {
+          const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false);
+          const a = document.createElement('a');
+          a.href = url;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.click();
+          notify(`Opened "${item.name}" in browser viewer`, 'info');
+          break;
+        }
+        case 'system_download_handler': {
+          const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, true);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = item.name;
+          a.click();
+          notify(`Downloading "${item.name}" for OS default app`, 'info');
+          break;
+        }
+        default:
+          notify(`Handler "${handler.label}" is not available.`, 'error');
+      }
+    },
+    [notify]
+  );
+
+  const handleOpenFile = useCallback(
+    (item: StorageItem) => {
+      const resolution = resolveOpenAction(
+        item.extension || item.name,
+        item.mimeType,
+        associations
+      );
+
+      if (
+        (resolution.action === 'open_built_in' || resolution.action === 'open_handler') &&
+        resolution.handler
+      ) {
+        launchHandlerForItem(item, resolution.handler);
+        return;
+      }
+
+      if (resolution.action === 'stale_handler') {
+        setOpenWithTarget({ item, staleReason: resolution.reason });
+        return;
+      }
+
+      if (resolution.action === 'show_chooser') {
+        setOpenWithTarget({ item });
+        return;
+      }
+
+      notify(resolution.reason || 'No compatible handler available.', 'error');
+    },
+    [associations, launchHandlerForItem, notify]
+  );
+
+  const handleExecuteOpenWith = async (handler: HandlerApp, persistMode?: AppAssociationMode) => {
+    if (!openWithTarget) return;
+    const item = openWithTarget.item;
+    if (persistMode) {
+      const normExt = normalizeExtension(item.extension || item.name);
+      const effectiveMime = resolveEffectiveMimeType(normExt, item.mimeType);
+      const key = buildFileTypeKey(normExt, effectiveMime);
+      try {
+        await api.saveAppAssociation({
+          fileTypeKey: key,
+          extension: normExt,
+          mimeType: effectiveMime,
+          handlerId: handler.id,
+          handlerLabel: handler.label,
+          mode: persistMode,
+        });
+        await refreshAssociations();
+        notify(`Saved "${handler.label}" for .${normExt.toUpperCase()} files`, 'success');
+      } catch (err) {
+        notify((err as Error).message, 'error');
+      }
+    }
+    setOpenWithTarget(null);
+    launchHandlerForItem(item, handler);
+  };
+
+  const handleSaveAskEveryTime = async (
+    fileTypeKey: string,
+    extension: string,
+    mimeType: string
+  ) => {
+    try {
+      await api.saveAppAssociation({
+        fileTypeKey,
+        extension,
+        mimeType,
+        handlerId: null,
+        handlerLabel: null,
+        mode: 'ask_every_time',
+      });
+      await refreshAssociations();
+      notify(`Set .${extension.toUpperCase()} to "Ask every time"`, 'info');
+    } catch (err) {
+      notify((err as Error).message, 'error');
+    }
+  };
+
+  /* ==================== Navigation Helpers ==================== */
+
+  const navigateTo = (nextSection: NavSection, path = '', category = '') => {
+    setMobileDrawerOpen(false);
+    if (nextSection === 'internal') {
+      setBrowserTarget({
+        providerId: 'local_internal',
+        accountId: null,
+        label: 'Internal Storage',
+        path,
+        categoryFilter: category,
+      });
+    } else if (nextSection === 'archives') {
+      setBrowserTarget({
+        providerId: 'local_internal',
+        accountId: null,
+        label: 'Internal Storage',
+        path: 'Archives',
+        categoryFilter: '',
+      });
+      setSection('internal');
+      return;
+    }
+    setSection(nextSection);
+  };
+
+  const openCloudAccountBrowser = (
+    providerId: StorageProviderId,
+    accountId: string,
+    labelOrPath?: string
+  ) => {
+    const acct = overview?.cloudAccounts.find((a) => a.id === accountId);
+    setBrowserTarget({
+      providerId,
+      accountId,
+      label: acct?.displayName || labelOrPath || 'Cloud Storage',
+      path: '',
+      categoryFilter: '',
+    });
+    setSection('internal');
+    setMobileDrawerOpen(false);
+  };
+
+  const handleCompareFiles = (left: StorageItem, right: StorageItem) => {
+    setComparePaths({ left: left.path, right: right.path });
+    setSection('compare');
+  };
+
+  const navGroups: Array<{
+    title: string;
+    items: Array<{
+      id: NavSection;
+      label: string;
+      icon: React.ComponentType<{ className?: string }>;
+      badge?: number;
+    }>;
+  }> = [
+    {
+      title: 'Storage',
+      items: [
+        { id: 'home', label: 'Home', icon: Home },
+        { id: 'internal', label: 'Internal Storage', icon: HardDrive },
+        { id: 'dual_pane', label: 'Dual-Pane', icon: Columns2 },
+        { id: 'sdcard', label: 'SD Card', icon: MemoryStick },
+        { id: 'usb', label: 'USB OTG', icon: Usb },
+        { id: 'cloud', label: 'Cloud Storage', icon: Cloud },
+      ],
+    },
+    {
+      title: 'Library',
+      items: [
+        { id: 'recent', label: 'Recent Files', icon: Clock },
+        { id: 'favorites', label: 'Favorites', icon: Star },
+        { id: 'bookmarks', label: 'Bookmarks', icon: Bookmark },
+        { id: 'archives', label: 'Archives', icon: Archive },
+      ],
+    },
+    {
+      title: 'Tools',
+      items: [
+        { id: 'transfers', label: 'Transfers', icon: ArrowLeftRight },
+        {
+          id: 'recycle_bin',
+          label: 'Recycle Bin',
+          icon: Trash2,
+          badge: overview?.recycleBinCount || undefined,
+        },
+        { id: 'duplicates', label: 'Duplicate Finder', icon: CopyCheck },
+        { id: 'compare', label: 'File Compare', icon: GitCompare },
+        { id: 'storage_analyzer', label: 'Storage Analyzer', icon: PieChart },
+        { id: 'settings', label: 'Settings', icon: Settings },
+      ],
+    },
+  ];
+
+  const renderSidebarNav = () => (
+    <div className="flex flex-col h-full">
+      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => navigateTo('home')}
+          className="text-left flex items-center gap-2.5"
+        >
+          <span className="w-9 h-9 rounded-xl bg-blue-600 text-white inline-flex items-center justify-center font-display font-bold text-base shadow-xs">
+            N
+          </span>
+          <span className="font-display font-bold text-base tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+            Nexus Files
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            handleUpdatePreferences({
+              theme: preferences.theme === 'dark' ? 'light' : 'dark',
+            })
+          }
+          aria-label={preferences.theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+        >
+          {preferences.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+      </div>
+
+      <nav aria-label="Main navigation" className="flex-1 overflow-y-auto p-3 space-y-5">
+        {navGroups.map((group) => (
+          <div key={group.title}>
+            <div className="px-3 mb-1.5 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+              {group.title}
+            </div>
+            <ul className="space-y-0.5">
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active =
+                  section === item.id &&
+                  !(item.id === 'internal' && browserTarget.providerId !== 'local_internal');
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo(item.id)}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-blue-600/12 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 truncate">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {item.badge !== undefined && item.badge > 0 && (
+                        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                          {item.badge}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </nav>
+    </div>
+  );
+
+  const sdcardLoc = overview?.locations.find((l) => l.providerId === 'local_sdcard');
+  const usbLoc = overview?.locations.find((l) => l.providerId === 'local_usb');
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0e131f] text-slate-900 dark:text-slate-100">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:w-64 lg:shrink-0 flex-col border-r border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#131a29] h-screen sticky top-0">
+        {renderSidebarNav()}
+      </aside>
+
+      {/* Mobile Slide-Out Drawer */}
+      {mobileDrawerOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="w-72 max-w-[82vw] bg-white dark:bg-[#131a29] h-full shadow-2xl border-r border-slate-200 dark:border-slate-800 relative">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(false)}
+              aria-label="Close navigation menu"
+              className="absolute top-3.5 right-3 p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            {renderSidebarNav()}
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss menu backdrop"
+            onClick={() => setMobileDrawerOpen(false)}
+            className="flex-1 bg-black/50 backdrop-blur-xs"
+          />
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col min-h-screen">
+        {/* Compact Mobile Top Header */}
+        <header className="lg:hidden sticky top-0 z-30 h-14 px-4 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-[#131a29]/90 backdrop-blur-md flex items-center justify-between">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              aria-label="Open navigation menu"
+              className="min-h-[44px] min-w-[44px] -ml-2 inline-flex items-center justify-center rounded-xl text-slate-700 dark:text-slate-200"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="font-display font-bold text-base truncate text-slate-900 dark:text-slate-50">
+              Nexus Files
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdatePreferences({
+                theme: preferences.theme === 'dark' ? 'light' : 'dark',
+              })
+            }
+            aria-label="Toggle theme"
+            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300"
+          >
+            {preferences.theme === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+          </button>
+        </header>
+
+        {/* Active Screen Viewport */}
+        <main className="flex-1 min-w-0 pb-20 lg:pb-6">
+          {section === 'home' && (
+            <HomeView
+              overview={overview}
+              loading={overviewLoading}
+              onRefresh={refreshOverview}
+              onNavigate={navigateTo}
+              onOpenCloudAccount={(pid, aid) => openCloudAccountBrowser(pid, aid)}
+              onOpenItem={handleOpenFile}
+              onOpenWithItem={(item) => setOpenWithTarget({ item })}
+            />
+          )}
+
+          {section === 'internal' && (
+            <div className="p-4 lg:p-6 h-[calc(100vh-4rem)] lg:h-screen max-w-[1440px] mx-auto">
+              <FileBrowserPane
+                paneId="main"
+                providerId={browserTarget.providerId}
+                accountId={browserTarget.accountId}
+                locationLabel={browserTarget.label}
+                initialPath={browserTarget.path}
+                initialCategoryFilter={browserTarget.categoryFilter}
+                clipboard={clipboard}
+                onSetClipboard={setClipboard}
+                onOpenFile={handleOpenFile}
+                onOpenWithFile={(item) => setOpenWithTarget({ item })}
+                onInspectArchive={(item) => setActiveArchiveItem(item)}
+                onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
+                  setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
+                }
+                onOpenProperties={(item) => setPropertiesItem(item)}
+                onCompareFiles={handleCompareFiles}
+                onNotify={notify}
+                refreshSignal={browserRefreshTick}
+              />
+            </div>
+          )}
+
+          {section === 'dual_pane' && (
+            <DualPaneView
+              cloudAccounts={overview?.cloudAccounts || []}
+              clipboard={clipboard}
+              onSetClipboard={setClipboard}
+              onOpenFile={handleOpenFile}
+              onOpenWithFile={(item) => setOpenWithTarget({ item })}
+              onInspectArchive={(item) => setActiveArchiveItem(item)}
+              onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
+                setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
+              }
+              onOpenProperties={(item) => setPropertiesItem(item)}
+              onCompareFiles={handleCompareFiles}
+              onNotify={notify}
+            />
+          )}
+
+          {section === 'sdcard' && (
+            <UnavailableRemovableStorageView
+              title="SD Card"
+              reason={
+                sdcardLoc?.availabilityReason ||
+                'No removable SD card is mounted in this runtime.'
+              }
+              onBrowseInternal={() => navigateTo('internal', '')}
+            />
+          )}
+
+          {section === 'usb' && (
+            <UnavailableRemovableStorageView
+              title="USB OTG"
+              reason={
+                usbLoc?.availabilityReason ||
+                'No USB OTG mass-storage drive is connected to this runtime.'
+              }
+              onBrowseInternal={() => navigateTo('internal', '')}
+            />
+          )}
+
+          {section === 'cloud' && (
+            <CloudStorageView
+              onBrowseAccount={(pid, aid, label) => openCloudAccountBrowser(pid, aid, label)}
+              onNotify={notify}
+              onAccountsChanged={refreshOverview}
+            />
+          )}
+
+          {section === 'recent' && (
+            <RecentFilesView
+              files={overview?.recentFiles || []}
+              onOpenFile={handleOpenFile}
+              onOpenWith={(item) => setOpenWithTarget({ item })}
+            />
+          )}
+
+          {section === 'favorites' && (
+            <FavoritesView
+              onOpenLocation={(pid, aid, p) => {
+                setBrowserTarget({
+                  providerId: pid,
+                  accountId: aid,
+                  label: pid === 'local_internal' ? 'Internal Storage' : 'Cloud Storage',
+                  path: p,
+                  categoryFilter: '',
+                });
+                setSection('internal');
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {section === 'bookmarks' && (
+            <BookmarksView
+              onOpenLocation={(pid, aid, p) => {
+                setBrowserTarget({
+                  providerId: pid,
+                  accountId: aid,
+                  label: pid === 'local_internal' ? 'Internal Storage' : 'Cloud Storage',
+                  path: p,
+                  categoryFilter: '',
+                });
+                setSection('internal');
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {section === 'transfers' && <TransfersHistoryView />}
+
+          {section === 'recycle_bin' && (
+            <RecycleBinView onNotify={notify} onChanged={refreshOverview} />
+          )}
+
+          {section === 'duplicates' && (
+            <DuplicateFinderView onNotify={notify} onChanged={refreshOverview} />
+          )}
+
+          {section === 'compare' && (
+            <FileCompareView
+              initialLeftPath={comparePaths.left}
+              initialRightPath={comparePaths.right}
+              onNotify={notify}
+            />
+          )}
+
+          {section === 'storage_analyzer' && (
+            <StorageAnalyzerView
+              onNavigateFolder={(folderPath) => navigateTo('internal', folderPath)}
+            />
+          )}
+
+          {section === 'settings' && (
+            <SettingsView
+              preferences={preferences}
+              onUpdatePreferences={handleUpdatePreferences}
+              associations={associations}
+              onRefreshAssociations={refreshAssociations}
+              onNotify={notify}
+            />
+          )}
+        </main>
+
+        {/* Mobile Fixed Bottom Navigation Bar (4 primary tabs, <= 60px) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-30 h-15 bg-white/95 dark:bg-[#131a29]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center"
+        >
+          {(
+            [
+              { id: 'home', label: 'Home', icon: Home },
+              { id: 'internal', label: 'Storage', icon: HardDrive },
+              { id: 'cloud', label: 'Cloud', icon: Cloud },
+              { id: 'settings', label: 'Settings', icon: Settings },
+            ] as Array<{ id: NavSection; label: string; icon: React.ComponentType<{ className?: string }> }>
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = section === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => navigateTo(tab.id)}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
+                  active
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* Global Modals */}
+      {activeViewer && (
+        <BuiltInViewersModal
+          item={activeViewer.item}
+          kind={activeViewer.kind}
+          onClose={() => setActiveViewer(null)}
+          onOpenWith={(item) => {
+            setActiveViewer(null);
+            setOpenWithTarget({ item });
+          }}
+          onSaved={() => {
+            setBrowserRefreshTick((t) => t + 1);
+            refreshOverview();
+          }}
+          onNotify={notify}
+        />
+      )}
+
+      {activeArchiveItem && (
+        <ArchiveExplorerModal
+          item={activeArchiveItem}
+          onClose={() => setActiveArchiveItem(null)}
+          onExtracted={() => {
+            setBrowserRefreshTick((t) => t + 1);
+            refreshOverview();
+          }}
+          onNotify={notify}
+        />
+      )}
+
+      {compressPayload && (
+        <CompressArchiveModal
+          providerId={compressPayload.providerId}
+          accountId={compressPayload.accountId}
+          destDir={compressPayload.destDir}
+          sourcePaths={compressPayload.sourcePaths}
+          onClose={() => setCompressPayload(null)}
+          onSuccess={() => {
+            setBrowserRefreshTick((t) => t + 1);
+            refreshOverview();
+          }}
+          onNotify={notify}
+        />
+      )}
+
+      {openWithTarget && (
+        <OpenWithModal
+          item={openWithTarget.item}
+          existingAssociation={
+            associations.find(
+              (a) =>
+                a.fileTypeKey ===
+                buildFileTypeKey(
+                  normalizeExtension(openWithTarget.item.extension || openWithTarget.item.name),
+                  openWithTarget.item.mimeType
+                )
+            ) || null
+          }
+          staleReason={openWithTarget.staleReason}
+          onClose={() => setOpenWithTarget(null)}
+          onExecuteOpen={handleExecuteOpenWith}
+          onSaveAskEveryTime={handleSaveAskEveryTime}
+        />
+      )}
+
+      {propertiesItem && (
+        <PropertiesModal
+          item={propertiesItem}
+          onClose={() => setPropertiesItem(null)}
+          onOpenWith={(item) => setOpenWithTarget({ item })}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Toast Notifications */}
+      {toasts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed bottom-18 lg:bottom-5 left-4 right-4 sm:left-auto sm:w-96 z-50 space-y-2 pointer-events-none"
+        >
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`pointer-events-auto px-4 py-3 rounded-xl shadow-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+                t.tone === 'error'
+                  ? 'bg-rose-600 text-white border-rose-700'
+                  : t.tone === 'success'
+                  ? 'bg-emerald-600 text-white border-emerald-700'
+                  : 'bg-slate-900 dark:bg-slate-800 text-white border-slate-700'
+              }`}
+            >
+              <span>{t.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
