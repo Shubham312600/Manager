@@ -143,18 +143,23 @@ function setPendingGoogleRedirect(pending: boolean): void {
 
 export function formatFirebaseAuthError(error: unknown): string {
   const code = (error as { code?: string })?.code || '';
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  if (rawMessage.toLowerCase().includes('access_denied')) {
+    return 'Google blocked this account because the OAuth app is still in Testing mode. Sign in with an approved test account or add this email under Test Users / Publish App in Google Cloud Console.';
+  }
   switch (code) {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
+    case 'auth/redirect-cancelled-by-user':
       return 'Google sign-in was cancelled. Tap "Sign in with Google" to try again.';
     case 'auth/network-request-failed':
       return 'Network error during Google sign-in. Check your internet connection and try again.';
     case 'auth/unauthorized-domain':
-      return 'This app build uses an unauthorized sign-in domain. Please update to the latest APK release (v1.1.1+).';
+      return 'This app build uses an unauthorized sign-in domain. Please update to the latest APK release (v1.1.2+).';
     case 'auth/account-exists-with-different-credential':
       return 'An account already exists with this email using a different sign-in method.';
     default:
-      return error instanceof Error ? error.message : 'Google sign-in failed. Please try again.';
+      return rawMessage || 'Google sign-in failed. Please try again.';
   }
 }
 

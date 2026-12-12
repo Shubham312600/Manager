@@ -124,13 +124,13 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.1.1 and Android Google Sign-In & edge-to-edge insets are configured', () => {
+test('Version bumped to 1.1.2 and Android Google Sign-In & edge-to-edge insets are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as { version: string };
-  assert.equal(pkg.version, '1.1.1');
+  assert.equal(pkg.version, '1.1.2');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.1\.1"/);
-  assert.match(buildGradle, /:\s*3\b/);
+  assert.match(buildGradle, /:\s*"1\.1\.2"/);
+  assert.match(buildGradle, /:\s*4\b/);
 
   const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
   assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
@@ -153,6 +153,8 @@ test('Version bumped to 1.1.1 and Android Google Sign-In & edge-to-edge insets a
   assert.match(capConfig, /overrideUserAgent:/);
   assert.match(capConfig, /allowNavigation/);
   assert.match(capConfig, /accounts\.google\.com/);
+  assert.match(capConfig, /\*\.google\.co\.\*/);
+  assert.match(capConfig, /accounts\.youtube\.com/);
   assert.match(capConfig, /firebaseapp\.com/);
 
   const firebaseCode = readFile('src/lib/firebase.ts');
