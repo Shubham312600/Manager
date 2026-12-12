@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useFirebase } from './context/FirebaseContext';
 import { api, type OverviewResponse } from './lib/api';
+import { registerAndroidBackButton, syncNativeStatusBar } from './lib/capacitorNative';
 import {
   buildFileTypeKey,
   normalizeExtension,
@@ -172,14 +173,58 @@ export const App: React.FC = () => {
     refreshOverview();
   }, [refreshOverview]);
 
-  // Apply light/dark class on <html>
+  // Apply light/dark class on <html> and sync native Android StatusBar
   useEffect(() => {
     const isDark =
       preferences.theme === 'dark' ||
       (preferences.theme === 'system' &&
         window.matchMedia?.('(prefers-color-scheme: dark)').matches);
     document.documentElement.classList.toggle('dark', isDark);
+    void syncNativeStatusBar(isDark);
   }, [preferences.theme]);
+
+  // Handle native Android hardware Back button
+  useEffect(() => {
+    return registerAndroidBackButton(() => {
+      if (activeViewer) {
+        setActiveViewer(null);
+        return true;
+      }
+      if (activeArchiveItem) {
+        setActiveArchiveItem(null);
+        return true;
+      }
+      if (compressPayload) {
+        setCompressPayload(null);
+        return true;
+      }
+      if (openWithTarget) {
+        setOpenWithTarget(null);
+        return true;
+      }
+      if (propertiesItem) {
+        setPropertiesItem(null);
+        return true;
+      }
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return true;
+      }
+      if (section !== 'home') {
+        setSection('home');
+        return true;
+      }
+      return false;
+    });
+  }, [
+    activeViewer,
+    activeArchiveItem,
+    compressPayload,
+    openWithTarget,
+    propertiesItem,
+    mobileDrawerOpen,
+    section,
+  ]);
 
   const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
     const res = await api.updatePreferences(patch);

@@ -1,0 +1,18 @@
+# Dependencies & build output
+node_modules/
+dist/
+release-assets/
+
+# Local runtime state & private secrets
+workspace_data/
+workspace_storage/
+.env
+.env.local
+.env.*.local
+*.jks
+*.keystore
+
+# Local test/tool artifacts
+.playwright-cli/
+.DS_Store
+*.log

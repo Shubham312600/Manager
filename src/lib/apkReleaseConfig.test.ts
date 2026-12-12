@@ -29,12 +29,17 @@ test('package.json includes Capacitor v7 Android dependencies and APK build scri
 
   for (const dep of requiredDeps) {
     assert.ok(pkg.dependencies[dep], `Missing dependency: ${dep}`);
-    assert.match(pkg.dependencies[dep], /^\^?7\./, `Expected ${dep} to be pinned to Capacitor v7 for Node 22 compatibility`);
+    assert.match(
+      pkg.dependencies[dep],
+      /^\^?7\./,
+      `Expected ${dep} to be pinned to Capacitor v7 for Node 22 compatibility`
+    );
   }
 
   assert.equal(pkg.scripts['cap:sync'], 'npm run build && npx cap sync android');
   assert.ok(pkg.scripts['android:apk:debug']?.includes('assembleDebug'));
   assert.ok(pkg.scripts['android:apk:release']?.includes('assembleRelease'));
+  assert.ok(fs.existsSync(path.join(ROOT, 'package-lock.json')), 'package-lock.json should exist for reproducible npm ci builds');
 });
 
 test('capacitor.config.ts defines Android app metadata and webDir', () => {
@@ -44,18 +49,31 @@ test('capacitor.config.ts defines Android app metadata and webDir', () => {
   assert.match(config, /webDir:\s*'dist'/);
 });
 
-test('Android Gradle project and manifest are configured for signed APK builds', () => {
+test('Android Gradle project, FileProvider paths, and manifest are configured for signed APK builds', () => {
   const buildGradle = readFile('android/app/build.gradle');
   assert.match(buildGradle, /applicationId\s+"com\.nexus\.filemanager"/);
   assert.match(buildGradle, /ANDROID_VERSION_CODE/);
   assert.match(buildGradle, /ANDROID_VERSION_NAME/);
   assert.match(buildGradle, /signingConfigs\s*\{/);
+  assert.match(buildGradle, /signingConfigs\.findByName\("release"\)/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PATH/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PASSWORD/);
   assert.match(buildGradle, /ANDROID_KEY_ALIAS/);
   assert.match(buildGradle, /ANDROID_KEY_PASSWORD/);
 
   assert.ok(fs.existsSync(path.join(ROOT, 'android/gradlew')), 'android/gradlew must exist');
+  assert.ok(
+    fs.existsSync(path.join(ROOT, 'android/gradle/wrapper/gradle-wrapper.jar')),
+    'gradle-wrapper.jar must exist'
+  );
+
+  const gradleProps = readFile('android/gradle.properties');
+  assert.match(gradleProps, /Xmx2048m/);
+
+  const filePaths = readFile('android/app/src/main/res/xml/file_paths.xml');
+  assert.match(filePaths, /<files-path/);
+  assert.match(filePaths, /<external-files-path/);
+  assert.match(filePaths, /<external-cache-path/);
 
   const manifest = readFile('android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /android\.permission\.INTERNET/);
@@ -64,8 +82,15 @@ test('Android Gradle project and manifest are configured for signed APK builds',
   assert.match(manifest, /android\.permission\.MANAGE_EXTERNAL_STORAGE/);
 });
 
-test('GitHub Actions workflow builds APKs and publishes to GitHub Releases', () => {
+test('GitHub Actions workflow avoids missing-lockfile crash and builds signed APKs for GitHub Releases', () => {
   const workflow = readFile('.github/workflows/android-apk-release.yml');
+  assert.doesNotMatch(
+    workflow,
+    /cache:\s*['"]?npm['"]?/,
+    'setup-node must not use cache: npm because it crashes if lockfile is absent'
+  );
+  assert.match(workflow, /if \[ -f package-lock\.json \]; then/);
+  assert.match(workflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
   assert.match(workflow, /tags:\s*\n\s*-\s*'v\*'/);
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /contents:\s*write/);
@@ -77,4 +102,17 @@ test('GitHub Actions workflow builds APKs and publishes to GitHub Releases', () 
   assert.match(workflow, /release-assets\/\*\.apk/);
   assert.match(workflow, /openssl rand -hex 16/);
   assert.match(workflow, /::add-mask::/);
+  assert.match(workflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
+});
+
+test('Server allows Capacitor Android CORS origins and .gitignore protects secrets', () => {
+  const serverCode = readFile('server.ts');
+  assert.match(serverCode, /https:\/\/localhost/);
+  assert.match(serverCode, /capacitor:\/\/localhost/);
+  assert.match(serverCode, /Access-Control-Allow-Origin/);
+
+  const gitignore = readFile('.gitignore');
+  assert.match(gitignore, /workspace_data\//);
+  assert.match(gitignore, /\*\.jks/);
+  assert.match(gitignore, /\*\.keystore/);
 });

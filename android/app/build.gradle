@@ -17,9 +17,9 @@ android {
         }
     }
     signingConfigs {
-        release {
-            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+        def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+            release {
                 storeFile file(ksPath)
                 storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
                 keyAlias System.getenv("ANDROID_KEY_ALIAS")
@@ -29,8 +29,7 @@ android {
     }
     buildTypes {
         release {
-            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+            if (signingConfigs.findByName("release") != null) {
                 signingConfig signingConfigs.release
             } else {
                 signingConfig signingConfigs.debug
