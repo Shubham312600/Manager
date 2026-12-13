@@ -346,7 +346,7 @@ export interface ItemPropertiesResponse {
 export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
-      return { ok: true, version: '1.6.1' };
+      return { ok: true, version: '2.0.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {

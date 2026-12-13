@@ -7,7 +7,7 @@ def resolvedVersionCode = (envVersionCode != null && envVersionCode.trim().isInt
 def envVersionName = System.getenv("ANDROID_VERSION_NAME")
 def resolvedVersionName = (envVersionName != null && !envVersionName.trim().isEmpty())
     ? envVersionName.trim()
-    : "1.6.1"
+    : "2.0.0"
 def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 def hasReleaseKeystore = envKeystorePath != null && !envKeystorePath.trim().isEmpty() && file(envKeystorePath.trim()).exists()
 

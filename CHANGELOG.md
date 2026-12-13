@@ -2,7 +2,7 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
-## [1.6.1] — 2026-12-13 (Android `versionCode 14`)
+## [2.0.0] — 2026-12-13 (Android `versionCode 14`)
 
 ### Full-Codebase Audit: 100+ Bug, Glitch, Reliability & Security Fixes
 - **Backend & Storage Services (`server.ts`, `server/lib/*`)**:

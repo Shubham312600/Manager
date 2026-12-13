@@ -163,7 +163,7 @@ public class BackgroundSyncWorker extends Worker {
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("PROPFIND");
                 conn.setRequestProperty("Depth", "0");
-                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/1.6.1");
+                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.0.0");
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(10_000);
                 conn.setReadTimeout(15_000);

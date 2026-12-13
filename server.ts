@@ -166,7 +166,7 @@ import {
 } from './server/lib/lanShareService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '1.6.1';
+const APP_VERSION = '2.0.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB

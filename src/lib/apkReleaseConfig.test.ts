@@ -207,12 +207,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.6.1 (versionCode 14) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, Cloud Storage redesign, Tools & Utilities upgrade, and exceljs editors are configured', () => {
+test('Version bumped to 2.0.0 (versionCode 14) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, Cloud Storage redesign, Tools & Utilities upgrade, and exceljs editors are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.6.1');
+  assert.equal(pkg.version, '2.0.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -220,7 +220,7 @@ test('Version bumped to 1.6.1 (versionCode 14) and hardened Android bridge, Work
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.6\.1"/);
+  assert.match(buildGradle, /:\s*"2\.0\.0"/);
   assert.match(buildGradle, /:\s*14\b/);
   assert.match(buildGradle, /androidx\.work:work-runtime/);
   assert.match(buildGradle, /androidx\.work:work-testing/);

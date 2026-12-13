@@ -1,18 +1,18 @@
-# Known Limitations — ZManager v1.6.1 (`versionCode 14`)
+# Known Limitations — ZManager v2.0.0 (`versionCode 14`)
 
 1. **No Android SDK / JDK / Gradle in Workspace Container**
    - This workspace container provides Node.js v22 only (no `java`, `javac`, `gradle`, or `ANDROID_HOME`).
    - All native Android Java (`MainActivity.java`, `ApkInspector.java`, `InstalledAppsManager.java`, `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MediaStoreIndexer.java`, `WorkManagerAndMediaStoreTest.java`), XML, Gradle, and GitHub Actions changes were validated via Node/static contract tests (`src/lib/apkReleaseConfig.test.ts`, `src/lib/androidNativeFeatures.test.ts`), **not** compiled into an APK or executed on a physical Android device/emulator here.
    - Physical device / emulator verification is required for: `ApkInspector` (`PackageManager.getPackageArchiveInfo`), `InstalledAppsManager` (Android 11+ `<queries>` app listing, launch, App Info settings, `FileProvider` APK sharing), AndroidX WorkManager background execution across process death/reboot, Scoped MediaStore permission dialogs (Android 13/14/15 including Partial Photo Access), SAF document tree picker, and `PackageManager` external app launch.
-   - To produce signed APKs, run `.github/workflows/android-apk-release.yml` with the 4 required repository signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) on a matching `v1.6.1` tag, or build locally in Android Studio.
+   - To produce signed APKs, run `.github/workflows/android-apk-release.yml` with the 4 required repository signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) on a matching `v2.0.0` tag, or build locally in Android Studio.
 
 2. **Backend Not Deployed (Local Development Only)**
    - The Express + SQLite backend is intentionally configured for local development (`npm run dev` on `http://localhost:3000`) and is not deployed to any hosting provider.
    - Production hosting configuration remains separated in `.env.example` (Section 2) for when deployment is desired later.
 
 3. **No `.git` Repository in Workspace Container**
-   - The app version was bumped cleanly from `1.6.0` (`versionCode 13`) to **`1.6.1` (`versionCode 14`)** across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/lib/apkReleaseConfig.test.ts`, `server/lib/securityHardening.test.ts`, and all documentation.
-   - Because `.git` is not initialized in this workspace container, creating the Git commit and annotated `v1.6.1` tag must be done from a cloned Git checkout.
+   - The app version was bumped cleanly from `1.6.0` (`versionCode 13`) to **`2.0.0` (`versionCode 14`)** across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/lib/apkReleaseConfig.test.ts`, `server/lib/securityHardening.test.ts`, and all documentation.
+   - Because `.git` is not initialized in this workspace container, creating the Git commit and annotated `v2.0.0` tag must be done from a cloned Git checkout.
 
 4. **Tools & Utilities Partial / Codec / Native Scope (See `TOOL_IMPLEMENTATION_STATUS.md`)**
    - **APK Signature Verification**: Static Node analyzer extracts v1 JAR PKCS#7 X.509 certificates and checks APK Signing Block v2/v3 markers; full cryptographic v2/v3/v4 Merkle signature verification requires Android `apksigner` or Android `PackageManager`.
