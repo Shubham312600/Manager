@@ -277,7 +277,17 @@ export async function listArchiveEntries(
   );
 }
 
-async function addDirectoryToZip(zip: JSZip, diskDir: string, zipPrefix: string): Promise<void> {
+async function addDirectoryToZip(
+  zip: JSZip,
+  diskDir: string,
+  zipPrefix: string,
+  state: { entryCount: number; totalBytes: number },
+  limits: ArchiveSecurityLimits = DEFAULT_ARCHIVE_LIMITS,
+  depth = 0
+): Promise<void> {
+  if (depth > limits.maxNestingDepth) {
+    throw new Error(`Archive nesting depth exceeded limit (${limits.maxNestingDepth}).`);
+  }
   const entries = await fsp.readdir(diskDir, { withFileTypes: true });
   if (entries.length === 0) {
     zip.folder(zipPrefix);
@@ -288,8 +298,20 @@ async function addDirectoryToZip(zip: JSZip, diskDir: string, zipPrefix: string)
     const full = path.join(diskDir, entry.name);
     const rel = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      await addDirectoryToZip(zip, full, rel);
+      await addDirectoryToZip(zip, full, rel, state, limits, depth + 1);
     } else if (entry.isFile()) {
+      const st = await fsp.lstat(full);
+      if (st.isSymbolicLink()) continue;
+      state.entryCount++;
+      state.totalBytes += st.size;
+      if (state.entryCount > limits.maxEntryCount) {
+        throw new Error(`Archive entry count exceeded limit (${limits.maxEntryCount}).`);
+      }
+      if (state.totalBytes > limits.maxTotalUncompressedBytes) {
+        throw new Error(
+          `Archive source size exceeded limit (${Math.round(limits.maxTotalUncompressedBytes / (1024 * 1024))} MB).`
+        );
+      }
       const data = await fsp.readFile(full);
       zip.file(rel, data);
     }
@@ -311,6 +333,7 @@ export async function createArchive(
   try {
     if (format === 'zip') {
       const zip = new JSZip();
+      const state = { entryCount: 0, totalBytes: 0 };
       for (const src of sourceFullPaths) {
         const stat = await fsp.lstat(src);
         if (stat.isSymbolicLink()) {
@@ -318,8 +341,15 @@ export async function createArchive(
         }
         const base = path.basename(src);
         if (stat.isDirectory()) {
-          await addDirectoryToZip(zip, src, base);
+          await addDirectoryToZip(zip, src, base, state, DEFAULT_ARCHIVE_LIMITS, 0);
         } else {
+          state.entryCount++;
+          state.totalBytes += stat.size;
+          if (state.totalBytes > DEFAULT_ARCHIVE_LIMITS.maxTotalUncompressedBytes) {
+            throw new Error(
+              `Archive source size exceeded limit (${Math.round(DEFAULT_ARCHIVE_LIMITS.maxTotalUncompressedBytes / (1024 * 1024))} MB).`
+            );
+          }
           const data = await fsp.readFile(src);
           zip.file(base, data);
         }
@@ -340,6 +370,12 @@ export async function createArchive(
     }
 
     if (format === 'tar' || format === 'tar.gz') {
+      for (const src of sourceFullPaths) {
+        const stat = await fsp.lstat(src);
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Symbolic links cannot be archived: "${path.basename(src)}"`);
+        }
+      }
       const resolvedDest = path.resolve(destArchiveFullPath);
       const splitDirs = sourceFullPaths.map((s) => path.dirname(path.resolve(s)).split(path.sep));
       let commonParts = splitDirs[0];
@@ -357,9 +393,22 @@ export async function createArchive(
           gzip: format === 'tar.gz',
           file: tempPath,
           cwd: commonDir,
-          filter: (entryPath) => {
+          filter: (entryPath, stat) => {
             const full = path.resolve(commonDir, entryPath);
-            return full !== resolvedDest && full !== path.resolve(tempPath);
+            if (full === resolvedDest || full === path.resolve(tempPath)) return false;
+            if (
+              stat &&
+              (('isSymbolicLink' in stat && typeof stat.isSymbolicLink === 'function' && stat.isSymbolicLink()) ||
+                ('type' in stat && (stat.type === 'SymbolicLink' || stat.type === 'Link')))
+            ) {
+              return false;
+            }
+            try {
+              if (fs.lstatSync(full).isSymbolicLink()) return false;
+            } catch {
+              return false;
+            }
+            return true;
           },
         },
         relFiles
@@ -400,7 +449,8 @@ function resolveNonOverwritingPath(targetFullPath: string): string {
   if (!fs.existsSync(targetFullPath)) return targetFullPath;
   const dir = path.dirname(targetFullPath);
   const base = path.basename(targetFullPath);
-  const ext = path.extname(base);
+  const doubleExtMatch = base.match(/\.(tar\.gz|tar\.bz2|tar\.xz)$/i);
+  const ext = doubleExtMatch ? doubleExtMatch[0] : path.extname(base);
   const stem = ext ? base.slice(0, -ext.length) : base;
   for (let i = 1; i < 1000; i++) {
     const candidate = path.join(dir, `${stem} (${i})${ext}`);
@@ -903,6 +953,12 @@ export async function modifyZipEntry(
     const safeNewName = validateSingleName(newName || '');
     const dir = path.posix.dirname(entryPath);
     const nextPath = dir === '.' ? safeNewName : `${dir}/${safeNewName}`;
+    if (nextPath === entryPath) {
+      return;
+    }
+    if (zip.file(nextPath) || Object.keys(zip.files).some((k) => k === `${nextPath}/` || k.startsWith(`${nextPath}/`))) {
+      throw new Error(`An entry named "${safeNewName}" already exists in this archive folder.`);
+    }
     const content = await target.async('nodebuffer');
     zip.remove(entryPath);
     zip.file(nextPath, content);

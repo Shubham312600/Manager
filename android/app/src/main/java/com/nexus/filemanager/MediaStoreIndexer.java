@@ -271,8 +271,13 @@ public final class MediaStoreIndexer {
         }
 
         if (!search.isEmpty()) {
-            selection.append(" AND LOWER(").append(MediaStore.MediaColumns.DISPLAY_NAME).append(") LIKE ?");
-            selectionArgs.add("%" + search.toLowerCase(Locale.US) + "%");
+            String escapedSearch = search
+                .toLowerCase(Locale.US)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+            selection.append(" AND LOWER(").append(MediaStore.MediaColumns.DISPLAY_NAME).append(") LIKE ? ESCAPE '\\'");
+            selectionArgs.add("%" + escapedSearch + "%");
         }
 
         String[] argsArr = selectionArgs.toArray(new String[0]);

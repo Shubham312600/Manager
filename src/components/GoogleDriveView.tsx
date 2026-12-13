@@ -143,6 +143,7 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
   const [executingConfirm, setExecutingConfirm] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
   const currentFolder = breadcrumbs[breadcrumbs.length - 1] || { id: 'root', name: 'My Drive' };
 
   useEffect(() => {
@@ -195,8 +196,9 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
   const loadFiles = useCallback(
     async (append = false, pageTokenOverride?: string | null) => {
       if (section === 'pinned') return;
+      const reqId = ++loadSeqRef.current;
       const token = await withValidToken();
-      if (!token) return;
+      if (!token || reqId !== loadSeqRef.current) return;
 
       if (append) {
         setLoadingMore(true);
@@ -214,13 +216,17 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
           pageToken: append ? pageTokenOverride ?? nextPageToken : null,
           pageSize: 50,
         });
+        if (reqId !== loadSeqRef.current) return;
         setFiles((prev) => (append ? [...prev, ...res.files] : res.files));
         setNextPageToken(res.nextPageToken);
       } catch (err) {
+        if (reqId !== loadSeqRef.current) return;
         handleDriveError(err);
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === loadSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [section, currentFolder.id, activeSearch, nextPageToken, withValidToken, handleDriveError]
@@ -239,9 +245,13 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
   }, [user, hasDriveToken, section, currentFolder.id, activeSearch]);
 
   const handleSignIn = async () => {
-    const result = await signInWithGoogle();
-    if (result) {
-      onNotify(`Connected Google Drive as ${result.user.email || result.user.displayName}`, 'success');
+    try {
+      const result = await signInWithGoogle();
+      if (result) {
+        onNotify(`Connected Google Drive as ${result.user.email || result.user.displayName}`, 'success');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Google sign-in failed.', 'error');
     }
   };
 
@@ -276,7 +286,9 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
       confirmLabel: 'Create Folder',
       tone: 'primary',
       execute: async () => {
-        const created = await createDriveFolder(token, currentFolder.id, check.clean);
+        const freshToken = await withValidToken();
+        if (!freshToken) return;
+        const created = await createDriveFolder(freshToken, currentFolder.id, check.clean);
         await recordCloudActivity({
           action: 'drive_mkdir',
           targetName: created.name,
@@ -830,7 +842,7 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
             <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
               <div
                 className="h-full rounded-full bg-blue-600 dark:bg-blue-500 transition-all"
-                style={{ width: `${Math.max(1, quotaPercent)}%` }}
+                style={{ width: `${quotaPercent > 0 ? Math.max(1, quotaPercent) : 0}%` }}
               />
             </div>
           </div>
@@ -1053,8 +1065,12 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await removeDriveFavorite(fav.id);
-                          onNotify(`Unpinned "${fav.name}"`, 'info');
+                          try {
+                            await removeDriveFavorite(fav.id);
+                            onNotify(`Unpinned "${fav.name}"`, 'info');
+                          } catch (err) {
+                            onNotify((err as Error).message || 'Failed to unpin item.', 'error');
+                          }
                         }}
                         aria-label={`Remove pin for ${fav.name}`}
                         className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
@@ -1108,8 +1124,12 @@ export const GoogleDriveView: React.FC<GoogleDriveViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await removeCloudBookmark(bm.id);
-                        onNotify(`Removed bookmark "${bm.label}"`, 'info');
+                        try {
+                          await removeCloudBookmark(bm.id);
+                          onNotify(`Removed bookmark "${bm.label}"`, 'info');
+                        } catch (err) {
+                          onNotify((err as Error).message || 'Failed to remove bookmark.', 'error');
+                        }
                       }}
                       aria-label={`Delete cloud bookmark ${bm.label}`}
                       className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -79,11 +79,22 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Compress to Archive"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <form
@@ -214,7 +225,7 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [destDir, setDestDir] = useState(() => {
     const parent = item.parentId ? `${item.parentId}/` : '';
-    const stem = item.name.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
+    const stem = item.name.replace(/\.(zip|tar\.gz|tgz|tar|gz)$/i, '');
     return `${parent}${stem}_extracted`;
   });
   const [conflictPolicy, setConflictPolicy] = useState<'rename' | 'skip' | 'overwrite' | 'fail'>(
@@ -228,27 +239,50 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
     issues: string[];
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const loadSeqRef = useRef(0);
 
   const loadArchive = async () => {
+    const reqId = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.listArchive(item.storageProviderId, item.accountId, item.path);
+      if (loadSeqRef.current !== reqId) return;
       setEntries(res.entries);
       setFormat(res.format);
       setTotalBytes(res.totalUncompressedBytes);
       setSupportsMod(res.supportsModification);
     } catch (err) {
+      if (loadSeqRef.current !== reqId) return;
       setError((err as Error).message);
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     void loadArchive();
+    return () => {
+      loadSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.path]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        if (renamingPath) {
+          setRenamingPath(null);
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, renamingPath, onClose]);
 
   const handleExtract = async (onlySelected: boolean) => {
     const cleanDest = destDir.trim().replace(/^\/+|\/+$/g, '');
@@ -340,6 +374,9 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Archive Explorer: ${item.name}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <div className="w-full max-w-3xl max-h-[86vh] flex flex-col rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">

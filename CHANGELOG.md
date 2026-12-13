@@ -2,6 +2,65 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [1.6.1] — 2026-12-13 (Android `versionCode 14`)
+
+### Full-Codebase Audit: 100+ Bug, Glitch, Reliability & Security Fixes
+- **Backend & Storage Services (`server.ts`, `server/lib/*`)**:
+  - Blocked root-directory deletion, rename, and move operations (`deleteItems`, `renameItem`, `copyOrMoveItems`); fixed symlink confinement checks with `fs.realpath`, atomic upload/cleanup error handling, RFC 7233 suffix range requests (`bytes=-N`), CSP sandboxing and `attachment` disposition for active HTML/SVG raw responses, unknown `/api/*` 404 JSON responses, and malformed JSON 400 handling.
+  - Hardened authentication cookie parsing against malformed percent-encoding (`URIError`), fixed LAN share server port/lifecycle cleanup and path confinement, added ReDoS safety checks to regex search, fixed archive comparison keying by full `entry.path`, fixed WebDAV XML entity/percent decoding, ensured unique backup filenames with preference key whitelisting, and guarded SQLite migrations and APK binary AXML/DEX bounds checks.
+- **Frontend Engines, Context & App Shell (`src/lib/*`, `src/context/*`, `src/App.tsx`, `src/components/*`)**:
+  - Fixed HTML entity decoding (no double-decoding, bounded code points), JPEG `0xFF 0xFF` fill-byte EXIF parsing, WAV zero-byte-rate division guard, XML formatter quoted `>` handling, batch rename trailing-dot and control-char validation, API client timeout/abort handling, media loader Blob URL cleanup, closed `SlideDrawer` `inert` accessibility, and stale async request cancellation across file browsers, viewers, editors, Cloud Storage, and Tools workspaces.
+  - Fixed Google Drive move transfers to trash/delete sources after verified transfer, fixed nested interactive buttons in Tools tiles, fixed PDF/Image/Office/Universal editors resource cleanup, memory caps, and error surfacing, and ensured system dark theme consistency across all headers.
+- **Android Native Modules (`android/app/src/main/java/com/nexus/filemanager/*`)**:
+  - Hardened SAF persisted URI verification to compare exact `DocumentsContract.getTreeDocumentId` values, recycled temporary `Bitmap` instances in `MainActivity` and `InstalledAppsManager`, restricted `BackgroundSyncWorker` internal sync root to `files/shared` with private/CGNAT/ULA/IPv4-mapped IP blocking, fixed `SyncWorkScheduler` active-status overwrite bug, and escaped SQL `LIKE` wildcards in `MediaStoreIndexer`.
+- **Regression Suite**:
+  - Added `server/lib/auditRegressions.test.ts` covering backend, parser, crypto, archive, media, and HTTP edge-case regressions.
+
+## [1.6.0] — 2026-12-13 (Android `versionCode 13`)
+
+### Tools & Utilities Redesign & 70-Tool Registry Architecture
+- **Material Blue-to-Violet Toolbox UI (`src/components/ToolsHubView.tsx`, `src/components/tools/*`, `src/lib/toolsRegistry.ts`)**:
+  - Redesigned the `Tools & Utilities` view with a luminous Material blue-to-violet hero header, live dynamic `70 Tools` badge computed directly from `TOOL_REGISTRY`, prominent Global Tool Search with runtime/favorite/category filters, 8 pastel quick-jump category shortcut tiles (`Files`, `APK`, `Archive`, `Media`, `Network`, `Security`, `Code`, `Storage`), Favorite Tools strip, grouped category cards with live `<N> Tools >` expansion, real local Recent Tools & Most-Used discovery strip, and a `Customize` modal persisted to SQLite `user_preferences.toolboxPreferences`.
+- **Pure Client Tool Engines (`src/lib/batchRenameEngine.ts`, `src/lib/textCodeToolsEngine.ts`, `src/lib/exifAndMediaEngine.ts`)**:
+  - Built pure, unit-tested engines for batch rename planning (prefix/suffix, regex, case transforms, sequential numbering, collision detection), JSON/XML validation & formatting, RFC-4180 CSV editing, safe AST-to-React Markdown preview (zero `dangerouslySetInnerHTML`), live Regex testing, UTF-8 Base64/URL/HTML encoding, LCS line diff, text metrics/sorting/deduplication, magic-byte file-type spoofing detection, hex dump formatting, JPEG EXIF/GPS & PNG/GIF/WebP header parsing, lossless PCM WAV trimming, and offline ISO/IEC 18004 QR code matrix generation.
+- **8 Modular Interactive Workspaces (`src/components/tools/*Workspace.tsx`)**:
+  - Implemented real working workspaces for File Management (Batch Renamer with atomic swap + Undo, Checksum Generator, File Splitter/Joiner, Magic/Hex Inspector, Metadata/Permissions, Folder Size, Content Search, Folder Compare/Sync, Batch Organizer), APK & Android Suite, Archive Pro (Batch Extract, Integrity, Compression Benchmark, Archive Search, Archive Compare, Format Capabilities), Image & Media Tools, Network & Cloud Utilities (LAN HTTP Share with offline QR + Connection Diagnostics), Security & Privacy Tools (AES-256-GCM File Encryption, Secure Vault, Sensitive Files, Hidden Files, X.509 Certificate Inspector, Privacy Cleanup), Text & Code Tools, and Storage Utilities (Large Files, Empty Folders, Directory Tree, File Age & Temp).
+
+### Backend Tool APIs, Real Cryptography, Static APK Analysis & LAN Sharing
+- **Protected `/api/tools/*` APIs (`server.ts`, `server/lib/toolsService.ts`, `server/lib/apkAnalyzerService.ts`, `server/lib/lanShareService.ts`, `src/lib/api.ts`)**:
+  - Added real authenticated & path-confined backend endpoints with `requireAdmin` RBAC on all mutating/privileged operations.
+  - Implemented real per-file `scrypt` + `AES-256-GCM` `.zmenc` file encryption/decryption and isolated `STORAGE_BASE/secure_vault` storage (passphrases never stored or logged).
+  - Implemented real static APK/XAPK/APKS inspection parsing binary AXML `AndroidManifest.xml`, `classes*.dex` headers, native `.so` ABIs, PKCS#7 embedded X.509 certificates, and side-by-side APK comparison.
+  - Implemented an explicit Start/Stop read-only LAN HTTP file share server protected by 192-bit constant-time (`crypto.timingSafeEqual`) token authentication and automatic TTL shutdown.
+
+### Native Android APK & Installed App Bridges (Implemented, Not Device-Tested in Workspace Container)
+- **Android Native Modules (`ApkInspector.java`, `InstalledAppsManager.java`, `MainActivity.java`, `AndroidManifest.xml`, `src/lib/capacitorNative.ts`)**:
+  - Added `ApkInspector` (`PackageManager.getPackageArchiveInfo`), `InstalledAppsManager` (narrow Android 11+ `<queries>` launcher intent, app listing, launch, App Info settings, `FileProvider` APK sharing), and origin-locked `@JavascriptInterface` bridge bindings in `MainActivity.java`.
+
+### Automated Tests, Live Browser Verification & Documentation
+- Added `src/lib/toolsEngines.test.ts` (5 pure-engine unit tests) and `server/lib/toolsSecurity.test.ts` (8 backend auth/RBAC/traversal/crypto/vault/APK/LAN-share/persistence tests): **117 / 117** tests passing, **0** TypeScript errors, **0** production npm audit vulnerabilities.
+- Verified Desktop (`1440×900`) and Mobile (`390×844`) Light & Dark rendering and interactive workflows in headless Chromium (`playwright-cli`), catching and fixing a React re-render loop in `WorkspaceFilePicker` (`0` console errors verified).
+- Added `TOOLS_CATALOG.md`, `TOOL_IMPLEMENTATION_STATUS.md`, `TOOL_ARCHITECTURE.md`, `TOOL_SECURITY_AUDIT.md`, and `TOOL_TEST_REPORT.md`, and updated `KNOWN_LIMITATIONS.md` and `CHANGELOG.md`.
+
+## [1.5.0] — 2026-12-13 (Android `versionCode 12`)
+
+### Cloud Storage & Account Redesign & Modular UI Architecture
+- **Material Blue/Cyan/Turquoise Cloud Dashboard (`src/components/CloudStorageView.tsx`, `src/components/cloud/*`)**:
+  - **Hero Header & Account Profile Card (`CloudHeaderAndProfile.tsx`, `ProviderIcons.tsx`)**: Deep royal-to-cobalt Material header with hamburger drawer trigger, Manager logo/name, Cloud File Search, Cloud Settings, and Light/Dark theme toggle, paired with an overlapping vivid blue-to-cyan-to-turquoise Account Profile Card bound strictly to live Firebase Auth state (avatar, display name, email, verified badge, auth provider, sign-in/sign-out, refresh status, and email verification resend — zero hardcoded profiles).
+  - **Live Cloud Storage Usage Dashboard (`CloudUsageDashboard.tsx`, `src/lib/cloudDashboardLogic.ts`)**: Circular SVG donut gauge + segmented bar displaying real live quota usage from connected Google Drive (`storageQuota`) and WebDAV RFC 4331 `PROPFIND` endpoints, configurable warning threshold, `View Details` breakdown modal, and honest empty/unsupported/error states (never displays fabricated GB figures).
+  - **Connected Providers Grid & Manager (`ConnectedProvidersSection.tsx`)**: 4-card provider grid (Google Drive, OneDrive, Dropbox, WebDAV) with live status indicators and settings buttons, plus a `Manage All` modal supporting Google Drive sign-in/browse, full WebDAV Add/Edit/Test/Browse/Disconnect, and honest `Requires Setup` cards for OneDrive, Dropbox, Amazon S3, SFTP, SMB, FTPS, and FTP.
+  - **2×2 Quick Actions & Interactive Workflows (`CloudQuickActionModals.tsx`, `CloudProgressTray.tsx`)**:
+    - **Upload Files**: Multi-file upload to connected Google Drive or WebDAV with real XHR byte progress, transfer speed, cancellation (`AbortController`), and retry.
+    - **Sync Now**: Real two-way local-to-WebDAV SHA-256 sync (`PROPFIND`/`GET`/`PUT`) + Firestore preferences/bookmarks sync + preserved Android WorkManager background sync scheduler.
+    - **Transfer Files**: Real multi-file copy/move between local storage, connected WebDAV, and Google Drive with conflict policies (`rename`/`overwrite`/`skip`) and cancellation.
+    - **Backup & Restore**: Real SHA-256 integrity-verified ZIP snapshots (excluding credentials/tokens), backup history, deletion, and explicit overwrite-confirmation restore dialog.
+  - **Recent Activity Timeline, Cloud Bookmarks & Security Info (`CloudActivityAndBookmarks.tsx`, `SecurityInfoModal.tsx`)**: Vertical blue dotted timeline merging real Firestore `cloudActivity`, backend `operations`, and `syncHistory` (zero fake records), persistent Cloud Bookmarks (Firestore + SQLite), and expandable Cloud Security Architecture modal.
+  - **Multi-Provider Cloud Search & Cloud Settings (`CloudSearchModal.tsx`, `CloudSettingsModal.tsx`, `useModalEscape.ts`)**: Real search across connected Google Drive and WebDAV accounts with filename, extension, provider, folder, date, and sort filters; dedicated Cloud Settings persisted in SQLite `user_preferences.cloudSettings` (non-secret only); full `Escape` key and backdrop dismissal across all 10 cloud modals.
+
+### Backend Cloud APIs & Testing
+- **New Protected Backend Endpoints (`server.ts`, `server/lib/cloudAndBackupService.ts`, `src/lib/api.ts`, `src/lib/googleDriveService.ts`)**: Added `GET /api/cloud/quota`, `PATCH /api/cloud/accounts/:id`, `POST /api/cloud/accounts/:id/test`, `GET /api/cloud/search`, and `POST /api/cloud/transfer` (all protected by `requireAuth`, with `requireAdmin` + SSRF DNS checks on account mutations/tests and `AbortController` cancellation on transfers), plus live WebDAV sync support in `runSyncPair`.
+- **Automated Tests & Visual Verification**: Added `src/lib/cloudDashboardLogic.test.ts` and v1.5.0 cloud endpoint auth/RBAC/SSRF/persistence tests in `server/lib/securityHardening.test.ts` (**104 / 104** tests passing, **0** production audit vulnerabilities), plus headless Chromium visual & modal verification across Desktop and Mobile in Light and Dark modes.
+
 ## [1.4.0] — 2026-12-13 (Android `versionCode 11`)
 
 ### Security & Dependency Hardening (Zero Production Advisories)

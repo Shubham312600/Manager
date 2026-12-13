@@ -104,24 +104,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newExcluded, setNewExcluded] = useState('');
 
   const loadAux = useCallback(async () => {
-    const [bRes, rRes, exRes] = await Promise.all([
-      api.getBackups(),
-      api.getRootStatus(),
-      api.getExcludedFolders(),
-    ]);
-    setBackups(bRes.backups);
-    const nativeRoot = checkNativeRootAvailability();
-    setRootStatus(
-      nativeRoot
-        ? {
-            available: nativeRoot.available,
-            enabledByUser: preferences.rootModeEnabled,
-            reason: nativeRoot.reason,
-          }
-        : rRes
-    );
-    setExcludedFolders(exRes.folders);
-  }, [preferences.rootModeEnabled]);
+    try {
+      const [bRes, rRes, exRes] = await Promise.all([
+        api.getBackups(),
+        api.getRootStatus(),
+        api.getExcludedFolders(),
+      ]);
+      setBackups(bRes.backups);
+      const nativeRoot = checkNativeRootAvailability();
+      setRootStatus(
+        nativeRoot
+          ? {
+              available: nativeRoot.available,
+              enabledByUser: preferences.rootModeEnabled,
+              reason: nativeRoot.reason,
+            }
+          : rRes
+      );
+      setExcludedFolders(exRes.folders);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to load settings metadata.', 'error');
+    }
+  }, [preferences.rootModeEnabled, onNotify]);
 
   useEffect(() => {
     loadAux();
@@ -251,8 +255,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               type="button"
               onClick={async () => {
-                await signOutUser();
-                onNotify('Signed out of account', 'info');
+                try {
+                  await signOutUser();
+                  onNotify('Signed out of account', 'info');
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Sign out failed.', 'error');
+                }
               }}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
@@ -276,9 +284,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 loading={isLoggingIn}
                 label="Sign in with Google"
                 onClick={async () => {
-                  const res = await signInWithGoogle();
-                  if (res) {
-                    onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                  try {
+                    const res = await signInWithGoogle();
+                    if (res) {
+                      onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                    }
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'Google sign-in failed.', 'error');
                   }
                 }}
               />
@@ -332,7 +344,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch seamlessly between Light, Dark, or System appearance (v1.4.0).
+                Switch seamlessly between Light, Dark, or System appearance (v1.6.1).
               </div>
             </div>
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">
@@ -473,7 +485,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Firebase Account &amp; Cloud Sync
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Sync your Nexus preferences, Google Drive bookmarks, pinned file notes, and
+                  Sync your ZManager preferences, Google Drive bookmarks, pinned file notes, and
                   activity privately in Firebase Firestore.
                 </p>
               </div>
@@ -481,8 +493,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
-                    await signOutUser();
-                    onNotify('Signed out of Firebase', 'info');
+                    try {
+                      await signOutUser();
+                      onNotify('Signed out of Firebase', 'info');
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : 'Sign out failed.', 'error');
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                 >
@@ -494,9 +510,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   compact
                   loading={isLoggingIn}
                   onClick={async () => {
-                    const res = await signInWithGoogle();
-                    if (res) {
-                      onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                    try {
+                      const res = await signInWithGoogle();
+                      if (res) {
+                        onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                      }
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : 'Google sign-in failed.', 'error');
                     }
                   }}
                 />
@@ -539,16 +559,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="button"
                         disabled={syncingCloud}
                         onClick={async () => {
-                          await onUpdatePreferences({
-                            theme: cloudProfile.theme,
-                            showHiddenFiles: cloudProfile.showHiddenFiles,
-                            defaultOrderingMode: cloudProfile.defaultOrderingMode,
-                            defaultViewMode: cloudProfile.defaultViewMode,
-                            gridColumns: cloudProfile.gridColumns,
-                            recycleBinRetentionDays: cloudProfile.recycleBinRetentionDays,
-                            confirmBeforeDelete: cloudProfile.confirmBeforeDelete,
-                          });
-                          onNotify('Applied preferences from Firebase Firestore', 'success');
+                          try {
+                            await onUpdatePreferences({
+                              theme: cloudProfile.theme,
+                              showHiddenFiles: cloudProfile.showHiddenFiles,
+                              defaultOrderingMode: cloudProfile.defaultOrderingMode,
+                              defaultViewMode: cloudProfile.defaultViewMode,
+                              gridColumns: cloudProfile.gridColumns,
+                              recycleBinRetentionDays: cloudProfile.recycleBinRetentionDays,
+                              confirmBeforeDelete: cloudProfile.confirmBeforeDelete,
+                            });
+                            onNotify('Applied preferences from Firebase Firestore', 'success');
+                          } catch (err) {
+                            onNotify((err as Error).message || 'Failed to apply cloud preferences.', 'error');
+                          }
                         }}
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                       >
@@ -595,7 +619,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => void removeCloudBookmark(bm.id)}
+                          onClick={async () => {
+                            try {
+                              await removeCloudBookmark(bm.id);
+                              onNotify(`Removed cloud bookmark "${bm.label}"`, 'info');
+                            } catch (err) {
+                              onNotify((err as Error).message || 'Failed to remove bookmark.', 'error');
+                            }
+                          }}
                           aria-label={`Remove cloud bookmark ${bm.label}`}
                           className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg"
                         >
@@ -758,9 +789,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await api.deleteAppAssociation(assoc.id);
-                        await onRefreshAssociations();
-                        onNotify(`Reset association for .${assoc.extension}`, 'info');
+                        try {
+                          await api.deleteAppAssociation(assoc.id);
+                          await onRefreshAssociations();
+                          onNotify(`Reset association for .${assoc.extension}`, 'info');
+                        } catch (err) {
+                          onNotify((err as Error).message || 'Failed to reset association.', 'error');
+                        }
                       }}
                       className="text-xs text-rose-600 dark:text-rose-400 hover:underline"
                     >
@@ -779,8 +814,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Reset All App Associations?
                 </h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300">
-                  This removes all {associations.length} saved file-type preferences inside Nexus
-                  File Manager.
+                  This removes all {associations.length} saved file-type preferences inside ZManager.
                 </p>
                 <div className="flex justify-end gap-2">
                   <button
@@ -793,10 +827,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      await api.resetAllAppAssociations();
-                      await onRefreshAssociations();
-                      setConfirmResetAssoc(false);
-                      onNotify('Reset all app associations', 'info');
+                      try {
+                        await api.resetAllAppAssociations();
+                        await onRefreshAssociations();
+                        setConfirmResetAssoc(false);
+                        onNotify('Reset all app associations', 'info');
+                      } catch (err) {
+                        onNotify((err as Error).message || 'Failed to reset associations.', 'error');
+                      }
                     }}
                     className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700"
                   >
@@ -896,9 +934,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await api.deleteBackup(b.id);
-                          onNotify(`Deleted backup ${b.filename}`, 'info');
-                          loadAux();
+                          try {
+                            await api.deleteBackup(b.id);
+                            onNotify(`Deleted backup ${b.filename}`, 'info');
+                            void loadAux();
+                          } catch (err) {
+                            onNotify((err as Error).message || 'Failed to delete backup.', 'error');
+                          }
                         }}
                         aria-label={`Delete backup ${b.filename}`}
                         className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
@@ -1010,9 +1052,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!newExcluded.trim()) return;
-                const res = await api.addExcludedFolder(newExcluded.trim());
-                setExcludedFolders(res.folders);
-                setNewExcluded('');
+                try {
+                  const res = await api.addExcludedFolder(newExcluded.trim());
+                  setExcludedFolders(res.folders);
+                  setNewExcluded('');
+                  onNotify('Added excluded folder', 'success');
+                } catch (err) {
+                  onNotify((err as Error).message || 'Failed to add excluded folder.', 'error');
+                }
               }}
               className="flex gap-2"
             >
@@ -1043,8 +1090,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await api.removeExcludedFolder(f);
-                        setExcludedFolders(res.folders);
+                        try {
+                          const res = await api.removeExcludedFolder(f);
+                          setExcludedFolders(res.folders);
+                        } catch (err) {
+                          onNotify((err as Error).message || 'Failed to remove excluded folder.', 'error');
+                        }
                       }}
                       className="text-rose-500 hover:underline font-sans"
                     >

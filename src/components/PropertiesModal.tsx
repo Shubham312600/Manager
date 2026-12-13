@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Copy, Loader2 } from 'lucide-react';
 import { api, type ItemPropertiesResponse } from '../lib/api';
 import { getCapabilityForFile } from '../lib/fileCapabilityRegistry';
@@ -58,20 +58,32 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   const [selectedUid, setSelectedUid] = useState<number>(10000);
   const [selectedGid, setSelectedGid] = useState<number>(1023);
 
+  const loadSeqRef = useRef(0);
+
   const loadProperties = useCallback(async () => {
+    const reqId = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await api.getProperties(item.storageProviderId, item.accountId, item.path);
-      setDetails(res);
+      if (loadSeqRef.current === reqId) {
+        setDetails(res);
+      }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to read properties.', 'error');
+      if (loadSeqRef.current === reqId) {
+        onNotify(err instanceof Error ? err.message : 'Unable to read properties.', 'error');
+      }
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [item.accountId, item.path, item.storageProviderId, onNotify]);
 
   useEffect(() => {
     void loadProperties();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadProperties]);
 
   useEffect(() => {
@@ -125,12 +137,13 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand('copy');
+        const ok = document.execCommand('copy');
         document.body.removeChild(ta);
+        if (!ok) throw new Error('Clipboard copy failed');
       }
       onNotify(`Text has been copied to the clipboard: ${textToCopy}`, 'info');
     } catch {
-      onNotify(`Copied: ${textToCopy}`, 'info');
+      onNotify('Unable to copy to clipboard.', 'error');
     }
   };
 

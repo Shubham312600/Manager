@@ -396,15 +396,19 @@ public class MainActivity extends BridgeActivity {
         if (uri == null) return false;
         String targetStr = uri.toString();
         String targetAuthority = uri.getAuthority();
+        String targetTreeId = null;
+        try {
+            targetTreeId = DocumentsContract.getTreeDocumentId(uri);
+        } catch (Exception ignored) {}
         List<UriPermission> perms = getContentResolver().getPersistedUriPermissions();
         for (UriPermission p : perms) {
             Uri granted = p.getUri();
             if (granted == null) continue;
             if (targetStr.equals(granted.toString())) return true;
-            if (targetAuthority != null && targetAuthority.equals(granted.getAuthority())) {
+            if (targetAuthority != null && targetAuthority.equals(granted.getAuthority()) && targetTreeId != null) {
                 try {
                     String grantedTreeId = DocumentsContract.getTreeDocumentId(granted);
-                    if (targetStr.contains(Uri.encode(grantedTreeId)) || targetStr.contains(grantedTreeId)) {
+                    if (grantedTreeId != null && grantedTreeId.equals(targetTreeId)) {
                         return true;
                     }
                 } catch (Exception ignored) {}
@@ -438,10 +442,12 @@ public class MainActivity extends BridgeActivity {
 
     private String drawableToBase64Png(Drawable drawable) {
         if (drawable == null) return null;
+        Bitmap sourceBmp = null;
+        Bitmap bmp = null;
         try {
-            Bitmap bmp;
             if (drawable instanceof BitmapDrawable && ((BitmapDrawable) drawable).getBitmap() != null) {
-                bmp = Bitmap.createScaledBitmap(((BitmapDrawable) drawable).getBitmap(), 48, 48, true);
+                sourceBmp = ((BitmapDrawable) drawable).getBitmap();
+                bmp = Bitmap.createScaledBitmap(sourceBmp, 48, 48, true);
             } else {
                 bmp = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(bmp);
@@ -453,6 +459,10 @@ public class MainActivity extends BridgeActivity {
             return "data:image/png;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
         } catch (Exception e) {
             return null;
+        } finally {
+            if (bmp != null && bmp != sourceBmp && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
         }
     }
 
@@ -1342,6 +1352,42 @@ public class MainActivity extends BridgeActivity {
         public String getMediaStoreCategoryCounts() {
             if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
             return MediaStoreIndexer.getCategoryCounts(getApplicationContext()).toString();
+        }
+
+        /* ==================== Native APK Inspector & Installed Apps Manager ==================== */
+
+        @JavascriptInterface
+        public String inspectLocalApk(String pathOrUri) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            File target = resolveApprovedLocalFile(pathOrUri);
+            if (target == null || !target.exists() || target.isDirectory()) {
+                return errorJson("APK file not found or outside approved storage roots.");
+            }
+            return ApkInspector.inspectApkFile(getApplicationContext(), target).toString();
+        }
+
+        @JavascriptInterface
+        public String listInstalledApps(boolean includeSystem) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return InstalledAppsManager.listLaunchableApps(getApplicationContext(), includeSystem).toString();
+        }
+
+        @JavascriptInterface
+        public String launchInstalledApp(String packageName) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return InstalledAppsManager.launchApp(getApplicationContext(), packageName).toString();
+        }
+
+        @JavascriptInterface
+        public String openAppSystemSettings(String packageName) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return InstalledAppsManager.openAppSettings(getApplicationContext(), packageName).toString();
+        }
+
+        @JavascriptInterface
+        public String shareInstalledAppApk(String packageName) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return InstalledAppsManager.shareInstalledApk(getApplicationContext(), packageName).toString();
         }
     }
 }

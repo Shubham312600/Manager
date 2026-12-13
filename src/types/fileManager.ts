@@ -412,6 +412,76 @@ export interface StorageAnalysisReport {
   offlineCacheBytes: number;
 }
 
+export interface CloudSettings {
+  defaultUploadProvider: 'auto' | 'cloud_gdrive' | 'cloud_webdav';
+  defaultDownloadBehavior: 'ask' | 'internal_downloads' | 'browser_download';
+  autoSyncEnabled: boolean;
+  wifiOnlySync: boolean;
+  backgroundSyncEnabled: boolean;
+  maxUploadRateKbps: number;
+  maxDownloadRateKbps: number;
+  conflictPolicy: 'keep_both' | 'overwrite' | 'skip';
+  notificationsEnabled: boolean;
+  backupDestination: 'local_vault' | 'webdav';
+  storageWarningThresholdPercent: number;
+}
+
+export interface CloudQuotaEntry {
+  providerId: StorageProviderId;
+  providerName: string;
+  accountId: string | null;
+  accountLabel: string;
+  connected: boolean;
+  quotaSupported: boolean;
+  usedBytes: number | null;
+  totalBytes: number | null;
+  availableBytes: number | null;
+  unlimited?: boolean;
+  error?: string | null;
+  fetchedAt: number;
+}
+
+export interface CloudSearchResult {
+  id: string;
+  name: string;
+  path: string;
+  parentPath: string;
+  providerId: StorageProviderId;
+  providerName: string;
+  accountId: string | null;
+  accountLabel: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  extension: string;
+  mimeType: string;
+  webViewLink?: string;
+}
+
+export type ToolCategoryId =
+  | 'files'
+  | 'apk'
+  | 'archive'
+  | 'media'
+  | 'code'
+  | 'storage'
+  | 'network'
+  | 'security';
+
+export interface ToolboxUsageEntry {
+  toolId: string;
+  lastUsedAt: number;
+  launchCount: number;
+}
+
+export interface ToolboxPreferences {
+  favorites: string[];
+  recentUsage: ToolboxUsageEntry[];
+  disabledToolIds: string[];
+  categoryOrder: ToolCategoryId[];
+  recentSearches: string[];
+}
+
 export interface UserPreferences {
   theme: 'light' | 'dark' | 'system';
   showHiddenFiles: boolean;
@@ -423,6 +493,8 @@ export interface UserPreferences {
   confirmBeforeDelete: boolean;
   maxOfflineCacheMb: number;
   recentClearedAt?: number;
+  cloudSettings?: CloudSettings;
+  toolboxPreferences?: ToolboxPreferences;
 }
 
 export type NavSection =

@@ -30,11 +30,21 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   const [category, setCategory] = useState('');
   const [results, setResults] = useState<StorageItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const hasFilter = query.trim().length > 0 || category.length > 0;
 
   useEffect(() => {
+    if (!hasFilter) {
+      setResults([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let active = true;
     const timer = setTimeout(async () => {
       setLoading(true);
+      setError(null);
       try {
         const res = await api.search({
           providerId: 'local_internal',
@@ -45,8 +55,11 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           showHidden: false,
         });
         if (active) setResults(res.results || []);
-      } catch {
-        if (active) setResults([]);
+      } catch (err) {
+        if (active) {
+          setResults([]);
+          setError(err instanceof Error ? err.message : 'Search failed.');
+        }
       } finally {
         if (active) setLoading(false);
       }
@@ -56,7 +69,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       active = false;
       clearTimeout(timer);
     };
-  }, [query, category]);
+  }, [query, category, hasFilter]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -75,7 +88,12 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
       }}
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-start justify-center p-3 sm:p-6 pt-10 sm:pt-16"
     >
-      <div className="w-full max-w-2xl rounded-3xl bg-white dark:bg-[#11192c] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Global file search"
+        className="w-full max-w-2xl rounded-3xl bg-white dark:bg-[#11192c] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+      >
         {/* Search Header */}
         <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">
           <Search className="w-5 h-5 text-blue-500 shrink-0" />
@@ -120,6 +138,14 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           {loading ? (
             <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
               Searching storage...
+            </div>
+          ) : error ? (
+            <div className="p-8 text-center text-sm text-rose-600 dark:text-rose-400">
+              {error}
+            </div>
+          ) : !hasFilter ? (
+            <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+              Type a keyword or select a category above to search Internal Storage.
             </div>
           ) : results.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">

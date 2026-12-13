@@ -27,7 +27,16 @@ const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 // Ephemeral fallback secret generated per process when API_SESSION_SECRET is not set
 const RUNTIME_FALLBACK_SECRET = crypto.randomBytes(32);
-const revokedSessionIds = new Set<string>();
+// Maps revoked session JTI -> expiration timestamp (ms) for automatic pruning
+const revokedSessionIds = new Map<string, number>();
+
+function pruneRevokedSessions(now = Date.now()): void {
+  for (const [jti, exp] of revokedSessionIds.entries()) {
+    if (exp <= now) {
+      revokedSessionIds.delete(jti);
+    }
+  }
+}
 
 function getSigningKey(): Buffer {
   const configured = process.env.API_SESSION_SECRET?.trim();
@@ -115,7 +124,8 @@ export function verifySessionToken(token: string): SessionPayload | null {
     ) {
       return null;
     }
-    if (Date.now() > payload.exp) return null;
+    const now = Date.now();
+    if (now > payload.exp) return null;
     if (revokedSessionIds.has(payload.jti)) return null;
     return payload;
   } catch {
@@ -126,7 +136,10 @@ export function verifySessionToken(token: string): SessionPayload | null {
 export function revokeSessionToken(token: string): boolean {
   const payload = verifySessionToken(token);
   if (!payload) return false;
-  revokedSessionIds.add(payload.jti);
+  if (revokedSessionIds.size > 500) {
+    pruneRevokedSessions();
+  }
+  revokedSessionIds.set(payload.jti, payload.exp);
   return true;
 }
 
@@ -223,9 +236,10 @@ export async function verifyFirebaseIdToken(jwtToken: string): Promise<Authentic
       .split(',')
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean);
+    const isProduction = process.env.NODE_ENV === 'production';
     const isAdmin =
       Boolean(payload.admin) ||
-      (!isAdminPasscodeConfigured() && adminEmails.length === 0) ||
+      (!isProduction && !isAdminPasscodeConfigured() && adminEmails.length === 0) ||
       (payload.email ? adminEmails.includes(payload.email.toLowerCase()) : false);
 
     return {
@@ -247,7 +261,12 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (eq <= 0) continue;
     const key = part.slice(0, eq).trim();
     const val = part.slice(eq + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
   return out;
 }
@@ -355,7 +374,24 @@ export interface RateLimiterOptions {
   maxRequests: number;
 }
 
-const rateLimitBuckets = new Map<string, number[]>();
+interface RateLimitBucketEntry {
+  timestamps: number[];
+  windowMs: number;
+  lastSeen: number;
+}
+
+const rateLimitBuckets = new Map<string, RateLimitBucketEntry>();
+let lastRateLimitPruneAt = Date.now();
+
+function pruneRateLimitBuckets(now: number): void {
+  if (now - lastRateLimitPruneAt < 60_000 && rateLimitBuckets.size < 1000) return;
+  lastRateLimitPruneAt = now;
+  for (const [key, entry] of rateLimitBuckets.entries()) {
+    if (now - entry.lastSeen > entry.windowMs) {
+      rateLimitBuckets.delete(key);
+    }
+  }
+}
 
 export function resetRateLimiters(): void {
   rateLimitBuckets.clear();
@@ -367,11 +403,14 @@ export function createRateLimiter(options: RateLimiterOptions) {
       (req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
     const key = `${options.bucket}:${ip}`;
     const now = Date.now();
+    pruneRateLimitBuckets(now);
     const cutoff = now - options.windowMs;
 
-    const timestamps = (rateLimitBuckets.get(key) || []).filter((t) => t > cutoff);
+    const existing = rateLimitBuckets.get(key);
+    const timestamps = (existing?.timestamps || []).filter((t) => t > cutoff);
     if (timestamps.length >= options.maxRequests) {
       const retryAfterSec = Math.max(1, Math.ceil((timestamps[0] + options.windowMs - now) / 1000));
+      rateLimitBuckets.set(key, { timestamps, windowMs: options.windowMs, lastSeen: now });
       res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({
         error: `Rate limit exceeded for ${options.bucket}. Retry in ${retryAfterSec}s.`,
@@ -380,7 +419,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
     }
 
     timestamps.push(now);
-    rateLimitBuckets.set(key, timestamps);
+    rateLimitBuckets.set(key, { timestamps, windowMs: options.windowMs, lastSeen: now });
     next();
   };
 }

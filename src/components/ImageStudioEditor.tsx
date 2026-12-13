@@ -192,9 +192,10 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
   // SVG Source Editor state (preserved for .svg files)
   const [svgCode, setSvgCode] = useState('');
   const [svgOriginal, setSvgOriginal] = useState('');
-  const [svgSaving] = useState(false);
 
   const activeBlobRef = useRef<string | null>(null);
+  const historyRef = useRef(history);
+  historyRef.current = history;
 
   const isDirty = useMemo(() => {
     const imgDirty = hasUnsavedImageEdits(liveState, savedBaseline);
@@ -337,19 +338,19 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
   }, [liveState]);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      const undone = undoEditHistory(prev);
-      setLiveState(cloneEditState(undone.present));
-      return undone;
-    });
+    const undone = undoEditHistory(historyRef.current);
+    if (undone === historyRef.current) return;
+    historyRef.current = undone;
+    setHistory(undone);
+    setLiveState(cloneEditState(undone.present));
   }, []);
 
   const handleRedo = useCallback(() => {
-    setHistory((prev) => {
-      const redone = redoEditHistory(prev);
-      setLiveState(cloneEditState(redone.present));
-      return redone;
-    });
+    const redone = redoEditHistory(historyRef.current);
+    if (redone === historyRef.current) return;
+    historyRef.current = redone;
+    setHistory(redone);
+    setLiveState(cloneEditState(redone.present));
   }, []);
 
   // Keyboard shortcuts (Ctrl+Z, Ctrl+Y, Esc)
@@ -1149,11 +1150,10 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
               <span className="font-mono text-slate-300">SVG Vector XML Source</span>
               <button
                 type="button"
-                disabled={svgSaving}
                 onClick={() => void handleSaveSvgCode()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6d4aff] hover:bg-[#5c39f2] text-white font-semibold disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6d4aff] hover:bg-[#5c39f2] text-white font-semibold cursor-pointer"
               >
-                {svgSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                <Save className="w-3.5 h-3.5" />
                 Save SVG
               </button>
             </div>

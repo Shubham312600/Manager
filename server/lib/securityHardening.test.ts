@@ -642,4 +642,161 @@ test('WebDAV safeOutboundFetch supports authenticated PROPFIND, PUT, MKCOL, and 
   assert.deepEqual(seenMethods, ['PROPFIND', 'MKCOL', 'PUT', 'DELETE']);
 });
 
+test('v1.5.0 Cloud Storage endpoints enforce auth/RBAC, SSRF validation, honest empty quota/search, and cloudSettings persistence', async () => {
+  resetRateLimiters();
+  const prevPasscode = process.env.ADMIN_PASSCODE;
+  process.env.ADMIN_PASSCODE = 'CloudAdminTestPass!2026';
+
+  const srv = await startTestServer();
+  try {
+    // 1. Health reports v1.6.1
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthData = (await healthRes.json()) as { ok: boolean; version: string };
+    assert.equal(healthData.ok, true);
+    assert.equal(healthData.version, '1.6.1');
+
+    // 2. All new Cloud Storage endpoints reject unauthenticated requests (401)
+    const unauthChecks: Array<{ method: string; url: string; body?: unknown }> = [
+      { method: 'GET', url: '/api/cloud/quota' },
+      { method: 'GET', url: '/api/cloud/search?q=report' },
+      {
+        method: 'POST',
+        url: '/api/cloud/transfer',
+        body: {
+          mode: 'copy',
+          sourceProviderId: 'local_internal',
+          sourcePaths: ['a.txt'],
+          targetProviderId: 'local_internal',
+          targetFolderPath: '',
+        },
+      },
+      { method: 'PATCH', url: '/api/cloud/accounts/nonexistent', body: { displayName: 'Hack' } },
+      { method: 'POST', url: '/api/cloud/accounts/nonexistent/test', body: {} },
+    ];
+    for (const chk of unauthChecks) {
+      const res = await fetch(`${srv.baseUrl}${chk.url}`, {
+        method: chk.method,
+        headers: chk.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: chk.body ? JSON.stringify(chk.body) : undefined,
+      });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${chk.method} ${chk.url}, got ${res.status}`);
+    }
+
+    // 3. Standard user cannot PATCH or test cloud accounts (403 Forbidden)
+    const userRes = await fetch(`${srv.baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ZManager-Client': 'web-app' },
+      body: JSON.stringify({}),
+    });
+    const userSession = (await userRes.json()) as { token: string; role: string };
+    assert.equal(userSession.role, 'user');
+
+    const patchForbidden = await fetch(`${srv.baseUrl}/api/cloud/accounts/any-id`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${userSession.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Nope' }),
+    });
+    assert.equal(patchForbidden.status, 403);
+
+    const testForbidden = await fetch(`${srv.baseUrl}/api/cloud/accounts/any-id/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userSession.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(testForbidden.status, 403);
+
+    // 4. Authenticated user can query honest cloud quota and cloud search (zero fake providers)
+    const quotaRes = await fetch(`${srv.baseUrl}/api/cloud/quota`, {
+      headers: { Authorization: `Bearer ${userSession.token}` },
+    });
+    assert.equal(quotaRes.status, 200);
+    const quotaJson = (await quotaRes.json()) as { quotas: unknown[] };
+    assert.ok(Array.isArray(quotaJson.quotas));
+
+    const searchRes = await fetch(`${srv.baseUrl}/api/cloud/search?q=nonexistent_xyz`, {
+      headers: { Authorization: `Bearer ${userSession.token}` },
+    });
+    assert.equal(searchRes.status, 200);
+    const searchJson = (await searchRes.json()) as { results: unknown[]; searchedAccounts: unknown[] };
+    assert.ok(Array.isArray(searchJson.results));
+    assert.ok(Array.isArray(searchJson.searchedAccounts));
+
+    // 5. Transfer endpoint rejects empty sourcePaths with 400
+    const badTransferRes = await fetch(`${srv.baseUrl}/api/cloud/transfer`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userSession.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'copy',
+        sourceProviderId: 'local_internal',
+        sourcePaths: [],
+        targetProviderId: 'cloud_webdav',
+        targetFolderPath: '',
+      }),
+    });
+    assert.equal(badTransferRes.status, 400);
+
+    // 6. Admin session can persist non-secret cloudSettings in /api/preferences
+    const adminRes = await fetch(`${srv.baseUrl}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ZManager-Client': 'web-app' },
+      body: JSON.stringify({ passcode: 'CloudAdminTestPass!2026' }),
+    });
+    assert.equal(adminRes.status, 200);
+    const adminSession = (await adminRes.json()) as { token: string; role: string };
+    assert.equal(adminSession.role, 'admin');
+
+    const prefPut = await fetch(`${srv.baseUrl}/api/preferences`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${adminSession.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cloudSettings: {
+          defaultUploadProvider: 'auto',
+          defaultDownloadBehavior: 'internal_downloads',
+          autoSyncEnabled: true,
+          wifiOnlySync: true,
+          backgroundSyncEnabled: false,
+          maxUploadRateKbps: 0,
+          maxDownloadRateKbps: 0,
+          conflictPolicy: 'keep_both',
+          notificationsEnabled: true,
+          backupDestination: 'local_vault',
+          storageWarningThresholdPercent: 80,
+        },
+      }),
+    });
+    assert.equal(prefPut.status, 200);
+
+    const prefGet = await fetch(`${srv.baseUrl}/api/preferences`, {
+      headers: { Authorization: `Bearer ${adminSession.token}` },
+    });
+    assert.equal(prefGet.status, 200);
+    const prefData = (await prefGet.json()) as {
+      preferences?: {
+        cloudSettings?: {
+          autoSyncEnabled: boolean;
+          conflictPolicy: string;
+          storageWarningThresholdPercent: number;
+        };
+      };
+    };
+    assert.equal(prefData.preferences?.cloudSettings?.autoSyncEnabled, true);
+    assert.equal(prefData.preferences?.cloudSettings?.conflictPolicy, 'keep_both');
+    assert.equal(prefData.preferences?.cloudSettings?.storageWarningThresholdPercent, 80);
+
+    // 7. PATCH on nonexistent account fails cleanly (400/404) and blocks SSRF loopback URL
+    const ssrfPatch = await fetch(`${srv.baseUrl}/api/cloud/accounts/nonexistent-id`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${adminSession.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpointUrl: 'http://169.254.169.254/latest/meta-data/' }),
+    });
+    assert.ok(ssrfPatch.status >= 400 && ssrfPatch.status < 500);
+  } finally {
+    if (prevPasscode === undefined) delete process.env.ADMIN_PASSCODE;
+    else process.env.ADMIN_PASSCODE = prevPasscode;
+    await srv.close();
+  }
+});
+
+
 

@@ -85,6 +85,7 @@ const FirebaseContext = createContext<FirebaseContextValue | null>(null);
 
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
+  const [userRevision, setUserRevision] = useState(0);
   const [authReady, setAuthReady] = useState(false);
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -154,7 +155,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [authReady, user?.uid, refreshCloudData]);
 
-  const authProvider = useMemo(() => getAuthProviderInfo(user), [user]);
+  const authProvider = useMemo(() => getAuthProviderInfo(user), [user, userRevision]);
 
   const signInWithGoogle = useCallback(async () => {
     setIsLoggingIn(true);
@@ -248,8 +249,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       const refreshed = await reloadCurrentUser();
       if (refreshed) {
-        // Trigger React re-render with updated emailVerified / profile fields
-        setUser({ ...refreshed } as User);
+        // Trigger React re-render while preserving Firebase User prototype methods (getIdToken, reload)
+        setUser(refreshed);
+        setUserRevision((v) => v + 1);
       }
       return refreshed;
     } catch {

@@ -175,8 +175,10 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
     pendingClipboard: ClipboardState;
   } | null>(null);
   const [deleteConfirmPaths, setDeleteConfirmPaths] = useState<string[] | null>(null);
+  const [mutating, setMutating] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     setCurrentPath(initialPath);
@@ -207,20 +209,25 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
   }, [openMenuId]);
 
   const loadDirectory = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.listDirectory(providerId, accountId, currentPath, showHidden);
+      if (seq !== loadSeqRef.current) return;
       setItems(res.items);
       setManualOrder(res.manualOrder);
       setCustomGroups(res.customGroups);
       setViewConfig(res.viewConfig);
       setSelectedIds(new Set());
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError((err as Error).message);
       setItems([]);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [providerId, accountId, currentPath, showHidden]);
 
@@ -445,7 +452,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!createName.trim() || !createDialog) return;
+    if (mutating || !createName.trim() || !createDialog) return;
+    setMutating(true);
     try {
       if (createDialog === 'folder') {
         await api.createFolder(providerId, accountId, currentPath, createName.trim());
@@ -459,12 +467,15 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
       await loadDirectory();
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setMutating(false);
     }
   };
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!renameTarget || !renameValue.trim()) return;
+    if (mutating || !renameTarget || !renameValue.trim()) return;
+    setMutating(true);
     try {
       await api.renameItem(providerId, accountId, renameTarget.path, renameValue.trim());
       onNotify(`Renamed to "${renameValue.trim()}" (position preserved)`, 'success');
@@ -473,6 +484,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
       await loadDirectory();
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -524,7 +537,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
   };
 
   const handleDeleteConfirmed = async (permanent: boolean) => {
-    if (!deleteConfirmPaths || deleteConfirmPaths.length === 0) return;
+    if (mutating || !deleteConfirmPaths || deleteConfirmPaths.length === 0) return;
+    setMutating(true);
     try {
       const res = await api.deleteItems(providerId, accountId, deleteConfirmPaths, permanent);
       onNotify(
@@ -538,6 +552,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
       await loadDirectory();
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -575,7 +591,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newGroupName.trim()) return;
+    if (mutating || !newGroupName.trim()) return;
+    setMutating(true);
     try {
       await api.createCustomGroup(providerId, accountId, currentPath, newGroupName.trim(), newGroupColor);
       setNewGroupName('');
@@ -584,6 +601,8 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
       onNotify('Created custom group', 'success');
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -997,6 +1016,9 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
           e.preventDefault();
           setDragOverId(item.id);
         }}
+        onDragLeave={() => {
+          if (dragOverId === item.id) setDragOverId(null);
+        }}
         onDrop={(e) => {
           e.preventDefault();
           handleDropOnItem(item.id);
@@ -1044,14 +1066,111 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
                 </button>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => onOpenProperties(item)}
-              aria-label={`Properties for ${item.name}`}
-              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-            >
-              <Info className="w-3.5 h-3.5" />
-            </button>
+            <div className="relative" data-item-menu-root="true">
+              <button
+                type="button"
+                onClick={() => setOpenMenuId(openMenuId === item.id ? null : item.id)}
+                aria-label={`Actions for ${item.name}`}
+                aria-expanded={openMenuId === item.id}
+                className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <MoreVertical className="w-3.5 h-3.5" />
+              </button>
+              {openMenuId === item.id && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-7 z-40 w-48 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1a2335] shadow-xl py-1.5 text-xs"
+                >
+                  {!item.isDirectory && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOpenMenuId(null);
+                        onOpenWithFile(item);
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-800 dark:text-slate-200"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-blue-500" />
+                      Open with...
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      setRenameTarget(item);
+                      setRenameValue(item.name);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-800 dark:text-slate-200"
+                  >
+                    <Edit3 className="w-3.5 h-3.5 text-slate-500" />
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      onSetClipboard({
+                        action: 'copy',
+                        sourceProviderId: providerId,
+                        sourceAccountId: accountId,
+                        paths: [item.path],
+                      });
+                      onNotify(`Copied "${item.name}" to clipboard`, 'info');
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-800 dark:text-slate-200"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-slate-500" />
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      onSetClipboard({
+                        action: 'move',
+                        sourceProviderId: providerId,
+                        sourceAccountId: accountId,
+                        paths: [item.path],
+                      });
+                      onNotify(`Cut "${item.name}" to clipboard`, 'info');
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-800 dark:text-slate-200"
+                  >
+                    <Scissors className="w-3.5 h-3.5 text-slate-500" />
+                    Cut
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      onOpenProperties(item);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-slate-800 dark:text-slate-200"
+                  >
+                    <Info className="w-3.5 h-3.5 text-slate-500" />
+                    Properties
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpenMenuId(null);
+                      setDeleteConfirmPaths([item.path]);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-rose-50 dark:hover:bg-rose-950/50 flex items-center gap-2 text-rose-600 dark:text-rose-400"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1621,11 +1740,20 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
                   {section.group && (
                     <button
                       type="button"
+                      disabled={mutating}
                       onClick={async () => {
-                        await api.deleteCustomGroup(section.group!.id);
-                        await loadDirectory();
+                        if (mutating) return;
+                        setMutating(true);
+                        try {
+                          await api.deleteCustomGroup(section.group!.id);
+                          await loadDirectory();
+                        } catch (err) {
+                          onNotify((err as Error).message || 'Failed to remove group', 'error');
+                        } finally {
+                          setMutating(false);
+                        }
                       }}
-                      className="text-xs text-rose-500 hover:underline"
+                      className="text-xs text-rose-500 hover:underline disabled:opacity-45"
                     >
                       Remove group
                     </button>
@@ -1711,9 +1839,10 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
+                disabled={mutating}
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                Create
+                {mutating ? 'Creating...' : 'Create'}
               </button>
             </div>
           </form>
@@ -1752,9 +1881,10 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
+                disabled={mutating}
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                Save Name
+                {mutating ? 'Saving...' : 'Save Name'}
               </button>
             </div>
           </form>
@@ -1805,9 +1935,10 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
+                disabled={mutating}
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                Create Group
+                {mutating ? 'Creating...' : 'Create Group'}
               </button>
             </div>
           </form>
@@ -1880,15 +2011,17 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
               </button>
               <button
                 type="button"
+                disabled={mutating}
                 onClick={() => handleDeleteConfirmed(false)}
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
                 Move to Recycle Bin
               </button>
               <button
                 type="button"
+                disabled={mutating}
                 onClick={() => handleDeleteConfirmed(true)}
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700"
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
               >
                 Delete Permanently
               </button>

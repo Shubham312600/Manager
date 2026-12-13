@@ -220,12 +220,18 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const dragStateRef = useRef<{ side: PaneSide; draggedId: string; overId: string | null } | null>(
     null
   );
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const paneLoadSeqRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
 
   useEffect(() => {
     return () => {
       if (longPressTimerRef.current) {
         clearTimeout(longPressTimerRef.current);
       }
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
     };
   }, []);
 
@@ -235,17 +241,20 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
 
   const loadPane = useCallback(
     async (side: PaneSide, targetPath: string) => {
+      const reqId = ++paneLoadSeqRef.current[side];
       setPanes((prev) => ({
         ...prev,
         [side]: { ...prev[side], loading: true, error: null },
       }));
       try {
         const res = await api.listDirectory('local_internal', null, targetPath, showHidden);
+        if (paneLoadSeqRef.current[side] !== reqId) return;
         setPanes((prev) => ({
           ...prev,
           [side]: { ...prev[side], path: targetPath, listing: res, loading: false, error: null },
         }));
       } catch (err) {
+        if (paneLoadSeqRef.current[side] !== reqId) return;
         setPanes((prev) => ({
           ...prev,
           [side]: {
@@ -294,9 +303,9 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   }, [initialPath, activeSide, loadPane]);
 
   useEffect(() => {
-    void loadPane('left', panes.left.path);
-    void loadPane('right', panes.right.path);
-  }, [showHidden, refreshSignal]);
+    void loadPane('left', panesRef.current.left.path);
+    void loadPane('right', panesRef.current.right.path);
+  }, [showHidden, refreshSignal, loadPane]);
 
   const navigatePane = useCallback(
     (side: PaneSide, nextPath: string) => {
@@ -443,14 +452,24 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
 
       try {
         await Promise.all([
-          api.saveManualOrder('local_internal', null, pane.path, nextOrder),
+          api.saveManualOrder(
+            'local_internal',
+            null,
+            pane.path,
+            nextOrder.map((o) => ({
+              childItemId: o.childItemId,
+              orderIndex: o.orderIndex,
+              groupId: o.groupId ?? null,
+            }))
+          ),
           api.saveFolderConfig('local_internal', null, pane.path, nextConfig),
         ]);
       } catch (err) {
         onNotify(err instanceof Error ? err.message : 'Unable to save custom order.', 'error');
+        void loadPane(side, pane.path);
       }
     },
-    [panes, orderItemsForPane, onNotify]
+    [panes, orderItemsForPane, onNotify, loadPane]
   );
 
   const handleApplySortOption = useCallback(
@@ -548,10 +567,17 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
         }
       };
 
-      const finish = (commit: boolean) => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const finish = (commit: boolean) => {
+        cleanup();
         const finalState = dragStateRef.current;
         dragStateRef.current = null;
         setDragState(null);
@@ -563,6 +589,8 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
       const onUp = () => finish(true);
       const onCancel = () => finish(false);
 
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove, { passive: false });
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onCancel);

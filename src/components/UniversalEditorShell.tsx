@@ -336,6 +336,7 @@ export const UniversalEditorShell: React.FC<UniversalEditorShellProps> = ({
                 type="button"
                 onClick={() => {
                   setConfirmDiscardOpen(false);
+                  onDiscardDraft?.();
                   onClose();
                 }}
                 className="h-11 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 text-sm font-medium text-rose-200"

@@ -261,7 +261,7 @@ public final class SyncWorkScheduler {
                                 String jobId = tag.substring(TAG_JOB_PREFIX.length());
                                 WorkInfo existing = liveByJobId.get(jobId);
                                 // Prefer RUNNING / ENQUEUED live state over historical finished entries
-                                if (existing == null || !existing.getState().isFinished() || !info.getState().isFinished()) {
+                                if (existing == null || (existing.getState().isFinished() && !info.getState().isFinished())) {
                                     liveByJobId.put(jobId, info);
                                 }
                             }

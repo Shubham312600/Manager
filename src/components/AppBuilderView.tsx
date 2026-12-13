@@ -153,17 +153,21 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
     }
   };
 
+  const normalizedProjectFolder = () =>
+    projectFolder.trim().replace(/^\/+|\/+$/g, '') || 'MyWebApp';
+
   const handleSaveCurrentFile = async () => {
     if (!activeFile) return;
+    const cleanFolder = normalizedProjectFolder();
     try {
       await api.saveTextContent(
         'local_internal',
         null,
-        `${projectFolder}/${activeFile.path}`,
+        `${cleanFolder}/${activeFile.path}`,
         activeFile.content
       );
       onStorageChanged();
-      onNotify(`Saved ${projectFolder}/${activeFile.path}`, 'success');
+      onNotify(`Saved ${cleanFolder}/${activeFile.path}`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save file.', 'error');
     }
@@ -174,15 +178,16 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
       onNotify('Create or load a source project first.', 'error');
       return;
     }
+    const cleanFolder = normalizedProjectFolder();
     setBuilding(true);
     try {
       // Save all open source files first
       for (const f of files) {
-        await api.saveTextContent('local_internal', null, `${projectFolder}/${f.path}`, f.content);
+        await api.saveTextContent('local_internal', null, `${cleanFolder}/${f.path}`, f.content);
       }
       const res = bundleWebProjectToHtml(files);
       setBuildResult(res);
-      const outPath = `${projectFolder}/dist/app.bundle.html`;
+      const outPath = `${cleanFolder}/dist/app.bundle.html`;
       await api.saveTextContent('local_internal', null, outPath, res.bundledHtml);
       onStorageChanged();
       onNotify(
@@ -198,13 +203,15 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
 
   const handlePackageZip = async () => {
     if (files.length === 0) return;
+    const cleanFolder = normalizedProjectFolder();
+    const baseName = cleanFolder.split('/').filter(Boolean).pop() || 'app';
     try {
       const res = await api.createArchive({
         providerId: 'local_internal',
         accountId: null,
-        sourcePaths: [projectFolder],
+        sourcePaths: [cleanFolder],
         destDir: '',
-        archiveName: `${projectFolder}-build.zip`,
+        archiveName: `${baseName}-build.zip`,
         format: 'zip',
       });
       onStorageChanged();
@@ -215,8 +222,13 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
   };
 
   const handleAddFile = async () => {
-    const cleanName = newFileName.trim().replace(/^\/+/, '');
+    const cleanName = newFileName.trim().replace(/^\/+|\/+$/g, '');
     if (!cleanName) return;
+    if (files.some((f) => f.path.toLowerCase() === cleanName.toLowerCase())) {
+      onNotify(`File "${cleanName}" already exists in this project.`, 'error');
+      return;
+    }
+    const cleanFolder = normalizedProjectFolder();
     const starter = cleanName.endsWith('.css')
       ? '/* Stylesheet */\n'
       : cleanName.endsWith('.js')
@@ -225,7 +237,7 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
       ? '{\n  "name": "app"\n}\n'
       : '';
     try {
-      await api.saveTextContent('local_internal', null, `${projectFolder}/${cleanName}`, starter);
+      await api.saveTextContent('local_internal', null, `${cleanFolder}/${cleanName}`, starter);
       setFiles((prev) => [...prev, { path: cleanName, content: starter }]);
       setActiveFilePath(cleanName);
       setNewFileName('');

@@ -102,6 +102,11 @@ interface NexusNativeBridgeInterface {
     searchQuery: string
   ) => string;
   getMediaStoreCategoryCounts?: () => string;
+  inspectLocalApk?: (pathOrUri: string) => string;
+  listInstalledApps?: (includeSystem: boolean) => string;
+  launchInstalledApp?: (packageName: string) => string;
+  openAppSystemSettings?: (packageName: string) => string;
+  shareInstalledAppApk?: (packageName: string) => string;
 }
 
 export type MediaStoreCategory = 'images' | 'videos' | 'audio' | 'documents' | 'downloads';
@@ -885,4 +890,137 @@ export function onNativeMediaPermissionsUpdated(
   };
   window.addEventListener('nexus-media-permissions-updated', handler);
   return () => window.removeEventListener('nexus-media-permissions-updated', handler);
+}
+
+/* ==================== Native Android APK Inspector & Installed Apps Manager ==================== */
+
+export interface NativeInstalledAppSummary {
+  packageName: string;
+  label: string;
+  versionName: string;
+  versionCode: number;
+  isSystem: boolean;
+  firstInstallTime: number;
+  lastUpdateTime: number;
+  apkSizeBytes: number;
+  iconBase64?: string;
+}
+
+export interface NativeApkInspectResult {
+  ok: boolean;
+  error?: string;
+  fileName?: string;
+  filePath?: string;
+  fileSize?: number;
+  packageName?: string;
+  appLabel?: string;
+  versionName?: string;
+  versionCode?: number;
+  minSdkVersion?: number;
+  targetSdkVersion?: number;
+  debuggable?: boolean;
+  permissions?: string[];
+  components?: Array<{ type: string; name: string; exported: boolean; permission?: string }>;
+  certificates?: Array<{
+    sha256: string;
+    sha1: string;
+    subject?: string;
+    issuer?: string;
+    validFrom?: string;
+    validTo?: string;
+  }>;
+}
+
+export function inspectNativeApk(pathOrUri: string): NativeApkInspectResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.inspectLocalApk) {
+    try {
+      return JSON.parse(window.NexusNative.inspectLocalApk(pathOrUri)) as NativeApkInspectResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Native APK inspection failed.' };
+    }
+  }
+  return {
+    ok: false,
+    error: 'Native PackageManager APK inspection is available inside the Android APK.',
+  };
+}
+
+export function listNativeInstalledApps(includeSystem = false): {
+  ok: boolean;
+  apps: NativeInstalledAppSummary[];
+  visibilityNote?: string;
+  error?: string;
+} {
+  if (typeof window !== 'undefined' && window.NexusNative?.listInstalledApps) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.listInstalledApps(includeSystem)) as {
+        ok?: boolean;
+        apps?: NativeInstalledAppSummary[];
+        visibilityNote?: string;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        apps: Array.isArray(parsed.apps) ? parsed.apps : [],
+        visibilityNote: parsed.visibilityNote,
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        apps: [],
+        error: err instanceof Error ? err.message : 'Failed to list installed Android apps.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    apps: [],
+    error: 'Installed App Manager requires the native Android APK runtime (PackageManager API).',
+  };
+}
+
+export function launchNativeInstalledApp(packageName: string): { ok: boolean; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.launchInstalledApp) {
+    try {
+      return JSON.parse(window.NexusNative.launchInstalledApp(packageName)) as {
+        ok: boolean;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to launch app.' };
+    }
+  }
+  return { ok: false, error: 'Launching Android apps requires the native Android APK runtime.' };
+}
+
+export function openNativeAppSettings(packageName: string): { ok: boolean; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.openAppSystemSettings) {
+    try {
+      return JSON.parse(window.NexusNative.openAppSystemSettings(packageName)) as {
+        ok: boolean;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to open App Info.' };
+    }
+  }
+  return { ok: false, error: 'Android App Info settings require the native Android APK runtime.' };
+}
+
+export function shareNativeInstalledAppApk(
+  packageName: string
+): { ok: boolean; stagedName?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.shareInstalledAppApk) {
+    try {
+      return JSON.parse(window.NexusNative.shareInstalledAppApk(packageName)) as {
+        ok: boolean;
+        stagedName?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to share APK.' };
+    }
+  }
+  return { ok: false, error: 'Sharing installed APKs requires the native Android APK runtime.' };
 }

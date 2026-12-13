@@ -98,13 +98,21 @@ export function parseMidiSummary(bytes: Uint8Array): MidiSummary {
         const status = bytes[i];
         if (status === 0xff && i + 2 < chunkEnd) {
           const metaType = bytes[i + 1];
-          const metaLen = bytes[i + 2];
-          const dataStart = i + 3;
+          let lenPos = i + 2;
+          let metaLen = 0;
+          let vlqBytes = 0;
+          while (lenPos < chunkEnd && vlqBytes < 4) {
+            const b = bytes[lenPos++];
+            metaLen = (metaLen << 7) | (b & 0x7f);
+            vlqBytes++;
+            if ((b & 0x80) === 0) break;
+          }
+          const dataStart = lenPos;
           const dataEnd = Math.min(chunkEnd, dataStart + metaLen);
-          if (metaType === 0x03 && metaLen > 0) {
+          if (metaType === 0x03 && metaLen > 0 && dataEnd > dataStart) {
             const name = decoder.decode(bytes.subarray(dataStart, dataEnd)).trim();
             if (name) trackNames.push(name);
-          } else if (metaType === 0x51 && metaLen === 3 && dataEnd <= chunkEnd) {
+          } else if (metaType === 0x51 && metaLen === 3 && dataStart + 2 < chunkEnd) {
             const mpqn = (bytes[dataStart] << 16) | (bytes[dataStart + 1] << 8) | bytes[dataStart + 2];
             if (mpqn > 0 && tempoBpm === null) {
               tempoBpm = Math.round(60000000 / mpqn);
@@ -330,6 +338,8 @@ export const MediaStudioPlayer: React.FC<MediaStudioProps> = ({
     if (!ctx) return;
     ctx.drawImage(vid, 0, 0);
     const dataUrl = canvas.toDataURL('image/png');
+    canvas.width = 0;
+    canvas.height = 0;
     setCapturedFrameBase64(dataUrl.slice(dataUrl.indexOf(',') + 1));
     setVideoFrameSaveOpen(true);
   };
@@ -343,7 +353,10 @@ export const MediaStudioPlayer: React.FC<MediaStudioProps> = ({
     new Uint8Array(copyBuf).set(rawBytes);
     const AudioCtx =
       window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Audio processing is not supported in this browser environment.');
+    }
     const ctx = new AudioCtx();
     try {
       const decoded = await ctx.decodeAudioData(copyBuf);

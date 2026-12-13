@@ -52,6 +52,7 @@ interface UniversalStudioProps {
   onSaved?: () => void;
   onGoToFile?: (savedPath: string) => void;
   onOpenTrash?: () => void;
+  onDiscardClose?: () => void;
   beforeCloseGuardRef?: React.MutableRefObject<(() => boolean) | null>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -61,6 +62,8 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
   onSaved,
   onGoToFile,
   onOpenTrash,
+  onDiscardClose,
+  beforeCloseGuardRef,
   onNotify,
 }) => {
   const def = useMemo(() => getFormatDefinition(item.extension || item.name), [item]);
@@ -70,8 +73,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
   const [loading, setLoading] = useState(true);
   const [bytes, setBytes] = useState<Uint8Array>(new Uint8Array());
   const [textSource, setTextSource] = useState('');
+  const [originalTextSource, setOriginalTextSource] = useState('');
   const [activeTab, setActiveTab] = useState<'primary' | 'source' | 'hex'>('primary');
   const [revealSecrets, setRevealSecrets] = useState(false);
+  const [unsavedPromptOpen, setUnsavedPromptOpen] = useState(false);
 
   // Smart Save pending request
   const [pendingSave, setPendingSave] = useState<{
@@ -118,6 +123,8 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
   const [zipJsonEntries, setZipJsonEntries] = useState<string[]>([]);
   const [selectedZipEntry, setSelectedZipEntry] = useState<string>('');
   const [selectedZipText, setSelectedZipText] = useState<string>('');
+  const [originalZipText, setOriginalZipText] = useState<string>('');
+  const [originalStructuredJson, setOriginalStructuredJson] = useState<string>('');
 
   // Hex editor state
   const [hexPage, setHexPage] = useState(0);
@@ -139,13 +146,20 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
         setBytes(raw);
         const decoded = new TextDecoder('utf-8', { fatal: false }).decode(raw);
         setTextSource(decoded);
+        setOriginalTextSource(decoded);
 
         if (['ini', 'conf', 'cfg', 'env'].includes(ext)) {
-          setConfigRows(parseKeyValueConfig(decoded));
+          const parsedCfg = parseKeyValueConfig(decoded);
+          setConfigRows(parsedCfg);
+          setOriginalStructuredJson(JSON.stringify(parsedCfg));
         } else if (ext === 'vcf') {
-          setVcard(parseVCard(decoded));
+          const parsedVcard = parseVCard(decoded);
+          setVcard(parsedVcard);
+          setOriginalStructuredJson(JSON.stringify(parsedVcard));
         } else if (ext === 'ics') {
-          setIcal(parseICalendar(decoded));
+          const parsedIcal = parseICalendar(decoded);
+          setIcal(parsedIcal);
+          setOriginalStructuredJson(JSON.stringify(parsedIcal));
         } else if (['ttf', 'otf', 'woff', 'woff2'].includes(ext) && typeof FontFace !== 'undefined') {
           try {
             const fam = `ZManagerPreviewFont_${Date.now()}`;
@@ -170,7 +184,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
               setZipJsonEntries(jsonFiles);
               setSelectedZipEntry(jsonFiles[0]);
               const content = await zip.file(jsonFiles[0])!.async('string');
-              if (!cancelled) setSelectedZipText(content);
+              if (!cancelled) {
+                setSelectedZipText(content);
+                setOriginalZipText(content);
+              }
             }
           } catch {
             // Ignore
@@ -195,6 +212,46 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
       }
     };
   }, [item, ext, onNotify]);
+
+  const isDirty = useMemo(() => {
+    if (loading) return false;
+    if (textSource !== originalTextSource) return true;
+    if (['ini', 'conf', 'cfg', 'env'].includes(ext) && originalStructuredJson) {
+      if (JSON.stringify(configRows) !== originalStructuredJson) return true;
+    } else if (ext === 'vcf' && originalStructuredJson) {
+      if (JSON.stringify(vcard) !== originalStructuredJson) return true;
+    } else if (ext === 'ics' && originalStructuredJson) {
+      if (JSON.stringify(ical) !== originalStructuredJson) return true;
+    }
+    if (zipJsonEntries.length > 0 && selectedZipText !== originalZipText) return true;
+    return false;
+  }, [
+    loading,
+    textSource,
+    originalTextSource,
+    ext,
+    originalStructuredJson,
+    configRows,
+    vcard,
+    ical,
+    zipJsonEntries.length,
+    selectedZipText,
+    originalZipText,
+  ]);
+
+  useEffect(() => {
+    if (!beforeCloseGuardRef) return;
+    beforeCloseGuardRef.current = () => {
+      if (isDirty) {
+        setUnsavedPromptOpen(true);
+        return false;
+      }
+      return true;
+    };
+    return () => {
+      beforeCloseGuardRef.current = null;
+    };
+  }, [beforeCloseGuardRef, isDirty]);
 
   // 3D Mesh parsed data
   const mesh3D: Mesh3D | null = useMemo(() => {
@@ -350,7 +407,15 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
       allowReplace: true,
       onApplied: () => {
         setTextSource(nextText);
+        setOriginalTextSource(nextText);
         setBytes(new TextEncoder().encode(nextText));
+        if (['ini', 'conf', 'cfg', 'env'].includes(ext)) {
+          setOriginalStructuredJson(JSON.stringify(configRows));
+        } else if (ext === 'vcf') {
+          setOriginalStructuredJson(JSON.stringify(vcard));
+        } else if (ext === 'ics') {
+          setOriginalStructuredJson(JSON.stringify(ical));
+        }
       },
     });
   };
@@ -364,7 +429,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
       setPendingSave({
         payload: { base64: uint8ArrayToBase64(nextBytes), formatLabel: 'Sketch Archive' },
         allowReplace: true,
-        onApplied: () => setBytes(nextBytes),
+        onApplied: () => {
+          setBytes(nextBytes);
+          setOriginalZipText(selectedZipText);
+        },
       });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to prepare Sketch JSON.', 'error');
@@ -885,9 +953,19 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                         onChange={async (e) => {
                           const entry = e.target.value;
                           setSelectedZipEntry(entry);
-                          const zip = await JSZip.loadAsync(bytes);
-                          const txt = await zip.file(entry)?.async('string');
-                          if (txt !== undefined) setSelectedZipText(txt);
+                          try {
+                            const zip = await JSZip.loadAsync(bytes);
+                            const txt = await zip.file(entry)?.async('string');
+                            if (txt !== undefined) {
+                              setSelectedZipText(txt);
+                              setOriginalZipText(txt);
+                            }
+                          } catch (err) {
+                            onNotify(
+                              err instanceof Error ? err.message : 'Failed to read Sketch JSON entry.',
+                              'error'
+                            );
+                          }
                         }}
                         className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono"
                       >
@@ -1003,6 +1081,39 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
           );
         }}
       />
+
+      {unsavedPromptOpen && (
+        <div className="fixed inset-0 z-60 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-[#13102b] border border-indigo-400/25 p-5 space-y-4 text-slate-100 shadow-2xl">
+            <h3 className="text-base font-bold text-white">Unsaved Changes</h3>
+            <p className="text-xs text-slate-300">
+              You have unsaved edits in &ldquo;{item.name}&rdquo;. Stay to save via Smart Save, or
+              discard your changes?
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setUnsavedPromptOpen(false)}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1f1b42] text-xs font-semibold text-slate-200 cursor-pointer"
+              >
+                Keep Editing
+              </button>
+              {onDiscardClose && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnsavedPromptOpen(false);
+                    onDiscardClose();
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

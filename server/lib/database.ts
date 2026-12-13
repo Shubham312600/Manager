@@ -710,6 +710,37 @@ export function saveFolderViewConfig(
 
 /* ==================== Preferences DAO ==================== */
 
+export const DEFAULT_CLOUD_SETTINGS = {
+  defaultUploadProvider: 'auto' as const,
+  defaultDownloadBehavior: 'internal_downloads' as const,
+  autoSyncEnabled: false,
+  wifiOnlySync: true,
+  backgroundSyncEnabled: false,
+  maxUploadRateKbps: 0,
+  maxDownloadRateKbps: 0,
+  conflictPolicy: 'keep_both' as const,
+  notificationsEnabled: true,
+  backupDestination: 'local_vault' as const,
+  storageWarningThresholdPercent: 85,
+};
+
+export const DEFAULT_TOOLBOX_PREFERENCES = {
+  favorites: [] as string[],
+  recentUsage: [] as Array<{ toolId: string; lastUsedAt: number; launchCount: number }>,
+  disabledToolIds: [] as string[],
+  categoryOrder: [
+    'files',
+    'apk',
+    'archive',
+    'media',
+    'network',
+    'security',
+    'code',
+    'storage',
+  ] as const,
+  recentSearches: [] as string[],
+};
+
 export const DEFAULT_PREFERENCES: UserPreferences = {
   theme: 'dark',
   showHiddenFiles: false,
@@ -721,6 +752,14 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   confirmBeforeDelete: true,
   maxOfflineCacheMb: 512,
   recentClearedAt: 0,
+  cloudSettings: DEFAULT_CLOUD_SETTINGS,
+  toolboxPreferences: {
+    favorites: [],
+    recentUsage: [],
+    disabledToolIds: [],
+    categoryOrder: [...DEFAULT_TOOLBOX_PREFERENCES.categoryOrder],
+    recentSearches: [],
+  },
 };
 
 export function getUserPreferences(db: DatabaseSync): UserPreferences {
@@ -728,18 +767,46 @@ export function getUserPreferences(db: DatabaseSync): UserPreferences {
     key: string;
     value: string;
   }>;
-  const prefs: Record<string, unknown> = { ...DEFAULT_PREFERENCES };
+  const prefs: Record<string, unknown> = {
+    ...DEFAULT_PREFERENCES,
+    cloudSettings: { ...DEFAULT_CLOUD_SETTINGS },
+    toolboxPreferences: {
+      ...DEFAULT_TOOLBOX_PREFERENCES,
+      favorites: [],
+      recentUsage: [],
+      disabledToolIds: [],
+      categoryOrder: [...DEFAULT_TOOLBOX_PREFERENCES.categoryOrder],
+      recentSearches: [],
+    },
+  };
   for (const row of rows) {
+    let parsed: unknown = row.value;
     try {
-      prefs[row.key] = JSON.parse(row.value);
+      parsed = JSON.parse(row.value);
     } catch {
-      prefs[row.key] = row.value;
+      parsed = row.value;
+    }
+    if (row.key === 'cloudSettings' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      prefs.cloudSettings = { ...DEFAULT_CLOUD_SETTINGS, ...(parsed as Record<string, unknown>) };
+    } else if (
+      row.key === 'toolboxPreferences' &&
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+    ) {
+      prefs.toolboxPreferences = {
+        ...DEFAULT_TOOLBOX_PREFERENCES,
+        categoryOrder: [...DEFAULT_TOOLBOX_PREFERENCES.categoryOrder],
+        ...(parsed as Record<string, unknown>),
+      };
+    } else {
+      prefs[row.key] = parsed;
     }
   }
   return prefs as unknown as UserPreferences;
 }
 
-const ALLOWED_PREFERENCE_KEYS = new Set(Object.keys(DEFAULT_PREFERENCES));
+export const ALLOWED_PREFERENCE_KEYS = new Set(Object.keys(DEFAULT_PREFERENCES));
 
 export function updateUserPreferences(
   db: DatabaseSync,
@@ -1270,17 +1337,28 @@ export function listBackupHistory(db: DatabaseSync): BackupRecord[] {
   const rows = db
     .prepare('SELECT * FROM backup_history ORDER BY created_at DESC')
     .all() as Array<Record<string, unknown>>;
-  return rows.map((r) => ({
-    id: String(r.id),
-    filename: String(r.filename),
-    destinationLabel: String(r.destination_label),
-    createdAt: Number(r.created_at),
-    sizeBytes: Number(r.size_bytes),
-    manifestVersion: Number(r.manifest_version),
-    sha256: String(r.sha256),
-    includedScopes: JSON.parse(String(r.included_scopes)) as string[],
-    verified: Boolean(r.verified),
-  }));
+  return rows.map((r) => {
+    let includedScopes: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.included_scopes));
+      if (Array.isArray(parsed)) {
+        includedScopes = parsed.map(String);
+      }
+    } catch {
+      includedScopes = [];
+    }
+    return {
+      id: String(r.id),
+      filename: String(r.filename),
+      destinationLabel: String(r.destination_label),
+      createdAt: Number(r.created_at),
+      sizeBytes: Number(r.size_bytes),
+      manifestVersion: Number(r.manifest_version),
+      sha256: String(r.sha256),
+      includedScopes,
+      verified: Boolean(r.verified),
+    };
+  });
 }
 
 export function insertBackupRecord(db: DatabaseSync, rec: BackupRecord): void {

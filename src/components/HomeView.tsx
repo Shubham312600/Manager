@@ -304,7 +304,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <div className="flex items-center gap-3.5">
           <img
             src="/zmanager-icon-192.png"
-            alt="ZManager"
+            alt=""
             className="w-11 h-11 rounded-2xl object-cover shadow-md shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
           />
           <div>
@@ -410,7 +410,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800/90 overflow-hidden">
             <div
               className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-blue-500 to-blue-600 transition-all duration-500"
-              style={{ width: `${Math.max(6, visualPercent)}%` }}
+              style={{ width: `${visualPercent > 0 ? Math.max(2, visualPercent) : 0}%` }}
             />
           </div>
         </div>

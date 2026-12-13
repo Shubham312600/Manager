@@ -761,6 +761,7 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
               onSaved={onSaved}
               onGoToFile={onGoToFile}
               onOpenTrash={onOpenTrash}
+              onDiscardClose={onClose}
               beforeCloseGuardRef={childCloseGuardRef}
               onNotify={onNotify}
             />
@@ -772,6 +773,7 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
               onSaved={onSaved}
               onGoToFile={onGoToFile}
               onOpenTrash={onOpenTrash}
+              onDiscardClose={onClose}
               beforeCloseGuardRef={childCloseGuardRef}
               onNotify={onNotify}
             />
@@ -783,6 +785,7 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
               onSaved={onSaved}
               onGoToFile={onGoToFile}
               onOpenTrash={onOpenTrash}
+              onDiscardClose={onClose}
               beforeCloseGuardRef={childCloseGuardRef}
               onNotify={onNotify}
             />
@@ -794,6 +797,7 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
               onSaved={onSaved}
               onGoToFile={onGoToFile}
               onOpenTrash={onOpenTrash}
+              onDiscardClose={onClose}
               beforeCloseGuardRef={childCloseGuardRef}
               onNotify={onNotify}
             />
@@ -815,6 +819,7 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
               onSaved={onSaved}
               onGoToFile={onGoToFile}
               onOpenTrash={onOpenTrash}
+              onDiscardClose={onClose}
               beforeCloseGuardRef={childCloseGuardRef}
               onNotify={onNotify}
             />

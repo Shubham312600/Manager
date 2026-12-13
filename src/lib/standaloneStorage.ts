@@ -55,6 +55,26 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   rootModeEnabled: false,
   confirmBeforeDelete: true,
   maxOfflineCacheMb: 512,
+  cloudSettings: {
+    defaultUploadProvider: 'auto',
+    defaultDownloadBehavior: 'internal_downloads',
+    autoSyncEnabled: false,
+    wifiOnlySync: true,
+    backgroundSyncEnabled: false,
+    maxUploadRateKbps: 0,
+    maxDownloadRateKbps: 0,
+    conflictPolicy: 'keep_both',
+    notificationsEnabled: true,
+    backupDestination: 'local_vault',
+    storageWarningThresholdPercent: 85,
+  },
+  toolboxPreferences: {
+    favorites: [],
+    recentUsage: [],
+    disabledToolIds: [],
+    categoryOrder: ['files', 'apk', 'archive', 'media', 'network', 'security', 'code', 'storage'],
+    recentSearches: [],
+  },
 };
 
 const DEFAULT_FOLDER_VIEW_CONFIG: FolderViewConfig = {

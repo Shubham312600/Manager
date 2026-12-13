@@ -6,6 +6,8 @@ import JSZip from 'jszip';
 import type {
   BackupRecord,
   CloudAccount,
+  CloudQuotaEntry,
+  CloudSearchResult,
   StorageItem,
   StorageProviderId,
   SyncConflictItem,
@@ -13,6 +15,7 @@ import type {
   SyncPair,
 } from '../../src/types/fileManager';
 import {
+  ALLOWED_PREFERENCE_KEYS,
   deleteBackupRecord,
   getAccountCredentials,
   getDb,
@@ -196,6 +199,42 @@ export async function listWebDavDirectory(
   }
 }
 
+const MAX_WEBDAV_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MB safety cap
+
+async function readResponseBufferBounded(res: Response, maxBytes: number): Promise<Buffer> {
+  const cl = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    throw new Error(`Remote file exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+  }
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) {
+      throw new Error(`Remote file exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+    }
+    return Buffer.from(ab);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Remote file exceeds maximum download size (${Math.round(maxBytes / (1024 * 1024))} MB).`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)), total);
+}
+
 export async function downloadWebDavFile(
   account: CloudAccount,
   relPath: string
@@ -214,9 +253,9 @@ export async function downloadWebDavFile(
     if (!res.ok) {
       throw new Error(`WebDAV download failed with HTTP ${res.status} ${res.statusText}`);
     }
-    const arrBuf = await res.arrayBuffer();
+    const buffer = await readResponseBufferBounded(res, MAX_WEBDAV_DOWNLOAD_BYTES);
     return {
-      buffer: Buffer.from(arrBuf),
+      buffer,
       contentType: res.headers.get('content-type') || 'application/octet-stream',
       filename: path.posix.basename(cleanRel),
     };
@@ -336,7 +375,480 @@ export async function deleteWebDavItem(
   }
 }
 
-function parseWebDavMultiStatus(
+/**
+ * Queries real RFC 4331 WebDAV storage quota (quota-used-bytes & quota-available-bytes).
+ * Never fabricates numbers: if a WebDAV server omits quota properties, returns quotaSupported: false.
+ */
+export async function getWebDavQuota(account: CloudAccount): Promise<CloudQuotaEntry> {
+  const fetchedAt = Date.now();
+  if (account.providerId !== 'cloud_webdav' || !account.endpointUrl) {
+    return {
+      providerId: account.providerId,
+      providerName: account.providerName,
+      accountId: account.id,
+      accountLabel: account.displayName,
+      connected: account.status === 'connected',
+      quotaSupported: false,
+      usedBytes: null,
+      totalBytes: null,
+      availableBytes: null,
+      error: 'Provider does not expose a live quota endpoint.',
+      fetchedAt,
+    };
+  }
+
+  const targetUrl = buildWebDavTargetUrl(account, '', true);
+  const headers = buildWebDavAuthHeaders(account, {
+    Depth: '0',
+    'Content-Type': 'application/xml; charset=utf-8',
+  });
+  const body = `<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:quota-used-bytes/>
+    <d:quota-available-bytes/>
+  </d:prop>
+</d:propfind>`;
+
+  try {
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'PROPFIND', headers, body },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 10000 }
+    );
+    if (!res.ok) {
+      return {
+        providerId: 'cloud_webdav',
+        providerName: 'WebDAV',
+        accountId: account.id,
+        accountLabel: account.displayName,
+        connected: false,
+        quotaSupported: false,
+        usedBytes: null,
+        totalBytes: null,
+        availableBytes: null,
+        error: `WebDAV quota check returned HTTP ${res.status} ${res.statusText}`,
+        fetchedAt,
+      };
+    }
+    const xml = await res.text();
+    const usedMatch = /<(?:\w+:)?quota-used-bytes\b[^>]*>(\d+)<\/(?:\w+:)?quota-used-bytes>/i.exec(xml);
+    const availMatch =
+      /<(?:\w+:)?quota-available-bytes\b[^>]*>(-?\d+)<\/(?:\w+:)?quota-available-bytes>/i.exec(xml);
+
+    const usedBytes = usedMatch ? Number(usedMatch[1]) : null;
+    const rawAvail = availMatch ? Number(availMatch[1]) : null;
+    // RFC 4331 / Nextcloud uses negative available values (e.g., -3) to mean unlimited quota
+    const unlimited = rawAvail !== null && rawAvail < 0;
+    const availableBytes = rawAvail !== null && rawAvail >= 0 ? rawAvail : null;
+    const totalBytes =
+      usedBytes !== null && availableBytes !== null ? usedBytes + availableBytes : null;
+    const quotaSupported = usedBytes !== null || availableBytes !== null;
+
+    return {
+      providerId: 'cloud_webdav',
+      providerName: 'WebDAV',
+      accountId: account.id,
+      accountLabel: account.displayName,
+      connected: true,
+      quotaSupported,
+      usedBytes,
+      totalBytes,
+      availableBytes,
+      unlimited,
+      error: quotaSupported ? null : 'Server connected, but does not advertise RFC 4331 storage quota.',
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      providerId: 'cloud_webdav',
+      providerName: 'WebDAV',
+      accountId: account.id,
+      accountLabel: account.displayName,
+      connected: false,
+      quotaSupported: false,
+      usedBytes: null,
+      totalBytes: null,
+      availableBytes: null,
+      error: redactSensitiveForLogs((err as Error).message),
+      fetchedAt,
+    };
+  }
+}
+
+export async function getConnectedWebDavQuotas(): Promise<CloudQuotaEntry[]> {
+  const db = getDb();
+  const accounts = listCloudAccounts(db).filter((a) => a.providerId === 'cloud_webdav');
+  if (accounts.length === 0) return [];
+  const results = await Promise.all(accounts.map((acc) => getWebDavQuota(acc)));
+  return results;
+}
+
+export async function testCloudAccountConnection(accountId: string): Promise<CloudAccount> {
+  const db = getDb();
+  const account = listCloudAccounts(db).find((a) => a.id === accountId);
+  if (!account) throw new Error('Cloud account not found.');
+  if (account.providerId !== 'cloud_webdav') {
+    throw new Error(
+      `Live connection testing is not provisioned for ${account.providerName}. Configure OAuth or native protocol credentials first.`
+    );
+  }
+  let status: CloudAccount['status'] = 'error';
+  let statusDetail = '';
+  try {
+    await listWebDavDirectory(account, '');
+    status = 'connected';
+    statusDetail = `Verified WebDAV connection (${
+      account.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'
+    }${account.allowLocalNetwork ? ', LAN opt-in' : ''})`;
+  } catch (err) {
+    status = 'error';
+    statusDetail = `Connection check failed: ${redactSensitiveForLogs((err as Error).message)}`;
+  }
+  const updated: CloudAccount = { ...account, status, statusDetail, lastSyncedAt: Date.now() };
+  saveCloudAccount(db, updated);
+  return updated;
+}
+
+export async function updateCloudAccountConfig(
+  accountId: string,
+  patch: {
+    displayName?: string;
+    accountIdentity?: string;
+    endpointUrl?: string;
+    username?: string;
+    password?: string;
+    allowLocalNetwork?: boolean;
+  }
+): Promise<CloudAccount> {
+  const db = getDb();
+  const existing = listCloudAccounts(db).find((a) => a.id === accountId);
+  if (!existing) throw new Error('Cloud account not found.');
+
+  const nextEndpoint =
+    patch.endpointUrl !== undefined ? patch.endpointUrl.trim() : existing.endpointUrl || '';
+  const allowLocalNetwork =
+    patch.allowLocalNetwork !== undefined
+      ? Boolean(patch.allowLocalNetwork)
+      : Boolean(existing.allowLocalNetwork);
+
+  if (existing.providerId === 'cloud_webdav') {
+    if (!nextEndpoint || !/^https?:\/\//i.test(nextEndpoint)) {
+      throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
+    }
+    await validateAndResolveOutboundUrl(nextEndpoint, { allowLocalNetwork });
+  }
+
+  const secretPayload =
+    patch.username !== undefined || patch.password !== undefined
+      ? {
+          username: patch.username ?? getAccountCredentials(db, accountId)?.username ?? '',
+          password: patch.password ?? getAccountCredentials(db, accountId)?.password ?? '',
+        }
+      : undefined;
+
+  const updatedBase: CloudAccount = {
+    ...existing,
+    displayName: patch.displayName?.trim() || existing.displayName,
+    accountIdentity: patch.accountIdentity?.trim() || patch.username?.trim() || existing.accountIdentity,
+    endpointUrl: nextEndpoint || existing.endpointUrl,
+    allowLocalNetwork,
+    isEncryptedTransport:
+      existing.providerId === 'cloud_webdav'
+        ? nextEndpoint.toLowerCase().startsWith('https://')
+        : existing.isEncryptedTransport,
+  };
+
+  saveCloudAccount(db, updatedBase, secretPayload);
+
+  if (existing.providerId === 'cloud_webdav') {
+    return testCloudAccountConnection(accountId);
+  }
+  return updatedBase;
+}
+
+export async function searchConnectedWebDavAccounts(options: {
+  query?: string;
+  extension?: string;
+  accountId?: string | null;
+  folder?: string;
+  modifiedAfter?: number | null;
+  maxResults?: number;
+}): Promise<{
+  results: CloudSearchResult[];
+  searchedAccounts: Array<{ accountId: string; displayName: string; providerId: StorageProviderId }>;
+  errors: Array<{ accountId: string; displayName: string; error: string }>;
+}> {
+  const db = getDb();
+  const allWebDav = listCloudAccounts(db).filter(
+    (a) =>
+      a.providerId === 'cloud_webdav' &&
+      a.status === 'connected' &&
+      (!options.accountId || a.id === options.accountId)
+  );
+  const qLower = (options.query || '').trim().toLowerCase();
+  const extClean = (options.extension || '').trim().replace(/^\./, '').toLowerCase();
+  const startFolder = normalizeRelPath(options.folder || '');
+  const maxResults = Math.min(200, Math.max(1, options.maxResults ?? 100));
+
+  const results: CloudSearchResult[] = [];
+  const searchedAccounts: Array<{
+    accountId: string;
+    displayName: string;
+    providerId: StorageProviderId;
+  }> = [];
+  const errors: Array<{ accountId: string; displayName: string; error: string }> = [];
+
+  for (const acc of allWebDav) {
+    searchedAccounts.push({
+      accountId: acc.id,
+      displayName: acc.displayName,
+      providerId: acc.providerId,
+    });
+    const queue: Array<{ rel: string; depth: number }> = [{ rel: startFolder, depth: 0 }];
+    let visited = 0;
+
+    try {
+      while (queue.length > 0 && visited < 300 && results.length < maxResults) {
+        const current = queue.shift()!;
+        const items = await listWebDavDirectory(acc, current.rel);
+        for (const item of items) {
+          visited++;
+          if (item.isDirectory && current.depth < 3) {
+            queue.push({ rel: item.path, depth: current.depth + 1 });
+          }
+
+          const nameMatches = !qLower || item.name.toLowerCase().includes(qLower) || item.path.toLowerCase().includes(qLower);
+          const extMatches = !extClean || (!item.isDirectory && item.extension.toLowerCase() === extClean);
+          const dateMatches =
+            !options.modifiedAfter || item.modifiedAt >= options.modifiedAfter;
+
+          if (nameMatches && extMatches && dateMatches) {
+            results.push({
+              id: item.id,
+              name: item.name,
+              path: item.path,
+              parentPath: item.parentId,
+              providerId: 'cloud_webdav',
+              providerName: 'WebDAV',
+              accountId: acc.id,
+              accountLabel: acc.displayName,
+              isDirectory: item.isDirectory,
+              size: item.size,
+              modifiedAt: item.modifiedAt,
+              extension: item.extension,
+              mimeType: item.mimeType,
+            });
+            if (results.length >= maxResults) break;
+          }
+        }
+      }
+    } catch (err) {
+      errors.push({
+        accountId: acc.id,
+        displayName: acc.displayName,
+        error: redactSensitiveForLogs((err as Error).message),
+      });
+    }
+  }
+
+  return { results, searchedAccounts, errors };
+}
+
+export async function transferCloudFiles(
+  payload: {
+    action: 'copy' | 'move';
+    sourceProviderId: StorageProviderId;
+    sourceAccountId: string | null;
+    sourcePaths: string[];
+    destProviderId: StorageProviderId;
+    destAccountId: string | null;
+    destDir: string;
+    conflictPolicy?: 'rename' | 'overwrite' | 'skip';
+  },
+  signal?: AbortSignal
+): Promise<{
+  operationId: string;
+  transferred: Array<{ sourcePath: string; destPath: string; bytes: number }>;
+  skipped: string[];
+  failed: Array<{ sourcePath: string; error: string }>;
+  totalBytes: number;
+}> {
+  const db = getDb();
+  const accounts = listCloudAccounts(db);
+  const conflictPolicy = payload.conflictPolicy || 'rename';
+  const destDir = normalizeRelPath(payload.destDir || '');
+  const operationId = crypto.randomUUID();
+  const startedAt = Date.now();
+
+  const resolveWebDav = (accountId: string | null, role: string): CloudAccount => {
+    const acc = accounts.find(
+      (a) => a.providerId === 'cloud_webdav' && a.id === accountId && a.status === 'connected'
+    );
+    if (!acc) {
+      throw new Error(`${role} WebDAV account is not connected.`);
+    }
+    return acc;
+  };
+
+  if (
+    payload.sourceProviderId !== 'local_internal' &&
+    payload.sourceProviderId !== 'cloud_webdav'
+  ) {
+    throw new Error(`Unsupported transfer source provider: ${payload.sourceProviderId}`);
+  }
+  if (
+    payload.destProviderId !== 'local_internal' &&
+    payload.destProviderId !== 'cloud_webdav'
+  ) {
+    throw new Error(`Unsupported transfer destination provider: ${payload.destProviderId}`);
+  }
+
+  const srcWebDav =
+    payload.sourceProviderId === 'cloud_webdav'
+      ? resolveWebDav(payload.sourceAccountId, 'Source')
+      : null;
+  const dstWebDav =
+    payload.destProviderId === 'cloud_webdav'
+      ? resolveWebDav(payload.destAccountId, 'Destination')
+      : null;
+
+  const transferred: Array<{ sourcePath: string; destPath: string; bytes: number }> = [];
+  const skipped: string[] = [];
+  const failed: Array<{ sourcePath: string; error: string }> = [];
+  let totalBytes = 0;
+
+  // Fetch existing destination entries once for conflict resolution
+  const existingDestNames = new Set<string>();
+  if (dstWebDav) {
+    const entries = await listWebDavDirectory(dstWebDav, destDir).catch(() => []);
+    for (const e of entries) existingDestNames.add(e.name.toLowerCase());
+  } else {
+    const localDestDir = resolveSafeSubpath(INTERNAL_ROOT, destDir);
+    await fsp.mkdir(localDestDir, { recursive: true });
+    const entries = await fsp.readdir(localDestDir).catch(() => []);
+    for (const e of entries) existingDestNames.add(e.toLowerCase());
+  }
+
+  const pickTargetName = (originalName: string): string | null => {
+    if (!existingDestNames.has(originalName.toLowerCase())) return originalName;
+    if (conflictPolicy === 'skip') return null;
+    if (conflictPolicy === 'overwrite') return originalName;
+    const ext = path.posix.extname(originalName);
+    const stem = ext ? originalName.slice(0, -ext.length) : originalName;
+    let idx = 1;
+    let candidate = `${stem} (${idx})${ext}`;
+    while (existingDestNames.has(candidate.toLowerCase())) {
+      idx++;
+      candidate = `${stem} (${idx})${ext}`;
+    }
+    return candidate;
+  };
+
+  for (const rawSrc of payload.sourcePaths) {
+    if (signal?.aborted) {
+      throw new Error('Transfer cancelled by user.');
+    }
+    const cleanSrc = normalizeRelPath(rawSrc);
+    if (!cleanSrc) continue;
+    try {
+      let data: Buffer;
+      let fileName: string;
+      let contentType = 'application/octet-stream';
+
+      if (srcWebDav) {
+        const dl = await downloadWebDavFile(srcWebDav, cleanSrc);
+        data = dl.buffer;
+        fileName = dl.filename;
+        contentType = dl.contentType;
+      } else {
+        const fullSrc = resolveSafeSubpath(INTERNAL_ROOT, cleanSrc);
+        const st = await fsp.stat(fullSrc);
+        if (st.isDirectory()) {
+          throw new Error('Select individual files for cloud transfer.');
+        }
+        data = await fsp.readFile(fullSrc);
+        fileName = path.basename(fullSrc);
+      }
+
+      const targetName = pickTargetName(fileName);
+      if (!targetName) {
+        skipped.push(cleanSrc);
+        continue;
+      }
+
+      let destRel: string;
+      if (dstWebDav) {
+        destRel = await uploadWebDavFile(dstWebDav, destDir, targetName, data, contentType);
+      } else {
+        destRel = destDir ? `${destDir}/${targetName}` : targetName;
+        const fullDest = resolveSafeSubpath(INTERNAL_ROOT, destRel);
+        await fsp.mkdir(path.dirname(fullDest), { recursive: true });
+        await fsp.writeFile(fullDest, data);
+      }
+      existingDestNames.add(targetName.toLowerCase());
+
+      if (payload.action === 'move') {
+        const isSameLocation =
+          payload.sourceProviderId === payload.destProviderId &&
+          (payload.sourceAccountId ?? null) === (payload.destAccountId ?? null) &&
+          destRel === cleanSrc;
+        if (!isSameLocation) {
+          if (srcWebDav) {
+            await deleteWebDavItem(srcWebDav, cleanSrc);
+          } else {
+            const fullSrc = resolveSafeSubpath(INTERNAL_ROOT, cleanSrc);
+            await fsp.unlink(fullSrc);
+          }
+        }
+      }
+
+      transferred.push({ sourcePath: cleanSrc, destPath: destRel, bytes: data.length });
+      totalBytes += data.length;
+    } catch (err) {
+      failed.push({
+        sourcePath: cleanSrc,
+        error: redactSensitiveForLogs((err as Error).message),
+      });
+    }
+  }
+
+  recordOperation(db, {
+    id: operationId,
+    type: payload.action === 'move' ? 'move' : 'copy',
+    title: `${payload.action === 'move' ? 'Moved' : 'Transferred'} ${transferred.length} file(s) (${payload.sourceProviderId} → ${payload.destProviderId})`,
+    sourcePath: payload.sourcePaths[0] || '/',
+    destinationPath: destDir || '/',
+    status: failed.length > 0 && transferred.length === 0 ? 'failed' : 'completed',
+    progress: 100,
+    totalBytes,
+    processedBytes: totalBytes,
+    errorMessage: failed.length > 0 ? failed.map((f) => `${f.sourcePath}: ${f.error}`).join('; ') : null,
+    createdAt: startedAt,
+    completedAt: Date.now(),
+  });
+
+  return { operationId, transferred, skipped, failed, totalBytes };
+}
+
+function unescapeXmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&#(\d+);/g, (m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export function parseWebDavMultiStatus(
   xml: string,
   baseUrl: string,
   parentRel: string,
@@ -351,7 +863,13 @@ function parseWebDavMultiStatus(
     const block = match[1];
     const hrefMatch = /<(?:\w+:)?href\b[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i.exec(block);
     if (!hrefMatch) continue;
-    let href = decodeURIComponent(hrefMatch[1].trim());
+    const rawHref = unescapeXmlEntities(hrefMatch[1].trim());
+    let href = rawHref;
+    try {
+      href = decodeURIComponent(rawHref);
+    } catch {
+      href = rawHref;
+    }
     try {
       if (href.startsWith('http://') || href.startsWith('https://')) {
         href = new URL(href).pathname;
@@ -476,7 +994,7 @@ export async function configureCloudAccount(input: {
   const account: CloudAccount = {
     id,
     providerId: input.providerId,
-    providerName: catalogItem?.name ?? 'Dev Sandbox',
+    providerName: catalogItem?.name ?? 'Cloud Provider',
     displayName: input.displayName.trim() || catalogItem?.name || 'Cloud Account',
     accountIdentity: input.accountIdentity.trim() || input.username || 'Not authorized',
     endpointUrl: input.endpointUrl?.trim() || null,
@@ -520,13 +1038,11 @@ export async function runSyncPair(pairId: string): Promise<{
 
   const startedAt = Date.now();
   const localDir = resolveSafeSubpath(INTERNAL_ROOT, normalizeRelPath(pair.localPath));
-  const remoteRoot = getRootDirForProvider(pair.remoteProviderId, pair.remoteAccountId);
-  const remoteDir = resolveSafeSubpath(remoteRoot, normalizeRelPath(pair.remotePath));
-
   await fsp.mkdir(localDir, { recursive: true });
-  await fsp.mkdir(remoteDir, { recursive: true });
 
-  async function indexFiles(baseDir: string): Promise<Map<string, { full: string; size: number; mtime: number; sha256: string }>> {
+  async function indexLocalFiles(
+    baseDir: string
+  ): Promise<Map<string, { full: string; size: number; mtime: number; sha256: string }>> {
     const map = new Map<string, { full: string; size: number; mtime: number; sha256: string }>();
     async function walk(cur: string, rel: string) {
       const entries = await fsp.readdir(cur, { withFileTypes: true }).catch(() => []);
@@ -546,61 +1062,142 @@ export async function runSyncPair(pairId: string): Promise<{
     return map;
   }
 
-  const [localMap, remoteMap] = await Promise.all([indexFiles(localDir), indexFiles(remoteDir)]);
-  const allKeys = new Set([...localMap.keys(), ...remoteMap.keys()]);
-
   let uploadedCount = 0;
   let downloadedCount = 0;
   const conflicts: SyncConflictItem[] = [];
 
-  for (const rel of allKeys) {
-    const loc = localMap.get(rel);
-    const rem = remoteMap.get(rel);
-
-    if (loc && !rem) {
-      if (pair.direction === 'upload' || pair.direction === 'two_way') {
-        const dst = resolveSafeSubpath(remoteDir, rel);
-        await fsp.mkdir(path.dirname(dst), { recursive: true });
-        await fsp.copyFile(loc.full, dst);
-        uploadedCount++;
+  if (pair.remoteProviderId === 'cloud_webdav') {
+    // Real live WebDAV sync (SHA-256 content hash comparison)
+    const remoteBaseRel = normalizeRelPath(pair.remotePath || '');
+    const localMap = await indexLocalFiles(localDir);
+    const remoteEntries = await listWebDavDirectory(account, remoteBaseRel);
+    const remoteFiles = new Map<string, StorageItem>();
+    for (const item of remoteEntries) {
+      if (!item.isDirectory) {
+        const relName = remoteBaseRel && item.path.startsWith(`${remoteBaseRel}/`)
+          ? item.path.slice(remoteBaseRel.length + 1)
+          : item.name;
+        remoteFiles.set(relName, item);
       }
-      continue;
     }
 
-    if (!loc && rem) {
-      if (pair.direction === 'download' || pair.direction === 'two_way') {
-        const dst = resolveSafeSubpath(localDir, rel);
-        await fsp.mkdir(path.dirname(dst), { recursive: true });
-        await fsp.copyFile(rem.full, dst);
-        downloadedCount++;
-      }
-      continue;
-    }
+    const allKeys = new Set([...localMap.keys(), ...remoteFiles.keys()]);
+    for (const rel of allKeys) {
+      // Only handle direct children in WebDAV root/target folder for predictable flat sync
+      if (rel.includes('/')) continue;
+      const loc = localMap.get(rel);
+      const rem = remoteFiles.get(rel);
 
-    if (loc && rem && loc.sha256 !== rem.sha256) {
-      // Content differs — apply configured conflict policy
-      if (pair.conflictPolicy === 'keep_local') {
-        await fsp.copyFile(loc.full, rem.full);
-        uploadedCount++;
-      } else if (pair.conflictPolicy === 'keep_remote') {
-        await fsp.copyFile(rem.full, loc.full);
-        downloadedCount++;
-      } else if (pair.conflictPolicy === 'keep_both') {
-        const ext = path.extname(rel);
-        const stem = ext ? rel.slice(0, -ext.length) : rel;
-        const conflictCopy = `${stem}_remote_conflict_${Date.now()}${ext}`;
-        const dst = resolveSafeSubpath(localDir, conflictCopy);
-        await fsp.copyFile(rem.full, dst);
-        downloadedCount++;
-      } else {
-        conflicts.push({
-          relativePath: rel,
-          localSize: loc.size,
-          localModifiedAt: loc.mtime,
-          remoteSize: rem.size,
-          remoteModifiedAt: rem.mtime,
-          reason: 'SHA-256 content hash differs between local and remote copies.',
-        });
+      if (loc && !rem) {
+        if (pair.direction === 'upload' || pair.direction === 'two_way') {
+          const buf = await fsp.readFile(loc.full);
+          await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+          uploadedCount++;
+        }
+        continue;
+      }
+
+      if (!loc && rem) {
+        if (pair.direction === 'download' || pair.direction === 'two_way') {
+          const dl = await downloadWebDavFile(account, rem.path);
+          const dst = resolveSafeSubpath(localDir, rel);
+          await fsp.mkdir(path.dirname(dst), { recursive: true });
+          await fsp.writeFile(dst, dl.buffer);
+          downloadedCount++;
+        }
+        continue;
+      }
+
+      if (loc && rem) {
+        const dl = await downloadWebDavFile(account, rem.path);
+        const remHash = crypto.createHash('sha256').update(dl.buffer).digest('hex');
+        if (loc.sha256 !== remHash) {
+          if (pair.conflictPolicy === 'keep_local') {
+            const buf = await fsp.readFile(loc.full);
+            await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+            uploadedCount++;
+          } else if (pair.conflictPolicy === 'keep_remote') {
+            await fsp.writeFile(loc.full, dl.buffer);
+            downloadedCount++;
+          } else if (pair.conflictPolicy === 'keep_both') {
+            const ext = path.extname(rel);
+            const stem = ext ? rel.slice(0, -ext.length) : rel;
+            const conflictCopy = `${stem}_remote_conflict_${Date.now()}${ext}`;
+            const dst = resolveSafeSubpath(localDir, conflictCopy);
+            await fsp.writeFile(dst, dl.buffer);
+            downloadedCount++;
+          } else {
+            conflicts.push({
+              relativePath: rel,
+              localSize: loc.size,
+              localModifiedAt: loc.mtime,
+              remoteSize: dl.buffer.length,
+              remoteModifiedAt: rem.modifiedAt,
+              reason: 'SHA-256 content hash differs between local and WebDAV copies.',
+            });
+          }
+        }
+      }
+    }
+  } else {
+    const remoteRoot = getRootDirForProvider(pair.remoteProviderId, pair.remoteAccountId);
+    const remoteDir = resolveSafeSubpath(remoteRoot, normalizeRelPath(pair.remotePath));
+    await fsp.mkdir(remoteDir, { recursive: true });
+
+    const [localMap, remoteMap] = await Promise.all([
+      indexLocalFiles(localDir),
+      indexLocalFiles(remoteDir),
+    ]);
+    const allKeys = new Set([...localMap.keys(), ...remoteMap.keys()]);
+
+    for (const rel of allKeys) {
+      const loc = localMap.get(rel);
+      const rem = remoteMap.get(rel);
+
+      if (loc && !rem) {
+        if (pair.direction === 'upload' || pair.direction === 'two_way') {
+          const dst = resolveSafeSubpath(remoteDir, rel);
+          await fsp.mkdir(path.dirname(dst), { recursive: true });
+          await fsp.copyFile(loc.full, dst);
+          uploadedCount++;
+        }
+        continue;
+      }
+
+      if (!loc && rem) {
+        if (pair.direction === 'download' || pair.direction === 'two_way') {
+          const dst = resolveSafeSubpath(localDir, rel);
+          await fsp.mkdir(path.dirname(dst), { recursive: true });
+          await fsp.copyFile(rem.full, dst);
+          downloadedCount++;
+        }
+        continue;
+      }
+
+      if (loc && rem && loc.sha256 !== rem.sha256) {
+        if (pair.conflictPolicy === 'keep_local') {
+          await fsp.copyFile(loc.full, rem.full);
+          uploadedCount++;
+        } else if (pair.conflictPolicy === 'keep_remote') {
+          await fsp.copyFile(rem.full, loc.full);
+          downloadedCount++;
+        } else if (pair.conflictPolicy === 'keep_both') {
+          const ext = path.extname(rel);
+          const stem = ext ? rel.slice(0, -ext.length) : rel;
+          const conflictCopy = `${stem}_remote_conflict_${Date.now()}${ext}`;
+          const dst = resolveSafeSubpath(localDir, conflictCopy);
+          await fsp.copyFile(rem.full, dst);
+          downloadedCount++;
+        } else {
+          conflicts.push({
+            relativePath: rel,
+            localSize: loc.size,
+            localModifiedAt: loc.mtime,
+            remoteSize: rem.size,
+            remoteModifiedAt: rem.mtime,
+            reason: 'SHA-256 content hash differs between local and remote copies.',
+          });
+        }
       }
     }
   }
@@ -707,7 +1304,8 @@ export async function createVersionedBackup(options: {
   const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   const archiveSha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const filename = `zmanager_backup_${stamp}.zip`;
+  const uniqueSuffix = crypto.randomBytes(3).toString('hex');
+  const filename = `zmanager_backup_${stamp}_${uniqueSuffix}.zip`;
   const fullPath = path.join(BACKUPS_DIR, filename);
   await fsp.writeFile(fullPath, zipBuf);
 
@@ -778,131 +1376,145 @@ export async function verifyAndRestoreBackup(backupId: string): Promise<{
   const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
   const actuallyRestored: string[] = [];
 
-  if (Array.isArray(payload.appAssociations)) {
-    for (const assoc of payload.appAssociations as Array<Record<string, unknown>>) {
-      upsertAppAssociation(db, {
-        fileTypeKey: String(assoc.fileTypeKey),
-        extension: String(assoc.extension),
-        mimeType: String(assoc.mimeType),
-        handlerId: assoc.handlerId ? String(assoc.handlerId) : null,
-        handlerLabel: assoc.handlerLabel ? String(assoc.handlerLabel) : null,
-        mode: assoc.mode as 'always' | 'ask_every_time' | 'built_in',
-      });
-    }
-    actuallyRestored.push('app_associations');
-  }
-
-  if (Array.isArray(payload.preferences)) {
-    const stmt = db.prepare(
-      'INSERT INTO user_preferences(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-    );
-    for (const p of payload.preferences as Array<{ key: string; value: string }>) {
-      stmt.run(p.key, p.value);
-    }
-    actuallyRestored.push('settings');
-  }
-
-  if (Array.isArray(payload.bookmarks) || Array.isArray(payload.favorites)) {
-    if (Array.isArray(payload.bookmarks)) {
-      const bmStmt = db.prepare(
-        `INSERT OR REPLACE INTO bookmarks (id, label, storage_provider_id, account_id, target_path, order_index, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const b of payload.bookmarks as Array<Record<string, unknown>>) {
-        bmStmt.run(
-          String(b.id),
-          String(b.label),
-          String(b.storageProviderId),
-          b.accountId ? String(b.accountId) : null,
-          String(b.targetPath),
-          Number(b.orderIndex ?? 0),
-          Number(b.createdAt ?? Date.now())
-        );
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (Array.isArray(payload.appAssociations)) {
+      const validModes = new Set(['always', 'ask_every_time', 'built_in']);
+      for (const assoc of payload.appAssociations as Array<Record<string, unknown>>) {
+        const key = typeof assoc.fileTypeKey === 'string' ? assoc.fileTypeKey.trim() : '';
+        const mode = typeof assoc.mode === 'string' && validModes.has(assoc.mode) ? assoc.mode : 'ask_every_time';
+        if (!key) continue;
+        upsertAppAssociation(db, {
+          fileTypeKey: key,
+          extension: String(assoc.extension || ''),
+          mimeType: String(assoc.mimeType || 'application/octet-stream'),
+          handlerId: assoc.handlerId ? String(assoc.handlerId) : null,
+          handlerLabel: assoc.handlerLabel ? String(assoc.handlerLabel) : null,
+          mode: mode as 'always' | 'ask_every_time' | 'built_in',
+        });
       }
+      actuallyRestored.push('app_associations');
     }
-    if (Array.isArray(payload.favorites)) {
-      const favStmt = db.prepare(
-        `INSERT OR REPLACE INTO favorites (id, storage_provider_id, account_id, item_path, item_name, is_directory, mime_type, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const f of payload.favorites as Array<Record<string, unknown>>) {
-        favStmt.run(
-          String(f.id),
-          String(f.storageProviderId),
-          f.accountId ? String(f.accountId) : null,
-          String(f.itemPath),
-          String(f.itemName),
-          f.isDirectory ? 1 : 0,
-          String(f.mimeType ?? 'application/octet-stream'),
-          Number(f.createdAt ?? Date.now())
-        );
-      }
-    }
-    actuallyRestored.push('bookmarks_favorites');
-  }
 
-  if (Array.isArray(payload.manualOrder) || Array.isArray(payload.customGroups)) {
-    if (Array.isArray(payload.customGroups)) {
-      const grpStmt = db.prepare(
-        `INSERT OR REPLACE INTO custom_groups (id, storage_provider_id, account_id, parent_folder_id, name, color, order_index, collapsed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    if (Array.isArray(payload.preferences)) {
+      const stmt = db.prepare(
+        'INSERT INTO user_preferences(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
       );
-      for (const g of payload.customGroups as Array<Record<string, unknown>>) {
-        grpStmt.run(
-          String(g.id),
-          String(g.storage_provider_id ?? g.storageProviderId),
-          String(g.account_id ?? g.accountId ?? ''),
-          String(g.parent_folder_id ?? g.parentFolderId ?? ''),
-          String(g.name),
-          String(g.color ?? '#3b82f6'),
-          Number(g.order_index ?? g.orderIndex ?? 0),
-          g.collapsed ? 1 : 0,
-          Number(g.created_at ?? g.createdAt ?? Date.now()),
-          Number(g.updated_at ?? g.updatedAt ?? Date.now())
-        );
+      for (const p of payload.preferences as Array<{ key?: unknown; value?: unknown }>) {
+        if (typeof p?.key === 'string' && ALLOWED_PREFERENCE_KEYS.has(p.key) && typeof p.value === 'string') {
+          stmt.run(p.key, p.value);
+        }
       }
+      actuallyRestored.push('settings');
     }
-    if (Array.isArray(payload.manualOrder)) {
-      const moStmt = db.prepare(
-        `INSERT OR REPLACE INTO manual_order (id, storage_provider_id, account_id, parent_folder_id, child_item_id, order_index, group_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const m of payload.manualOrder as Array<Record<string, unknown>>) {
-        moStmt.run(
-          String(m.id),
-          String(m.storage_provider_id ?? m.storageProviderId),
-          String(m.account_id ?? m.accountId ?? ''),
-          String(m.parent_folder_id ?? m.parentFolderId ?? ''),
-          String(m.child_item_id ?? m.childItemId),
-          Number(m.order_index ?? m.orderIndex ?? 0),
-          m.group_id ? String(m.group_id) : m.groupId ? String(m.groupId) : null,
-          Number(m.created_at ?? m.createdAt ?? Date.now()),
-          Number(m.updated_at ?? m.updatedAt ?? Date.now())
-        );
-      }
-    }
-    actuallyRestored.push('manual_order');
-  }
 
-  if (Array.isArray(payload.syncPairs)) {
-    for (const sp of payload.syncPairs as Array<Record<string, unknown>>) {
-      saveSyncPair(db, {
-        id: String(sp.id),
-        name: String(sp.name),
-        localPath: String(sp.localPath),
-        remoteProviderId: sp.remoteProviderId as StorageProviderId,
-        remoteAccountId: String(sp.remoteAccountId),
-        remotePath: String(sp.remotePath),
-        direction: sp.direction as SyncPair['direction'],
-        conflictPolicy: sp.conflictPolicy as SyncPair['conflictPolicy'],
-        scheduleMinutes: Number(sp.scheduleMinutes ?? 0),
-        paused: Boolean(sp.paused),
-        lastRunAt: sp.lastRunAt ? Number(sp.lastRunAt) : null,
-        lastStatus: sp.lastStatus ? String(sp.lastStatus) : null,
-        createdAt: Number(sp.createdAt ?? Date.now()),
-      });
+    if (Array.isArray(payload.bookmarks) || Array.isArray(payload.favorites)) {
+      if (Array.isArray(payload.bookmarks)) {
+        const bmStmt = db.prepare(
+          `INSERT OR REPLACE INTO bookmarks (id, label, storage_provider_id, account_id, target_path, order_index, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const b of payload.bookmarks as Array<Record<string, unknown>>) {
+          bmStmt.run(
+            String(b.id),
+            String(b.label),
+            String(b.storageProviderId),
+            b.accountId ? String(b.accountId) : null,
+            String(b.targetPath),
+            Number(b.orderIndex ?? 0),
+            Number(b.createdAt ?? Date.now())
+          );
+        }
+      }
+      if (Array.isArray(payload.favorites)) {
+        const favStmt = db.prepare(
+          `INSERT OR REPLACE INTO favorites (id, storage_provider_id, account_id, item_path, item_name, is_directory, mime_type, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const f of payload.favorites as Array<Record<string, unknown>>) {
+          favStmt.run(
+            String(f.id),
+            String(f.storageProviderId),
+            f.accountId ? String(f.accountId) : null,
+            String(f.itemPath),
+            String(f.itemName),
+            f.isDirectory ? 1 : 0,
+            String(f.mimeType ?? 'application/octet-stream'),
+            Number(f.createdAt ?? Date.now())
+          );
+        }
+      }
+      actuallyRestored.push('bookmarks_favorites');
     }
-    actuallyRestored.push('sync_config');
+
+    if (Array.isArray(payload.manualOrder) || Array.isArray(payload.customGroups)) {
+      if (Array.isArray(payload.customGroups)) {
+        const grpStmt = db.prepare(
+          `INSERT OR REPLACE INTO custom_groups (id, storage_provider_id, account_id, parent_folder_id, name, color, order_index, collapsed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const g of payload.customGroups as Array<Record<string, unknown>>) {
+          grpStmt.run(
+            String(g.id),
+            String(g.storage_provider_id ?? g.storageProviderId),
+            String(g.account_id ?? g.accountId ?? ''),
+            String(g.parent_folder_id ?? g.parentFolderId ?? ''),
+            String(g.name),
+            String(g.color ?? '#3b82f6'),
+            Number(g.order_index ?? g.orderIndex ?? 0),
+            g.collapsed ? 1 : 0,
+            Number(g.created_at ?? g.createdAt ?? Date.now()),
+            Number(g.updated_at ?? g.updatedAt ?? Date.now())
+          );
+        }
+      }
+      if (Array.isArray(payload.manualOrder)) {
+        const moStmt = db.prepare(
+          `INSERT OR REPLACE INTO manual_order (id, storage_provider_id, account_id, parent_folder_id, child_item_id, order_index, group_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const m of payload.manualOrder as Array<Record<string, unknown>>) {
+          moStmt.run(
+            String(m.id),
+            String(m.storage_provider_id ?? m.storageProviderId),
+            String(m.account_id ?? m.accountId ?? ''),
+            String(m.parent_folder_id ?? m.parentFolderId ?? ''),
+            String(m.child_item_id ?? m.childItemId),
+            Number(m.order_index ?? m.orderIndex ?? 0),
+            m.group_id ? String(m.group_id) : m.groupId ? String(m.groupId) : null,
+            Number(m.created_at ?? m.createdAt ?? Date.now()),
+            Number(m.updated_at ?? m.updatedAt ?? Date.now())
+          );
+        }
+      }
+      actuallyRestored.push('manual_order');
+    }
+
+    if (Array.isArray(payload.syncPairs)) {
+      for (const sp of payload.syncPairs as Array<Record<string, unknown>>) {
+        saveSyncPair(db, {
+          id: String(sp.id),
+          name: String(sp.name),
+          localPath: String(sp.localPath),
+          remoteProviderId: sp.remoteProviderId as StorageProviderId,
+          remoteAccountId: String(sp.remoteAccountId),
+          remotePath: String(sp.remotePath),
+          direction: sp.direction as SyncPair['direction'],
+          conflictPolicy: sp.conflictPolicy as SyncPair['conflictPolicy'],
+          scheduleMinutes: Number(sp.scheduleMinutes ?? 0),
+          paused: Boolean(sp.paused),
+          lastRunAt: sp.lastRunAt ? Number(sp.lastRunAt) : null,
+          lastStatus: sp.lastStatus ? String(sp.lastStatus) : null,
+          createdAt: Number(sp.createdAt ?? Date.now()),
+        });
+      }
+      actuallyRestored.push('sync_config');
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 
   return {

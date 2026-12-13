@@ -1,4 +1,5 @@
 import dns from 'node:dns';
+import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -39,6 +40,31 @@ export function resolveSafeSubpath(rootDir: string, relPath: string): string {
   }
 
   return resolvedTarget;
+}
+
+/**
+ * Verifies that an existing file/directory path does not escape `rootDir` via symlinks.
+ * Rejects direct symbolic links by default and confirms `fs.realpath` stays inside `rootDir`.
+ */
+export async function assertRealPathWithinRoot(
+  rootDir: string,
+  targetFull: string,
+  options: { rejectSymlink?: boolean } = {}
+): Promise<string> {
+  const rejectSymlink = options.rejectSymlink ?? true;
+  const lst = await fsp.lstat(targetFull);
+  if (rejectSymlink && lst.isSymbolicLink()) {
+    throw new Error('Symbolic links are blocked for security.');
+  }
+  const [realRoot, realTarget] = await Promise.all([
+    fsp.realpath(path.resolve(rootDir)),
+    fsp.realpath(targetFull),
+  ]);
+  const rel = path.relative(realRoot, realTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Path escape via symbolic link blocked.');
+  }
+  return realTarget;
 }
 
 /**
@@ -136,8 +162,8 @@ export function validateSingleName(name: string): string {
   if (!trimmed || trimmed === '.' || trimmed === '..') {
     throw new Error('Name cannot be empty or reserved ("." or "..").');
   }
-  if (/[/\\:\0]/.test(trimmed)) {
-    throw new Error('Name cannot contain slashes, colons, or null characters.');
+  if (/[/\\:\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('Name cannot contain slashes, colons, or control characters.');
   }
   if (trimmed.length > 255) {
     throw new Error('Name exceeds maximum length of 255 characters.');
@@ -357,10 +383,13 @@ export async function safeOutboundFetch(
 
   let currentUrl = urlStr;
   let currentHeaders = new Headers(init.headers);
-  const initialOrigin = new URL(urlStr).origin;
+  let initialOrigin: string | null = null;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const { url } = await validateAndResolveOutboundUrl(currentUrl, policy);
+    if (initialOrigin === null) {
+      initialOrigin = url.origin;
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

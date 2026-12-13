@@ -198,6 +198,14 @@ export const App: React.FC = () => {
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => {
+      const dropped = prev.filter((t) => t.message === message);
+      for (const old of dropped) {
+        const oldTimer = toastTimersRef.current.get(old.id);
+        if (oldTimer !== undefined) {
+          window.clearTimeout(oldTimer);
+          toastTimersRef.current.delete(old.id);
+        }
+      }
       const filtered = prev.filter((t) => t.message !== message);
       return [...filtered.slice(-2), { id, message, tone }];
     });
@@ -273,14 +281,21 @@ export const App: React.FC = () => {
     };
   }, [notify, refreshOverview]);
 
-  // Apply light/dark class on <html> and sync native Android StatusBar
+  // Apply light/dark class on <html>, listen to OS theme changes in system mode, and sync native Android StatusBar
   useEffect(() => {
-    const isDark =
-      preferences.theme === 'dark' ||
-      (preferences.theme === 'system' &&
-        window.matchMedia?.('(prefers-color-scheme: dark)').matches);
-    document.documentElement.classList.toggle('dark', isDark);
-    void syncNativeStatusBar(isDark);
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const isDark =
+        preferences.theme === 'dark' || (preferences.theme === 'system' && Boolean(mq?.matches));
+      document.documentElement.classList.toggle('dark', isDark);
+      void syncNativeStatusBar(isDark);
+    };
+    applyTheme();
+    if (preferences.theme === 'system' && mq) {
+      mq.addEventListener?.('change', applyTheme);
+      return () => mq.removeEventListener?.('change', applyTheme);
+    }
+    return undefined;
   }, [preferences.theme]);
 
   // Handle native Android hardware Back button
@@ -340,13 +355,17 @@ export const App: React.FC = () => {
   ]);
 
   const handleUpdatePreferences = async (patch: Partial<UserPreferences>) => {
-    const res = await api.updatePreferences(patch);
-    setPreferences((prev) => ({
-      ...DEFAULT_PREFS,
-      ...(prev || DEFAULT_PREFS),
-      ...(res?.preferences || patch),
-    }));
-    notify('Preferences saved', 'info');
+    try {
+      const res = await api.updatePreferences(patch);
+      setPreferences((prev) => ({
+        ...DEFAULT_PREFS,
+        ...(prev || DEFAULT_PREFS),
+        ...(res?.preferences || patch),
+      }));
+      notify('Preferences saved', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to save preferences', 'error');
+    }
   };
 
   /* ==================== Centralized File-Opening Coordinator (Spec §46.7) ==================== */
@@ -414,6 +433,9 @@ export const App: React.FC = () => {
               a.target = '_blank';
               a.rel = 'noopener noreferrer';
               a.click();
+              if (media.revokeOnCleanup) {
+                window.setTimeout(() => URL.revokeObjectURL(media.url), 60_000);
+              }
               notify(`Opened "${item.name}" in browser viewer`, 'info');
             } catch (err) {
               notify(err instanceof Error ? err.message : 'Unable to open file.', 'error');
@@ -557,11 +579,15 @@ export const App: React.FC = () => {
     labelOrPath?: string
   ) => {
     const acct = overview?.cloudAccounts.find((a) => a.id === accountId);
+    const derivedPath =
+      labelOrPath && acct && labelOrPath !== acct.displayName
+        ? labelOrPath.replace(/^\/+/, '')
+        : '';
     setBrowserTarget({
       providerId,
       accountId,
       label: acct?.displayName || labelOrPath || 'Cloud Storage',
-      path: '',
+      path: derivedPath,
       categoryFilter: '',
     });
     setSection('internal');
@@ -633,7 +659,7 @@ export const App: React.FC = () => {
         >
           <img
             src="/zmanager-icon-192.png"
-            alt="ZManager"
+            alt=""
             className="w-9 h-9 rounded-xl object-cover shadow-md shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
           />
           <div className="min-w-0">
@@ -744,8 +770,12 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={async () => {
-                await signOutUser();
-                notify('Signed out of account', 'info');
+                try {
+                  await signOutUser();
+                  notify('Signed out of account', 'info');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Sign out failed', 'error');
+                }
               }}
               aria-label="Sign out of account"
               title="Sign out"
@@ -768,9 +798,13 @@ export const App: React.FC = () => {
               compact
               loading={isLoggingIn}
               onClick={async () => {
-                const res = await signInWithGoogle();
-                if (res) {
-                  notify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                try {
+                  const res = await signInWithGoogle();
+                  if (res) {
+                    notify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                  }
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Google sign-in failed', 'error');
                 }
               }}
               className="w-full"
@@ -810,10 +844,12 @@ export const App: React.FC = () => {
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* Compact Mobile Top Header (Hidden on MT Dual-Pane page which provides its own path/stats header) */}
+        {/* Compact Mobile Top Header (Hidden on MT Dual-Pane, Cloud & Tools pages which provide their own hero headers) */}
         {!(
           (section === 'internal' && browserTarget.providerId === 'local_internal') ||
-          section === 'dual_pane'
+          section === 'dual_pane' ||
+          section === 'cloud' ||
+          section === 'tools'
         ) && (
           <header className="lg:hidden sticky top-0 z-30 pt-safe border-b border-slate-200/80 dark:border-slate-800/80 bg-white/95 dark:bg-[#0b1120]/95 backdrop-blur-md">
           <div className="h-14 px-3 flex items-center justify-between gap-2">
@@ -833,7 +869,7 @@ export const App: React.FC = () => {
               >
                 <img
                   src="/zmanager-icon-192.png"
-                  alt="ZManager"
+                  alt=""
                   className="w-8 h-8 rounded-xl object-cover shadow-sm shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
                 />
                 <div className="min-w-0 leading-tight">
@@ -1078,6 +1114,15 @@ export const App: React.FC = () => {
               onOpenGoogleDrive={() => navigateTo('google_drive')}
               onNotify={notify}
               onAccountsChanged={refreshOverview}
+              onOpenDrawer={() => setMobileDrawerOpen(true)}
+              theme={preferences.theme}
+              onToggleTheme={() =>
+                handleUpdatePreferences({
+                  theme: preferences.theme === 'dark' ? 'light' : 'dark',
+                })
+              }
+              preferences={preferences}
+              onUpdatePreferences={handleUpdatePreferences}
             />
           )}
 
@@ -1087,9 +1132,13 @@ export const App: React.FC = () => {
               onOpenFile={handleOpenFile}
               onOpenWith={(item) => setOpenWithTarget({ item })}
               onClearRecent={async () => {
-                await api.clearRecentHistory();
-                await refreshOverview();
-                notify('Cleared recent files history', 'info');
+                try {
+                  await api.clearRecentHistory();
+                  await refreshOverview();
+                  notify('Cleared recent files history', 'info');
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Unable to clear recent history', 'error');
+                }
               }}
             />
           )}
@@ -1153,8 +1202,22 @@ export const App: React.FC = () => {
           {section === 'tools' && (
             <ToolsHubView
               overview={overview}
+              preferences={preferences}
+              theme={preferences.theme}
+              onToggleTheme={() =>
+                handleUpdatePreferences({
+                  theme: preferences.theme === 'dark' ? 'light' : 'dark',
+                })
+              }
+              onOpenDrawer={() => setMobileDrawerOpen(true)}
+              onUpdatePreferences={handleUpdatePreferences}
               onNavigate={navigateTo}
               onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+              onNotify={notify}
+              onStorageChanged={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
             />
           )}
 

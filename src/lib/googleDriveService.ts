@@ -181,10 +181,16 @@ export async function createDriveFolder(
   return normalizeDriveFile((await res.json()) as RawDriveFile);
 }
 
+export interface DriveUploadOptions {
+  onProgress?: (loaded: number, total: number, bytesPerSec: number) => void;
+  signal?: AbortSignal;
+}
+
 export async function uploadFileToDrive(
   accessToken: string,
   parentId: string,
-  file: File
+  file: File,
+  options?: DriveUploadOptions
 ): Promise<DriveFileSummary> {
   const metadata: Record<string, unknown> = {
     name: file.name,
@@ -212,13 +218,113 @@ export async function uploadFileToDrive(
     uploadType: 'multipart',
     fields: 'id,name,mimeType,size,modifiedTime,createdTime,starred,trashed,shared,parents,webViewLink',
   });
+  const url = `${DRIVE_UPLOAD_BASE}/files?${params.toString()}`;
 
-  const res = await driveFetch(accessToken, `${DRIVE_UPLOAD_BASE}/files?${params.toString()}`, {
+  if (options?.onProgress || options?.signal) {
+    return new Promise<DriveFileSummary>((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(new DOMException('Upload cancelled', 'AbortError'));
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      const startedAt = Date.now();
+      xhr.open('POST', url, true);
+      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+      xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
+
+      const onAbort = () => {
+        xhr.abort();
+        reject(new DOMException('Upload cancelled', 'AbortError'));
+      };
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      xhr.upload.onprogress = (ev) => {
+        const total = ev.lengthComputable && ev.total > 0 ? ev.total : Math.max(1, file.size);
+        const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        options.onProgress?.(ev.loaded, total, Math.round(ev.loaded / elapsedSec));
+      };
+
+      xhr.onload = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+        if (xhr.status === 401) {
+          reject(new DriveAuthError());
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          let detail = `Google Drive upload failed (${xhr.status})`;
+          try {
+            const parsed = JSON.parse(xhr.responseText) as { error?: { message?: string } };
+            if (parsed?.error?.message) detail = parsed.error.message;
+          } catch {
+            // ignore
+          }
+          reject(new Error(detail));
+          return;
+        }
+        try {
+          options.onProgress?.(file.size, Math.max(1, file.size), 0);
+          resolve(normalizeDriveFile(JSON.parse(xhr.responseText) as RawDriveFile));
+        } catch {
+          reject(new Error('Invalid JSON returned from Google Drive upload.'));
+        }
+      };
+
+      xhr.onerror = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+        reject(new Error('Network error while uploading to Google Drive.'));
+      };
+
+      xhr.send(body);
+    });
+  }
+
+  const res = await driveFetch(accessToken, url, {
     method: 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body,
   });
   return normalizeDriveFile((await res.json()) as RawDriveFile);
+}
+
+export async function searchDriveFiles(
+  accessToken: string,
+  options: {
+    query?: string;
+    extension?: string;
+    folderId?: string;
+    modifiedAfterIso?: string;
+    pageSize?: number;
+  }
+): Promise<DriveFileSummary[]> {
+  const clauses: string[] = ['trashed = false'];
+  const qClean = (options.query || '').trim().replace(/'/g, "\\'");
+  if (qClean) {
+    clauses.push(`name contains '${qClean}'`);
+  }
+  const extClean = (options.extension || '').trim().replace(/^\./, '').replace(/'/g, "\\'");
+  if (extClean) {
+    clauses.push(`name contains '.${extClean}'`);
+  }
+  if (options.folderId && options.folderId !== 'all') {
+    const safeFolder = options.folderId.replace(/'/g, "\\'");
+    clauses.push(`'${safeFolder}' in parents`);
+  }
+  if (options.modifiedAfterIso) {
+    const safeIso = options.modifiedAfterIso.replace(/'/g, '');
+    clauses.push(`modifiedTime >= '${safeIso}'`);
+  }
+
+  const params = new URLSearchParams({
+    q: clauses.join(' and '),
+    pageSize: String(Math.min(100, Math.max(1, options.pageSize ?? 50))),
+    orderBy: 'modifiedTime desc',
+    fields:
+      'files(id,name,mimeType,size,modifiedTime,createdTime,starred,trashed,shared,parents,webViewLink,iconLink,thumbnailLink,owners(displayName,emailAddress))',
+  });
+
+  const res = await driveFetch(accessToken, `${DRIVE_API_BASE}/files?${params.toString()}`);
+  const data = (await res.json()) as { files?: RawDriveFile[] };
+  return (data.files || []).map(normalizeDriveFile);
 }
 
 export async function renameDriveFile(

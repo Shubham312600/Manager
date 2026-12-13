@@ -30,7 +30,9 @@ import {
   updateManualOrderOnRename,
   updateMetadataPathsOnRename,
 } from './database';
-import { resolveSafeSubpath, validateSingleName } from './security';
+import { assertRealPathWithinRoot, resolveSafeSubpath, validateSingleName } from './security';
+
+const MAX_WALK_DEPTH = 32;
 
 export const STORAGE_BASE = path.resolve(
   process.cwd(),
@@ -101,22 +103,26 @@ export function normalizeRelPath(relPath: string): string {
   return relPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
-async function computeDirectorySize(dirPath: string): Promise<{ bytes: number; fileCount: number }> {
+async function computeDirectorySize(
+  dirPath: string,
+  depth = 0
+): Promise<{ bytes: number; fileCount: number }> {
+  if (depth > MAX_WALK_DEPTH) return { bytes: 0, fileCount: 0 };
   let bytes = 0;
   let fileCount = 0;
   const entries = await fsp.readdir(dirPath, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      const sub = await computeDirectorySize(full);
+    const st = await fsp.lstat(full).catch(() => null);
+    if (!st || st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      const sub = await computeDirectorySize(full, depth + 1);
       bytes += sub.bytes;
       fileCount += sub.fileCount;
-    } else if (entry.isFile()) {
-      const st = await fsp.stat(full).catch(() => null);
-      if (st) {
-        bytes += st.size;
-        fileCount++;
-      }
+    } else if (st.isFile()) {
+      bytes += st.size;
+      fileCount++;
     }
   }
   return { bytes, fileCount };
@@ -315,6 +321,9 @@ export async function renameItemOnDisk(
   const safeName = validateSingleName(newName);
   const rootDir = getRootDirForProvider(providerId, accountId);
   const cleanItem = normalizeRelPath(itemRelPath);
+  if (!cleanItem) {
+    throw new Error('Cannot rename the storage root directory.');
+  }
   const oldFull = resolveSafeSubpath(rootDir, cleanItem);
   const parentRel = normalizeRelPath(path.posix.dirname(cleanItem) === '.' ? '' : path.posix.dirname(cleanItem));
   const nextRel = parentRel ? `${parentRel}/${safeName}` : safeName;
@@ -323,6 +332,7 @@ export async function renameItemOnDisk(
   if (!fs.existsSync(oldFull)) {
     throw new Error('Source item does not exist.');
   }
+  await assertRealPathWithinRoot(rootDir, oldFull);
   if (fs.existsSync(nextFull)) {
     throw new Error(`An item named "${safeName}" already exists.`);
   }
@@ -415,13 +425,20 @@ export async function copyOrMoveItems(params: {
 
   for (const rawSrc of params.sourcePaths) {
     const cleanSrc = normalizeRelPath(rawSrc);
+    if (!cleanSrc) {
+      throw new Error(`Cannot ${params.action} the storage root directory.`);
+    }
     const srcFull = resolveSafeSubpath(srcRoot, cleanSrc);
-    const stat = await fsp.stat(srcFull);
+    await assertRealPathWithinRoot(srcRoot, srcFull);
+    const stat = await fsp.lstat(srcFull);
     totalBytes += stat.isDirectory() ? (await computeDirectorySize(srcFull)).bytes : stat.size;
   }
 
   for (const rawSrc of params.sourcePaths) {
     const cleanSrc = normalizeRelPath(rawSrc);
+    if (!cleanSrc) {
+      throw new Error(`Cannot ${params.action} the storage root directory.`);
+    }
     const srcFull = resolveSafeSubpath(srcRoot, cleanSrc);
     const baseName = path.basename(srcFull);
 
@@ -536,10 +553,14 @@ export async function moveToRecycleBin(
 
   for (const raw of relPaths) {
     const cleanRel = normalizeRelPath(raw);
+    if (!cleanRel) {
+      throw new Error('Cannot delete the storage root directory.');
+    }
     const fullPath = resolveSafeSubpath(rootDir, cleanRel);
     if (!fs.existsSync(fullPath)) continue;
+    await assertRealPathWithinRoot(rootDir, fullPath);
 
-    const st = await fsp.stat(fullPath);
+    const st = await fsp.lstat(fullPath);
     const isDirectory = st.isDirectory();
     const size = isDirectory ? (await computeDirectorySize(fullPath)).bytes : st.size;
     totalBytes += size;
@@ -772,7 +793,7 @@ export async function safeSaveFileOnDisk(params: {
   }
 
   // Step 5: Verify original is safely present in Trash
-  const trashBlobFull = path.join(RECYCLE_BIN_DIR, trashEntry.storedBlobName);
+  const trashBlobFull = resolveSafeSubpath(RECYCLE_BIN_DIR, trashEntry.storedBlobName);
   if (!fs.existsSync(trashBlobFull)) {
     throw new Error('Verification failed: original file was not found inside Z Manager Trash.');
   }
@@ -904,7 +925,7 @@ export async function restoreFromRecycleBin(
   const skipped: string[] = [];
 
   for (const entry of entries) {
-    const blobFull = path.join(RECYCLE_BIN_DIR, entry.storedBlobName);
+    const blobFull = resolveSafeSubpath(RECYCLE_BIN_DIR, entry.storedBlobName);
     if (!fs.existsSync(blobFull)) {
       deleteRecycleBinRecord(db, entry.id);
       continue;
@@ -979,7 +1000,7 @@ export async function permanentlyDeleteRecycleEntries(entryIds: string[]): Promi
   const entries = listRecycleBin(db).filter((e) => entryIds.includes(e.id));
   let removed = 0;
   for (const entry of entries) {
-    const blobFull = path.join(RECYCLE_BIN_DIR, entry.storedBlobName);
+    const blobFull = resolveSafeSubpath(RECYCLE_BIN_DIR, entry.storedBlobName);
     if (fs.existsSync(blobFull)) {
       await fsp.rm(blobFull, { recursive: true, force: true });
     }
@@ -1030,19 +1051,22 @@ export async function scanForDuplicates(params: {
   const bySize = new Map<number, Array<{ full: string; rel: string; name: string; mtime: number }>>();
   let scannedFiles = 0;
 
-  async function walk(dirFull: string, relPrefix: string): Promise<void> {
+  async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<void> {
+    if (depth > MAX_WALK_DEPTH) return;
     if (relPrefix && excludeFolders.has(relPrefix)) return;
     const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const full = path.join(dirFull, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full, rel);
-      } else if (entry.isFile()) {
+      const st = await fsp.lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await walk(full, rel, depth + 1);
+      } else if (st.isFile()) {
         const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
         if (excludeExts.has(ext)) continue;
-        const st = await fsp.stat(full).catch(() => null);
-        if (!st || st.size === 0) continue;
+        if (st.size === 0) continue;
         scannedFiles++;
         const bucket = bySize.get(st.size) ?? [];
         bucket.push({ full, rel, name: entry.name, mtime: Math.round(st.mtimeMs) });
@@ -1051,7 +1075,7 @@ export async function scanForDuplicates(params: {
     }
   }
 
-  await walk(startFull, startRel);
+  await walk(startFull, startRel, 0);
 
   const byHash = new Map<string, DuplicateGroup>();
   for (const [size, candidates] of bySize.entries()) {
@@ -1226,23 +1250,25 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
   let totalFolders = 0;
   let managedUsedBytes = 0;
 
-  async function walk(dirFull: string, relPrefix: string): Promise<{ bytes: number; count: number }> {
+  async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<{ bytes: number; count: number }> {
+    if (depth > MAX_WALK_DEPTH) return { bytes: 0, count: 0 };
     const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
     let folderBytes = 0;
     let itemCount = 0;
 
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const full = path.join(dirFull, entry.name);
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
+      const st = await fsp.lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
         totalFolders++;
-        const sub = await walk(full, rel);
+        const sub = await walk(full, rel, depth + 1);
         folderBytes += sub.bytes;
         itemCount += sub.count + 1;
         folderSizes.push({ path: rel, name: entry.name, size: sub.bytes, itemCount: sub.count });
-      } else if (entry.isFile()) {
-        const st = await fsp.stat(full).catch(() => null);
-        if (!st) continue;
+      } else if (st.isFile()) {
         totalFiles++;
         itemCount++;
         folderBytes += st.size;
@@ -1250,25 +1276,15 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
 
         const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
         const mimeType = (mime.lookup(entry.name) || 'application/octet-stream').toString();
-        const cat = classifyCategory(ext, mimeType);
+        const lowerRel = rel.toLowerCase();
+        const cat =
+          lowerRel.startsWith('download/') || lowerRel.startsWith('downloads/')
+            ? { key: 'downloads', label: 'Downloads', color: '#6366f1' }
+            : classifyCategory(ext, mimeType);
         const existing = categoriesMap.get(cat.key) ?? { ...cat, bytes: 0, fileCount: 0 };
         existing.bytes += st.size;
         existing.fileCount++;
         categoriesMap.set(cat.key, existing);
-
-        const lowerRel = rel.toLowerCase();
-        if (lowerRel.startsWith('download/') || lowerRel.startsWith('downloads/')) {
-          const dl = categoriesMap.get('downloads') ?? {
-            key: 'downloads',
-            label: 'Downloads',
-            color: '#6366f1',
-            bytes: 0,
-            fileCount: 0,
-          };
-          dl.bytes += st.size;
-          dl.fileCount++;
-          categoriesMap.set('downloads', dl);
-        }
 
         allFiles.push({
           path: rel,
@@ -1282,7 +1298,7 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
     return { bytes: folderBytes, count: itemCount };
   }
 
-  await walk(INTERNAL_ROOT, '');
+  await walk(INTERNAL_ROOT, '', 0);
 
   let volumeTotalBytes: number | null = null;
   let volumeFreeBytes: number | null = null;
@@ -1331,18 +1347,19 @@ export async function searchFiles(params: {
   const q = params.query.trim().toLowerCase();
   const results: StorageItem[] = [];
 
-  async function walk(dirFull: string, relPrefix: string): Promise<void> {
-    if (results.length >= 250) return;
+  async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<void> {
+    if (depth > MAX_WALK_DEPTH || results.length >= 250) return;
     const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (results.length >= 250) break;
+      if (entry.isSymbolicLink()) continue;
       const isHidden = entry.name.startsWith('.');
       if (isHidden && !params.showHidden) continue;
 
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const full = path.join(dirFull, entry.name);
-      const st = await fsp.stat(full).catch(() => null);
-      if (!st) continue;
+      const st = await fsp.lstat(full).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
 
       const isDirectory = st.isDirectory();
       const ext = isDirectory ? '' : path.extname(entry.name).replace(/^\./, '').toLowerCase();
@@ -1389,12 +1406,12 @@ export async function searchFiles(params: {
       }
 
       if (isDirectory) {
-        await walk(full, rel);
+        await walk(full, rel, depth + 1);
       }
     }
   }
 
-  await walk(baseFull, cleanBase);
+  await walk(baseFull, cleanBase, 0);
   return results;
 }
 
@@ -1402,16 +1419,17 @@ export async function getRecentFiles(limit = 20): Promise<StorageItem[]> {
   await ensureStorageInitialized();
   const files: StorageItem[] = [];
 
-  async function walk(dirFull: string, relPrefix: string): Promise<void> {
+  async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<void> {
+    if (depth > MAX_WALK_DEPTH) return;
     const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
       const full = path.join(dirFull, entry.name);
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const st = await fsp.lstat(full).catch(() => null);
       if (!st || st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
-        await walk(full, rel);
+        await walk(full, rel, depth + 1);
       } else {
         const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
         files.push({
@@ -1435,6 +1453,6 @@ export async function getRecentFiles(limit = 20): Promise<StorageItem[]> {
     }
   }
 
-  await walk(INTERNAL_ROOT, '');
+  await walk(INTERNAL_ROOT, '', 0);
   return files.sort((a, b) => b.modifiedAt - a.modifiedAt).slice(0, limit);
 }

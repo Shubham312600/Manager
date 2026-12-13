@@ -163,7 +163,7 @@ public class BackgroundSyncWorker extends Worker {
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("PROPFIND");
                 conn.setRequestProperty("Depth", "0");
-                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/1.4.0");
+                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/1.6.1");
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(10_000);
                 conn.setReadTimeout(15_000);
@@ -312,16 +312,26 @@ public class BackgroundSyncWorker extends Worker {
     public static File resolveApprovedSyncDirectory(@NonNull Context context, String localPath) {
         try {
             File appFiles = context.getExternalFilesDir(null);
-            if (appFiles == null) appFiles = context.getFilesDir();
+            File sharedInternal = new File(context.getFilesDir(), "shared");
+            if (appFiles == null) appFiles = sharedInternal;
             if (localPath == null || localPath.trim().isEmpty()) {
                 return appFiles;
             }
-            File candidate = new File(localPath).getCanonicalFile();
+            String trimmed = localPath.trim();
+            if (trimmed.indexOf('\0') >= 0) {
+                return null;
+            }
+            String[] segments = trimmed.split("[/\\\\]");
+            for (String seg : segments) {
+                if ("..".equals(seg)) {
+                    return null;
+                }
+            }
+            File candidate = new File(trimmed).getCanonicalFile();
             if (appFiles != null && isInsideRoot(candidate, appFiles.getCanonicalFile())) {
                 return candidate;
             }
-            File internalFiles = context.getFilesDir().getCanonicalFile();
-            if (isInsideRoot(candidate, internalFiles)) {
+            if (isInsideRoot(candidate, sharedInternal.getCanonicalFile())) {
                 return candidate;
             }
             File extStorage = Environment.getExternalStorageDirectory();
@@ -382,10 +392,49 @@ public class BackgroundSyncWorker extends Worker {
 
     public static boolean isBlockedRemoteAddress(InetAddress addr) {
         if (addr == null) return true;
-        return addr.isLoopbackAddress()
+        if (addr.isLoopbackAddress()
             || addr.isAnyLocalAddress()
             || addr.isLinkLocalAddress()
-            || addr.isMulticastAddress();
+            || addr.isMulticastAddress()
+            || addr.isSiteLocalAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (bytes == null) return true;
+        if (bytes.length == 4) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // 0.0.0.0/8 ("this" network) and 100.64.0.0/10 (CGNAT)
+            if (b0 == 0 || (b0 == 100 && (b1 & 0xC0) == 64)) {
+                return true;
+            }
+        } else if (bytes.length == 16) {
+            int b0 = bytes[0] & 0xFF;
+            // IPv6 Unique Local Address (fc00::/7)
+            if ((b0 & 0xFE) == 0xFC) {
+                return true;
+            }
+            // IPv4-mapped IPv6 (::ffff:0:0/96)
+            boolean isIpv4Mapped = true;
+            for (int i = 0; i < 10; i++) {
+                if (bytes[i] != 0) {
+                    isIpv4Mapped = false;
+                    break;
+                }
+            }
+            if (isIpv4Mapped && (bytes[10] & 0xFF) == 0xFF && (bytes[11] & 0xFF) == 0xFF) {
+                int v0 = bytes[12] & 0xFF;
+                int v1 = bytes[13] & 0xFF;
+                if (v0 == 0 || v0 == 10 || v0 == 127
+                    || (v0 == 100 && (v1 & 0xC0) == 64)
+                    || (v0 == 169 && v1 == 254)
+                    || (v0 == 172 && v1 >= 16 && v1 <= 31)
+                    || (v0 == 192 && v1 == 168)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static String safeTrim(String val) {

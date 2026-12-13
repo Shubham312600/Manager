@@ -8,7 +8,6 @@ import {
   Cloud,
   Columns2,
   CopyCheck,
-  Folder,
   GitCompare,
   Hammer,
   HardDrive,
@@ -24,6 +23,7 @@ import {
   Sun,
   Trash2,
   Usb,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useFirebase } from '../context/FirebaseContext';
@@ -69,6 +69,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
 
   const [localExpanded, setLocalExpanded] = useState(true);
   const [toolsExpanded, setToolsExpanded] = useState(true);
+  const drawerRootRef = useRef<HTMLDivElement | null>(null);
 
   // Real-time touch drag state (0 = closed, 1 = fully open)
   const [dragProgress, setDragProgress] = useState<number | null>(null);
@@ -196,6 +197,14 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   const effectiveProgress = dragProgress !== null ? dragProgress : open ? 1 : 0;
   const isVisible = effectiveProgress > 0 || open;
 
+  // Prevent offscreen drawer controls from receiving keyboard focus or pointer hits when closed
+  useEffect(() => {
+    const el = drawerRootRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (el) {
+      el.inert = !isVisible;
+    }
+  }, [isVisible]);
+
   const internalLoc = overview?.locations.find((l) => l.providerId === 'local_internal');
   const sdcardLoc = overview?.locations.find((l) => l.providerId === 'local_sdcard');
   const usbLoc = overview?.locations.find((l) => l.providerId === 'local_usb');
@@ -235,6 +244,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   }> = [
     { id: 'home', label: 'Home', icon: Home },
     { id: 'internal', label: 'Dual-Pane Files', icon: Columns2 },
+    { id: 'tools', label: 'Tools Hub', icon: Wrench },
     { id: 'app_builder', label: 'App Builder Studio', icon: Hammer },
     {
       id: 'recycle_bin',
@@ -255,8 +265,11 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
 
   return (
     <div
+      ref={drawerRootRef}
       aria-hidden={!isVisible}
-      className={`fixed inset-0 z-50 ${isVisible ? 'pointer-events-auto' : 'pointer-events-none'}`}
+      className={`fixed inset-0 z-50 ${
+        isVisible ? 'visible pointer-events-auto' : 'invisible pointer-events-none'
+      }`}
     >
       {/* Dimmed Backdrop */}
       <div
@@ -297,7 +310,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
             ) : (
               <img
                 src="/zmanager-icon-192.png"
-                alt="ZManager"
+                alt=""
                 className="w-10 h-10 rounded-xl object-cover shadow-sm shadow-purple-600/30 ring-1 ring-purple-500/40 shrink-0"
               />
             )}
@@ -553,9 +566,13 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
             <button
               type="button"
               onClick={async () => {
-                await signOutUser();
-                onNotify('Signed out of account', 'info');
-                onOpenChange(false);
+                try {
+                  await signOutUser();
+                  onNotify('Signed out of account', 'info');
+                  onOpenChange(false);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Sign out failed', 'error');
+                }
               }}
               className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700/80 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
@@ -584,9 +601,13 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
                 className="w-full"
                 onClick={async () => {
                   onOpenChange(false);
-                  const res = await signInWithGoogle();
-                  if (res) {
-                    onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                  try {
+                    const res = await signInWithGoogle();
+                    if (res) {
+                      onNotify(`Signed in as ${res.user.email || res.user.displayName}`, 'success');
+                    }
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'Google sign-in failed', 'error');
                   }
                 }}
               />

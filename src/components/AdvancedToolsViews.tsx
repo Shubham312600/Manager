@@ -815,24 +815,43 @@ export const StorageAnalyzerView: React.FC<{
 }> = ({ onNavigateFolder }) => {
   const [report, setReport] = useState<StorageAnalysisReport | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setError(null);
     try {
       setReport(await api.getStorageAnalysis());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to analyze storage.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    void load();
   }, []);
 
   if (loading && !report) {
     return <div className="p-8 text-sm text-slate-500">Analyzing storage volume...</div>;
   }
-  if (!report) return null;
+  if (!report) {
+    return (
+      <div className="p-8 max-w-md mx-auto text-center space-y-3">
+        <p className="text-sm font-medium text-rose-600 dark:text-rose-400">
+          {error || 'Unable to load storage analysis.'}
+        </p>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   const totalCatBytes = Math.max(1, report.managedUsedBytes);
 
@@ -999,19 +1018,31 @@ export const BookmarksView: React.FC<{
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({ onOpenLocation, onNotify }) => {
   const [bookmarks, setBookmarks] = useState<BookmarkEntry[]>([]);
-  const load = async () => setBookmarks((await api.getBookmarks()).bookmarks);
+  const load = useCallback(async () => {
+    try {
+      setBookmarks((await api.getBookmarks()).bookmarks);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to load bookmarks.', 'error');
+    }
+  }, [onNotify]);
   useEffect(() => {
-    load();
-  }, []);
+    void load();
+  }, [load]);
 
   const move = async (idx: number, delta: number) => {
     const nextIdx = idx + delta;
     if (nextIdx < 0 || nextIdx >= bookmarks.length) return;
+    const prevBookmarks = bookmarks;
     const copy = [...bookmarks];
     const [m] = copy.splice(idx, 1);
     copy.splice(nextIdx, 0, m);
     setBookmarks(copy);
-    await api.reorderBookmarks(copy.map((b) => b.id));
+    try {
+      await api.reorderBookmarks(copy.map((b) => b.id));
+    } catch (err) {
+      setBookmarks(prevBookmarks);
+      onNotify(err instanceof Error ? err.message : 'Failed to reorder bookmarks.', 'error');
+    }
   };
 
   return (
@@ -1068,9 +1099,16 @@ export const BookmarksView: React.FC<{
                   <button
                     type="button"
                     onClick={async () => {
-                      await api.deleteBookmark(b.id);
-                      onNotify(`Removed bookmark "${b.label}"`, 'info');
-                      load();
+                      try {
+                        await api.deleteBookmark(b.id);
+                        onNotify(`Removed bookmark "${b.label}"`, 'info');
+                        await load();
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? err.message : 'Failed to remove bookmark.',
+                          'error'
+                        );
+                      }
                     }}
                     aria-label={`Remove bookmark ${b.label}`}
                     className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40"
@@ -1092,10 +1130,16 @@ export const FavoritesView: React.FC<{
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({ onOpenLocation, onNotify }) => {
   const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
-  const load = async () => setFavorites((await api.getFavorites()).favorites);
+  const load = useCallback(async () => {
+    try {
+      setFavorites((await api.getFavorites()).favorites);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to load favorites.', 'error');
+    }
+  }, [onNotify]);
   useEffect(() => {
-    load();
-  }, []);
+    void load();
+  }, [load]);
 
   return (
     <div className="p-5 lg:p-8 max-w-4xl mx-auto space-y-5">
@@ -1137,16 +1181,23 @@ export const FavoritesView: React.FC<{
                 <button
                   type="button"
                   onClick={async () => {
-                    await api.toggleFavorite({
-                      storageProviderId: fav.storageProviderId,
-                      accountId: fav.accountId,
-                      itemPath: fav.itemPath,
-                      itemName: fav.itemName,
-                      isDirectory: fav.isDirectory,
-                      mimeType: fav.mimeType,
-                    });
-                    onNotify(`Removed "${fav.itemName}" from Favorites`, 'info');
-                    load();
+                    try {
+                      await api.toggleFavorite({
+                        storageProviderId: fav.storageProviderId,
+                        accountId: fav.accountId,
+                        itemPath: fav.itemPath,
+                        itemName: fav.itemName,
+                        isDirectory: fav.isDirectory,
+                        mimeType: fav.mimeType,
+                      });
+                      onNotify(`Removed "${fav.itemName}" from Favorites`, 'info');
+                      await load();
+                    } catch (err) {
+                      onNotify(
+                        err instanceof Error ? err.message : 'Failed to remove favorite.',
+                        'error'
+                      );
+                    }
                   }}
                   className="text-xs text-rose-500 hover:underline"
                 >
@@ -1163,10 +1214,18 @@ export const FavoritesView: React.FC<{
 
 export const TransfersHistoryView: React.FC = () => {
   const [operations, setOperations] = useState<OperationRecord[]>([]);
-  const load = async () => setOperations((await api.getOperations()).operations);
-  useEffect(() => {
-    load();
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setOperations((await api.getOperations()).operations);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load transfer history.');
+    }
   }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   return (
     <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-5">
@@ -1181,7 +1240,7 @@ export const TransfersHistoryView: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={load}
+          onClick={() => void load()}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
         >
           <RefreshCw className="w-3.5 h-3.5" />
@@ -1189,7 +1248,18 @@ export const TransfersHistoryView: React.FC = () => {
         </button>
       </div>
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
-        {operations.length === 0 ? (
+        {loadError ? (
+          <div className="p-10 text-center space-y-3">
+            <p className="text-sm text-rose-600 dark:text-rose-400">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+            >
+              Retry
+            </button>
+          </div>
+        ) : operations.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
             No operations recorded yet.
           </div>

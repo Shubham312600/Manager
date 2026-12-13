@@ -94,13 +94,19 @@ import {
   deleteBackup,
   deleteWebDavItem,
   downloadWebDavFile,
+  getConnectedWebDavQuotas,
   listWebDavDirectory,
   moveWebDavItem,
   runSyncPair,
+  searchConnectedWebDavAccounts,
+  testCloudAccountConnection,
+  transferCloudFiles,
+  updateCloudAccountConfig,
   uploadWebDavFile,
   verifyAndRestoreBackup,
 } from './server/lib/cloudAndBackupService';
 import {
+  assertRealPathWithinRoot,
   buildContentDisposition,
   redactSensitiveForLogs,
   resolveSafeSubpath,
@@ -118,9 +124,49 @@ import {
   verifyAdminPasscode,
   verifyFirebaseIdToken,
 } from './server/lib/authMiddleware';
+import {
+  analyzeApkBuffer,
+  analyzeApkFile,
+  compareApkFiles,
+} from './server/lib/apkAnalyzerService';
+import {
+  analyzeFileAgeAndTemp,
+  applyBatchRename,
+  batchExtractArchives,
+  benchmarkZipCompression,
+  buildDirectoryTree,
+  calculateFolderSize,
+  compareTwoArchives,
+  compareTwoFolders,
+  computeFileChecksums,
+  decryptFileOnDisk,
+  deleteEmptyFolders,
+  deleteVaultItem,
+  encryptFileOnDisk,
+  findEmptyFolders,
+  findLargeFiles,
+  findSensitiveFiles,
+  inspectCertificateFile,
+  inspectFileMagicAndHex,
+  joinFilePartsOnDisk,
+  listHiddenFiles,
+  listVaultItems,
+  lockFileIntoVault,
+  organizeFolderFiles,
+  searchFileContents,
+  searchInsideArchives,
+  splitFileOnDisk,
+  syncFolderEntries,
+  unlockVaultFile,
+} from './server/lib/toolsService';
+import {
+  getLanShareStatus,
+  startLanShare,
+  stopLanShare,
+} from './server/lib/lanShareService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.6.1';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -132,6 +178,12 @@ const activeOperationControllers = new Map<string, AbortController>();
 
 function safeError(err: unknown): string {
   return redactSensitiveForLogs(err instanceof Error ? err.message : String(err));
+}
+
+function parseFiniteNumber(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 async function computeDirectoryBytes(dirPath: string): Promise<number> {
@@ -182,6 +234,26 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '50mb' }));
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && typeof err === 'object') {
+        const status = (err as { status?: number; type?: string }).status;
+        const type = (err as { type?: string }).type;
+        if (type === 'entity.too.large' || status === 413) {
+          return res.status(413).json({ error: 'Request JSON payload exceeds the 50 MB limit.' });
+        }
+        if (err instanceof SyntaxError && status === 400) {
+          return res.status(400).json({ error: 'Malformed JSON request body.' });
+        }
+      }
+      next(err);
+    }
+  );
 
   const isProduction = process.env.NODE_ENV === 'production';
   const configuredOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
@@ -765,7 +837,8 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const stat = await fsp.stat(fullPath);
+      await assertRealPathWithinRoot(rootDir, fullPath);
+      const stat = await fsp.lstat(fullPath);
       if (stat.isDirectory()) {
         return res.status(400).json({ error: 'Cannot open a directory in the text editor.' });
       }
@@ -868,16 +941,6 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       if (!itemPath || typeof base64 !== 'string') {
         return res.status(400).json({ error: 'itemPath and base64 payload are required.' });
       }
-      const rootDir = getRootDirForProvider(providerId, accountId);
-      const cleanRel = normalizeRelPath(itemPath);
-      const fullPath = resolveSafeSubpath(rootDir, cleanRel);
-      if (fs.existsSync(fullPath)) {
-        const existingStat = await fsp.lstat(fullPath);
-        if (existingStat.isDirectory()) {
-          return res.status(400).json({ error: 'Cannot write binary data to a directory path.' });
-        }
-      }
-      await fsp.mkdir(path.dirname(fullPath), { recursive: true });
       const cleanedBase64 = (base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64).replace(
         /\s+/g,
         ''
@@ -886,6 +949,42 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         return res.status(400).json({ error: 'Invalid base64 binary payload.' });
       }
       const buf = Buffer.from(cleanedBase64, 'base64');
+
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const cleanRel = normalizeRelPath(itemPath);
+        const parent = cleanRel.includes('/') ? cleanRel.slice(0, cleanRel.lastIndexOf('/')) : '';
+        const name = path.posix.basename(cleanRel);
+        await uploadWebDavFile(
+          account,
+          parent,
+          name,
+          buf,
+          (mime.lookup(name) || 'application/octet-stream').toString()
+        );
+        return res.json({ path: cleanRel, size: buf.length, modifiedAt: Date.now() });
+      }
+
+      const rootDir = getRootDirForProvider(providerId, accountId);
+      const cleanRel = normalizeRelPath(itemPath);
+      const fullPath = resolveSafeSubpath(rootDir, cleanRel);
+      let existingSize = 0;
+      if (fs.existsSync(fullPath)) {
+        await assertRealPathWithinRoot(rootDir, fullPath);
+        const existingStat = await fsp.lstat(fullPath);
+        if (existingStat.isDirectory()) {
+          return res.status(400).json({ error: 'Cannot write binary data to a directory path.' });
+        }
+        existingSize = existingStat.size;
+      }
+      const currentUsed = await computeDirectoryBytes(INTERNAL_ROOT);
+      if (currentUsed - existingSize + buf.length > STORAGE_QUOTA_BYTES) {
+        return res.status(413).json({
+          error: `Write exceeds storage quota (${Math.round(STORAGE_QUOTA_BYTES / (1024 * 1024))} MB).`,
+        });
+      }
+      await fsp.mkdir(path.dirname(fullPath), { recursive: true });
       tempPath = `${fullPath}.tmp_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
       await fsp.writeFile(tempPath, buf);
       await fsp.rename(tempPath, fullPath);
@@ -990,6 +1089,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         const dl = await downloadWebDavFile(account, relPath);
         res.setHeader('Content-Type', dl.contentType);
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
         res.setHeader(
           'Content-Disposition',
           buildContentDisposition(download ? 'attachment' : 'inline', dl.filename)
@@ -1000,17 +1100,25 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const stat = await fsp.stat(fullPath);
+      const realFullPath = await assertRealPathWithinRoot(rootDir, fullPath);
+      const stat = await fsp.lstat(realFullPath);
       if (stat.isDirectory()) {
         return res.status(400).json({ error: 'Cannot stream a directory.' });
       }
-      const detectedMime = (mime.lookup(fullPath) || 'application/octet-stream').toString();
+      const detectedMime = (mime.lookup(realFullPath) || 'application/octet-stream').toString();
+      const baseMime = detectedMime.split(';')[0].trim().toLowerCase();
+      const forceAttachment =
+        download ||
+        baseMime === 'text/html' ||
+        baseMime === 'application/xhtml+xml' ||
+        baseMime === 'image/svg+xml';
       res.setHeader('Content-Type', detectedMime);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader(
         'Content-Disposition',
-        buildContentDisposition(download ? 'attachment' : 'inline', path.basename(fullPath))
+        buildContentDisposition(forceAttachment ? 'attachment' : 'inline', path.basename(fullPath))
       );
 
       const rangeHeader = req.headers.range;
@@ -1019,8 +1127,26 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       if (rangeHeader && stat.size > 0 && !download) {
         const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
         if (match) {
-          const parsedStart = match[1] ? Number(match[1]) : 0;
-          const parsedEnd = match[2] ? Number(match[2]) : stat.size - 1;
+          const hasStart = match[1].length > 0;
+          const hasEnd = match[2].length > 0;
+          let parsedStart: number;
+          let parsedEnd: number;
+          if (!hasStart && !hasEnd) {
+            res.setHeader('Content-Range', `bytes */${stat.size}`);
+            return res.status(416).end();
+          } else if (!hasStart && hasEnd) {
+            // RFC 7233 suffix-byte-range-spec: bytes=-N (last N bytes)
+            const suffixLen = Number(match[2]);
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+              res.setHeader('Content-Range', `bytes */${stat.size}`);
+              return res.status(416).end();
+            }
+            parsedStart = Math.max(0, stat.size - suffixLen);
+            parsedEnd = stat.size - 1;
+          } else {
+            parsedStart = Number(match[1]);
+            parsedEnd = hasEnd ? Number(match[2]) : stat.size - 1;
+          }
           if (
             !Number.isFinite(parsedStart) ||
             !Number.isFinite(parsedEnd) ||
@@ -1045,7 +1171,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         return res.end();
       }
 
-      const stream = fs.createReadStream(fullPath, { start, end });
+      const stream = fs.createReadStream(realFullPath, { start, end });
       stream.on('error', () => {
         if (!res.headersSent) {
           res.status(500).json({ error: 'Failed while streaming file content.' });
@@ -1098,6 +1224,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     }
     for (const ent of entries) {
       if (acc.visited > 20000) break;
+      if (ent.isSymbolicLink()) continue;
       acc.visited++;
       const childPath = path.join(dirPath, ent.name);
       if (ent.isDirectory()) {
@@ -1107,7 +1234,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         acc.fileCount++;
         try {
           const st = await fsp.lstat(childPath);
-          acc.size += st.size;
+          if (!st.isSymbolicLink()) acc.size += st.size;
         } catch {
           // Ignore transient unreadable entries
         }
@@ -1127,6 +1254,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     const entries = await fsp.readdir(dirPath, { withFileTypes: true });
     for (const ent of entries) {
       if (acc.visited > 20000) break;
+      if (ent.isSymbolicLink()) continue;
       acc.visited++;
       const childPath = path.join(dirPath, ent.name);
       if (ent.isDirectory()) {
@@ -1167,7 +1295,8 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const relPath = normalizeRelPath(String(req.query.path || ''));
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const stat = await fsp.stat(fullPath);
+      await assertRealPathWithinRoot(rootDir, fullPath);
+      const stat = await fsp.lstat(fullPath);
       const isDirectory = stat.isDirectory();
       const sha256 = isDirectory ? null : await hashFileSha256(fullPath);
 
@@ -1243,7 +1372,8 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const st = await fsp.stat(fullPath);
+      await assertRealPathWithinRoot(rootDir, fullPath);
+      const st = await fsp.lstat(fullPath);
       const targetDate = new Date(modifiedAt);
       await fsp.utimes(fullPath, targetDate, targetDate);
 
@@ -1282,7 +1412,8 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const st = await fsp.stat(fullPath);
+      await assertRealPathWithinRoot(rootDir, fullPath);
+      const st = await fsp.lstat(fullPath);
       await fsp.chmod(fullPath, modeNum);
 
       const acc = { count: 1, visited: 0 };
@@ -1324,7 +1455,8 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const st = await fsp.stat(fullPath);
+      await assertRealPathWithinRoot(rootDir, fullPath);
+      const st = await fsp.lstat(fullPath);
       await fsp.chown(fullPath, uid, gid);
 
       const acc = { count: 1, visited: 0 };
@@ -1353,14 +1485,16 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.get('/api/search', async (req, res) => {
     try {
+      const minSizeRaw = req.query.minSize !== undefined ? Number(req.query.minSize) : undefined;
+      const maxSizeRaw = req.query.maxSize !== undefined ? Number(req.query.maxSize) : undefined;
       const results = await searchFiles({
         providerId: (req.query.providerId as StorageProviderId) || 'local_internal',
         accountId: req.query.accountId ? String(req.query.accountId) : null,
         baseRelPath: String(req.query.basePath || ''),
         query: String(req.query.q || ''),
         category: req.query.category ? String(req.query.category) : undefined,
-        minSize: req.query.minSize ? Number(req.query.minSize) : undefined,
-        maxSize: req.query.maxSize ? Number(req.query.maxSize) : undefined,
+        minSize: minSizeRaw !== undefined && Number.isFinite(minSizeRaw) ? minSizeRaw : undefined,
+        maxSize: maxSizeRaw !== undefined && Number.isFinite(maxSizeRaw) ? maxSizeRaw : undefined,
         showHidden: req.query.showHidden === 'true',
       });
       res.json({ results });
@@ -1782,7 +1916,11 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.put('/api/bookmarks/:id', (req, res) => {
     try {
-      renameBookmark(db, req.params.id, String(req.body.label || '').trim());
+      const label = String(req.body.label || '').trim();
+      if (!label) {
+        return res.status(400).json({ error: 'Bookmark label cannot be empty.' });
+      }
+      renameBookmark(db, req.params.id, label);
       res.json({ ok: true });
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -1790,8 +1928,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.delete('/api/bookmarks/:id', (req, res) => {
-    deleteBookmark(db, req.params.id);
-    res.json({ ok: true });
+    try {
+      deleteBookmark(db, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.get('/api/favorites', (_req, res) => {
@@ -1822,13 +1964,22 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.put('/api/app-associations', (req, res) => {
     try {
+      const fileTypeKey =
+        typeof req.body?.fileTypeKey === 'string' ? req.body.fileTypeKey.trim() : '';
+      const mode = req.body?.mode;
+      if (!fileTypeKey) {
+        return res.status(400).json({ error: 'fileTypeKey is required.' });
+      }
+      if (mode !== 'always' && mode !== 'ask_every_time' && mode !== 'built_in') {
+        return res.status(400).json({ error: 'Invalid association mode.' });
+      }
       const record = upsertAppAssociation(db, {
-        fileTypeKey: String(req.body.fileTypeKey),
+        fileTypeKey,
         extension: String(req.body.extension || ''),
         mimeType: String(req.body.mimeType || 'application/octet-stream'),
         handlerId: req.body.handlerId ?? null,
         handlerLabel: req.body.handlerLabel ?? null,
-        mode: req.body.mode,
+        mode,
       });
       res.json({ association: record });
     } catch (err) {
@@ -1837,13 +1988,21 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.delete('/api/app-associations/:id', (req, res) => {
-    deleteAppAssociation(db, req.params.id);
-    res.json({ ok: true });
+    try {
+      deleteAppAssociation(db, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.post('/api/app-associations/reset-all', requireAdmin, (_req, res) => {
-    resetAllAppAssociations(db);
-    res.json({ ok: true });
+    try {
+      resetAllAppAssociations(db);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
   });
 
   /* ==================== Cloud, Sync, Offline Cache & Backups ==================== */
@@ -1856,6 +2015,15 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     res.json({ accounts: listCloudAccounts(db) });
   });
 
+  app.get('/api/cloud/quota', async (_req, res) => {
+    try {
+      const quotas = await getConnectedWebDavQuotas();
+      res.json({ quotas });
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
+  });
+
   app.post('/api/cloud/accounts', requireAdmin, async (req, res) => {
     try {
       const account = await configureCloudAccount(req.body);
@@ -1865,16 +2033,117 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     }
   });
 
+  app.patch('/api/cloud/accounts/:id', requireAdmin, async (req, res) => {
+    try {
+      const account = await updateCloudAccountConfig(req.params.id, req.body ?? {});
+      res.json({ account });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/cloud/accounts/:id/test', requireAdmin, async (req, res) => {
+    try {
+      const account = await testCloudAccountConnection(req.params.id);
+      res.json({ account });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
   app.post('/api/cloud/accounts/:id/default', requireAdmin, (req, res) => {
-    const account = listCloudAccounts(db).find((a) => a.id === req.params.id);
-    if (!account) return res.status(404).json({ error: 'Account not found.' });
-    saveCloudAccount(db, { ...account, isDefaultUpload: true });
-    res.json({ ok: true });
+    try {
+      const account = listCloudAccounts(db).find((a) => a.id === req.params.id);
+      if (!account) return res.status(404).json({ error: 'Account not found.' });
+      saveCloudAccount(db, { ...account, isDefaultUpload: true });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.delete('/api/cloud/accounts/:id', requireAdmin, (req, res) => {
-    deleteCloudAccount(db, req.params.id);
-    res.json({ ok: true });
+    try {
+      deleteCloudAccount(db, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/cloud/search', scanRateLimiter, async (req, res) => {
+    try {
+      const query = String(req.query.q || '');
+      const extension = String(req.query.extension || '');
+      const accountId = req.query.accountId ? String(req.query.accountId) : null;
+      const folder = String(req.query.folder || '');
+      const modifiedAfterRaw = req.query.modifiedAfter ? Number(req.query.modifiedAfter) : null;
+      const modifiedAfter =
+        modifiedAfterRaw && Number.isFinite(modifiedAfterRaw) ? modifiedAfterRaw : null;
+
+      const data = await searchConnectedWebDavAccounts({
+        query,
+        extension,
+        accountId,
+        folder,
+        modifiedAfter,
+      });
+      res.json(data);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/cloud/transfer', async (req, res) => {
+    const controller = new AbortController();
+    const requestOpId = crypto.randomUUID();
+    activeOperationControllers.set(requestOpId, controller);
+    try {
+      const {
+        action = 'copy',
+        sourceProviderId,
+        sourceAccountId = null,
+        sourcePaths = [],
+        destProviderId,
+        destAccountId = null,
+        destDir = '',
+        conflictPolicy = 'rename',
+      } = req.body as {
+        action?: 'copy' | 'move';
+        sourceProviderId: StorageProviderId;
+        sourceAccountId?: string | null;
+        sourcePaths: string[];
+        destProviderId: StorageProviderId;
+        destAccountId?: string | null;
+        destDir?: string;
+        conflictPolicy?: 'rename' | 'overwrite' | 'skip';
+      };
+
+      if (!Array.isArray(sourcePaths) || sourcePaths.length === 0) {
+        return res.status(400).json({ error: 'Select at least one source file to transfer.' });
+      }
+      if (action !== 'copy' && action !== 'move') {
+        return res.status(400).json({ error: 'Invalid transfer action. Use copy or move.' });
+      }
+      const result = await transferCloudFiles(
+        {
+          action,
+          sourceProviderId,
+          sourceAccountId,
+          sourcePaths,
+          destProviderId,
+          destAccountId,
+          destDir,
+          conflictPolicy,
+        },
+        controller.signal
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    } finally {
+      activeOperationControllers.delete(requestOpId);
+    }
   });
 
   app.get('/api/sync/pairs', (_req, res) => {
@@ -1883,16 +2152,38 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.post('/api/sync/pairs', requireAdmin, (req, res) => {
     try {
+      const remoteAccountId =
+        typeof req.body?.remoteAccountId === 'string' ? req.body.remoteAccountId.trim() : '';
+      if (!remoteAccountId) {
+        return res.status(400).json({ error: 'remoteAccountId is required.' });
+      }
+      const remoteAccount = listCloudAccounts(db).find((a) => a.id === remoteAccountId);
+      if (!remoteAccount) {
+        return res.status(404).json({ error: 'Target cloud account does not exist.' });
+      }
+      const direction = req.body.direction || 'two_way';
+      if (direction !== 'two_way' && direction !== 'upload' && direction !== 'download') {
+        return res.status(400).json({ error: 'Invalid sync direction.' });
+      }
+      const conflictPolicy = req.body.conflictPolicy || 'review';
+      if (
+        conflictPolicy !== 'review' &&
+        conflictPolicy !== 'keep_local' &&
+        conflictPolicy !== 'keep_remote' &&
+        conflictPolicy !== 'keep_both'
+      ) {
+        return res.status(400).json({ error: 'Invalid sync conflictPolicy.' });
+      }
       const pair: SyncPair = {
         id: crypto.randomUUID(),
-        name: String(req.body.name || 'Folder Sync').trim(),
+        name: String(req.body.name || 'Folder Sync').trim() || 'Folder Sync',
         localPath: normalizeRelPath(String(req.body.localPath || '')),
-        remoteProviderId: req.body.remoteProviderId,
-        remoteAccountId: String(req.body.remoteAccountId),
+        remoteProviderId: req.body.remoteProviderId || remoteAccount.providerId,
+        remoteAccountId,
         remotePath: normalizeRelPath(String(req.body.remotePath || '')),
-        direction: req.body.direction || 'two_way',
-        conflictPolicy: req.body.conflictPolicy || 'review',
-        scheduleMinutes: Number(req.body.scheduleMinutes || 0),
+        direction,
+        conflictPolicy,
+        scheduleMinutes: Math.max(0, Math.floor(parseFiniteNumber(req.body.scheduleMinutes, 0))),
         paused: false,
         lastRunAt: null,
         lastStatus: 'Not yet run',
@@ -1906,11 +2197,15 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.put('/api/sync/pairs/:id/pause', requireAdmin, (req, res) => {
-    const pair = listSyncPairs(db).find((p) => p.id === req.params.id);
-    if (!pair) return res.status(404).json({ error: 'Sync pair not found.' });
-    const updated = { ...pair, paused: Boolean(req.body.paused) };
-    saveSyncPair(db, updated);
-    res.json({ pair: updated });
+    try {
+      const pair = listSyncPairs(db).find((p) => p.id === req.params.id);
+      if (!pair) return res.status(404).json({ error: 'Sync pair not found.' });
+      const updated = { ...pair, paused: Boolean(req.body.paused) };
+      saveSyncPair(db, updated);
+      res.json({ pair: updated });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.post('/api/sync/pairs/:id/run', requireAdmin, async (req, res) => {
@@ -1923,8 +2218,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.delete('/api/sync/pairs/:id', requireAdmin, (req, res) => {
-    deleteSyncPair(db, req.params.id);
-    res.json({ ok: true });
+    try {
+      deleteSyncPair(db, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.get('/api/offline-cache', (_req, res) => {
@@ -1946,8 +2245,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.post('/api/offline-cache/clear', async (_req, res) => {
-    await clearOfflineCache();
-    res.json({ ok: true });
+    try {
+      await clearOfflineCache();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
   });
 
   app.get('/api/backups', (_req, res) => {
@@ -1980,8 +2283,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.delete('/api/backups/:id', requireAdmin, async (req, res) => {
-    await deleteBackup(req.params.id);
-    res.json({ ok: true });
+    try {
+      await deleteBackup(req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   /* ==================== Operations, Preferences, Exclusions & Root ==================== */
@@ -2005,8 +2312,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.put('/api/preferences', requireAdmin, (req, res) => {
-    const prefs = updateUserPreferences(db, req.body);
-    res.json({ preferences: prefs });
+    try {
+      const prefs = updateUserPreferences(db, req.body || {});
+      res.json({ preferences: prefs });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.get('/api/excluded-folders', (_req, res) => {
@@ -2014,15 +2325,23 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
   });
 
   app.post('/api/excluded-folders', requireAdmin, (req, res) => {
-    const folder = normalizeRelPath(String(req.body.path || ''));
-    if (!folder) return res.status(400).json({ error: 'Folder path is required.' });
-    addExcludedFolder(db, folder);
-    res.json({ folders: listExcludedFolders(db) });
+    try {
+      const folder = normalizeRelPath(String(req.body.path || ''));
+      if (!folder) return res.status(400).json({ error: 'Folder path is required.' });
+      addExcludedFolder(db, folder);
+      res.json({ folders: listExcludedFolders(db) });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.delete('/api/excluded-folders', requireAdmin, (req, res) => {
-    removeExcludedFolder(db, normalizeRelPath(String(req.query.path || '')));
-    res.json({ folders: listExcludedFolders(db) });
+    try {
+      removeExcludedFolder(db, normalizeRelPath(String(req.query.path || '')));
+      res.json({ folders: listExcludedFolders(db) });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
   });
 
   app.get('/api/root-status', (_req, res) => {
@@ -2033,6 +2352,433 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       reason:
         'Root (su) authorization is isolated and unavailable in this non-rooted web runtime. Ordinary file management continues in normal mode.',
     });
+  });
+
+  /* ==================== Tools & Utilities Endpoints ==================== */
+
+  app.post('/api/tools/batch-rename', requireAdmin, async (req, res) => {
+    try {
+      const result = await applyBatchRename(req.body?.operations);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/checksum', async (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths.map(String) : [];
+      const algorithms = Array.isArray(req.body?.algorithms)
+        ? req.body.algorithms
+        : ['md5', 'sha1', 'sha256', 'sha512'];
+      const results = await computeFileChecksums(paths, algorithms);
+      res.json({ results });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/split', requireAdmin, async (req, res) => {
+    try {
+      const result = await splitFileOnDisk(String(req.body?.sourcePath || ''), {
+        partSizeBytes: req.body?.partSizeBytes ? Number(req.body.partSizeBytes) : undefined,
+        partCount: req.body?.partCount ? Number(req.body.partCount) : undefined,
+        targetFolder: req.body?.targetFolder !== undefined ? String(req.body.targetFolder) : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/join', requireAdmin, async (req, res) => {
+    try {
+      const parts = Array.isArray(req.body?.partPaths) ? req.body.partPaths.map(String) : [];
+      const result = await joinFilePartsOnDisk(parts, String(req.body?.targetPath || ''), {
+        expectedSha256: req.body?.expectedSha256 ? String(req.body.expectedSha256) : undefined,
+        confirmOverwrite: Boolean(req.body?.confirmOverwrite),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/inspect-magic', async (req, res) => {
+    try {
+      const relPath = String(req.query.path || '');
+      const offset = parseFiniteNumber(req.query.offset, 0);
+      const length = parseFiniteNumber(req.query.length, 2048);
+      const result = await inspectFileMagicAndHex(relPath, offset, length);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/folder-size', async (req, res) => {
+    try {
+      const result = await calculateFolderSize(String(req.query.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/empty-folders', async (req, res) => {
+    try {
+      const result = await findEmptyFolders(String(req.query.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/empty-folders/delete', requireAdmin, async (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths.map(String) : [];
+      const result = await deleteEmptyFolders(paths, Boolean(req.body?.confirmDelete));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/large-files', scanRateLimiter, async (req, res) => {
+    try {
+      const minBytes = Math.max(0, parseFiniteNumber(req.query.minBytes, 1024 * 1024));
+      const limit = parseFiniteNumber(req.query.limit, 100);
+      const result = await findLargeFiles(String(req.query.path || ''), minBytes, limit);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/directory-tree', scanRateLimiter, async (req, res) => {
+    try {
+      const maxDepth = parseFiniteNumber(req.query.maxDepth, 4);
+      const result = await buildDirectoryTree(String(req.query.path || ''), maxDepth);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/file-age', scanRateLimiter, async (req, res) => {
+    try {
+      const result = await analyzeFileAgeAndTemp(String(req.query.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/content-search', scanRateLimiter, async (req, res) => {
+    try {
+      const result = await searchFileContents(
+        String(req.body?.path || ''),
+        String(req.body?.query || ''),
+        {
+          isRegex: Boolean(req.body?.isRegex),
+          caseSensitive: Boolean(req.body?.caseSensitive),
+          maxMatches: parseFiniteNumber(req.body?.maxMatches, 100),
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/folder-compare', async (req, res) => {
+    try {
+      const result = await compareTwoFolders(
+        String(req.body?.leftPath || ''),
+        String(req.body?.rightPath || ''),
+        Boolean(req.body?.compareHash)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/folder-sync', requireAdmin, async (req, res) => {
+    try {
+      const relativePaths = Array.isArray(req.body?.relativePaths)
+        ? req.body.relativePaths.map(String)
+        : [];
+      const result = await syncFolderEntries(
+        String(req.body?.sourcePath || ''),
+        String(req.body?.targetPath || ''),
+        relativePaths,
+        Boolean(req.body?.confirmOverwrite)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/organize-folder', requireAdmin, async (req, res) => {
+    try {
+      const mode =
+        req.body?.mode === 'by_extension' || req.body?.mode === 'by_year_month'
+          ? req.body.mode
+          : 'by_category';
+      const result = await organizeFolderFiles(
+        String(req.body?.path || ''),
+        mode,
+        Boolean(req.body?.apply)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/archive/batch-extract', archiveRateLimiter, requireAdmin, async (req, res) => {
+    try {
+      const archivePaths = Array.isArray(req.body?.archivePaths)
+        ? req.body.archivePaths.map(String)
+        : [];
+      const result = await batchExtractArchives(
+        archivePaths,
+        String(req.body?.targetFolder || ''),
+        Boolean(req.body?.confirmOverwrite)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/archive/search', scanRateLimiter, async (req, res) => {
+    try {
+      const result = await searchInsideArchives(
+        String(req.body?.folderPath || ''),
+        String(req.body?.query || '')
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/archive/compare', archiveRateLimiter, async (req, res) => {
+    try {
+      const result = await compareTwoArchives(
+        String(req.body?.leftPath || ''),
+        String(req.body?.rightPath || '')
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/archive/benchmark', archiveRateLimiter, async (req, res) => {
+    try {
+      const result = await benchmarkZipCompression(String(req.body?.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/apk/analyze', async (req, res) => {
+    try {
+      const relPath = normalizeRelPath(String(req.body?.path || ''));
+      if (!relPath) return res.status(400).json({ error: 'APK file path is required.' });
+      const fullPath = resolveSafeSubpath(INTERNAL_ROOT, relPath);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
+      const report = await analyzeApkFile(fullPath);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/apk/analyze-upload', uploadRateLimiter, (req, res, next) => {
+    upload.single('apk')(req, res, (err: unknown) => {
+      if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          return res.status(413).json({
+            error: `Uploaded APK exceeds the ${Math.round(UPLOAD_MAX_FILE_BYTES / (1024 * 1024))} MB upload limit.`,
+          });
+        }
+        return res.status(400).json({ error: safeError(err) });
+      }
+      next();
+    });
+  }, async (req, res) => {
+    const file = req.file;
+    try {
+      if (!file) {
+        return res.status(400).json({ error: 'Upload an .apk, .xapk, or .apks file to analyze.' });
+      }
+      const buffer = await fsp.readFile(file.path);
+      const report = await analyzeApkBuffer(file.originalname || 'uploaded.apk', buffer);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    } finally {
+      if (file?.path) {
+        await fsp.unlink(file.path).catch(() => {});
+      }
+    }
+  });
+
+  app.post('/api/tools/apk/compare', async (req, res) => {
+    try {
+      const leftRel = normalizeRelPath(String(req.body?.leftPath || ''));
+      const rightRel = normalizeRelPath(String(req.body?.rightPath || ''));
+      if (!leftRel || !rightRel) {
+        return res.status(400).json({ error: 'Both leftPath and rightPath APK files are required.' });
+      }
+      const leftFull = resolveSafeSubpath(INTERNAL_ROOT, leftRel);
+      const rightFull = resolveSafeSubpath(INTERNAL_ROOT, rightRel);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, leftFull);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, rightFull);
+      const report = await compareApkFiles(leftFull, rightFull);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/encrypt', requireAdmin, async (req, res) => {
+    try {
+      const result = await encryptFileOnDisk(
+        String(req.body?.sourcePath || ''),
+        String(req.body?.password || ''),
+        req.body?.outputPath ? String(req.body.outputPath) : undefined,
+        Boolean(req.body?.confirmOverwrite)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/decrypt', requireAdmin, async (req, res) => {
+    try {
+      const result = await decryptFileOnDisk(
+        String(req.body?.sourcePath || ''),
+        String(req.body?.password || ''),
+        req.body?.outputPath ? String(req.body.outputPath) : undefined,
+        Boolean(req.body?.confirmOverwrite)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/security/vault', async (_req, res) => {
+    try {
+      const items = await listVaultItems();
+      res.json({ items });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/vault/lock', requireAdmin, async (req, res) => {
+    try {
+      const item = await lockFileIntoVault(
+        String(req.body?.sourcePath || ''),
+        String(req.body?.password || ''),
+        req.body?.label ? String(req.body.label) : undefined,
+        Boolean(req.body?.removeOriginal)
+      );
+      res.json({ item });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/vault/unlock', requireAdmin, async (req, res) => {
+    try {
+      const result = await unlockVaultFile(
+        String(req.body?.vaultId || ''),
+        String(req.body?.password || ''),
+        req.body?.destinationFolder ? String(req.body.destinationFolder) : '',
+        Boolean(req.body?.confirmOverwrite)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.delete('/api/tools/security/vault/:id', requireAdmin, async (req, res) => {
+    try {
+      const confirmDelete = req.query.confirm === 'true' || Boolean(req.body?.confirmDelete);
+      const result = await deleteVaultItem(String(req.params.id || ''), confirmDelete);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/security/sensitive-files', scanRateLimiter, async (req, res) => {
+    try {
+      const result = await findSensitiveFiles(String(req.query.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/security/hidden-files', scanRateLimiter, async (req, res) => {
+    try {
+      const result = await listHiddenFiles(String(req.query.path || ''));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/inspect-cert', async (req, res) => {
+    try {
+      const result = await inspectCertificateFile(String(req.body?.path || ''));
+      res.json({ certificate: result });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/lan-share/status', (_req, res) => {
+    res.json({ status: getLanShareStatus() });
+  });
+
+  app.post('/api/tools/lan-share/start', requireAdmin, async (req, res) => {
+    try {
+      const status = await startLanShare({
+        folderRelPath: String(req.body?.folderPath || ''),
+        port: parseFiniteNumber(req.body?.port, 0),
+        ttlMinutes: parseFiniteNumber(req.body?.ttlMinutes, 15),
+      });
+      res.json({ status });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/lan-share/stop', requireAdmin, async (_req, res) => {
+    try {
+      const status = await stopLanShare();
+      res.json({ status });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  // Return JSON 404 for unknown API routes instead of falling through to SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Fallback for Vite dev / production static serving

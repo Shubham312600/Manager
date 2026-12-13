@@ -228,12 +228,18 @@ function escapeXml(str: string): string {
 
 function unescapeXml(str: string): string {
   return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (match, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    })
+    .replace(/&#(\d+);/g, (match, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
     .replace(/&amp;/g, '&');
 }
 
@@ -856,6 +862,7 @@ export function parseObjMesh(text: string): Mesh3D {
 }
 
 export function parseStlMesh(bytes: Uint8Array): Mesh3D {
+  const MAX_STL_TRIANGLES = 100_000;
   const vertices: Array<[number, number, number]> = [];
   const faces: Array<[number, number, number]> = [];
   const headText = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 256));
@@ -867,11 +874,19 @@ export function parseStlMesh(bytes: Uint8Array): Mesh3D {
     const fullText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     const vRegex = /vertex\s+([-+eE0-9.]+)\s+([-+eE0-9.]+)\s+([-+eE0-9.]+)/g;
     let m: RegExpExecArray | null;
-    while ((m = vRegex.exec(fullText)) !== null) {
-      vertices.push([parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3])]);
-      if (vertices.length % 3 === 0) {
-        const n = vertices.length;
-        faces.push([n - 3, n - 2, n - 1]);
+    const triBuf: Array<[number, number, number]> = [];
+    while ((m = vRegex.exec(fullText)) !== null && faces.length < MAX_STL_TRIANGLES) {
+      const x = parseFloat(m[1]);
+      const y = parseFloat(m[2]);
+      const z = parseFloat(m[3]);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        triBuf.push([x, y, z]);
+        if (triBuf.length === 3) {
+          const base = vertices.length;
+          vertices.push(triBuf[0], triBuf[1], triBuf[2]);
+          faces.push([base, base + 1, base + 2]);
+          triBuf.length = 0;
+        }
       }
     }
     return { vertices, faces };
@@ -880,20 +895,29 @@ export function parseStlMesh(bytes: Uint8Array): Mesh3D {
   // Binary STL (80-byte header + uint32 triangle count + 50 bytes per triangle)
   if (bytes.byteLength >= 84) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const triCount = Math.min(dv.getUint32(80, true), 50000);
+    const triCount = Math.min(dv.getUint32(80, true), MAX_STL_TRIANGLES);
     let offset = 84;
     for (let i = 0; i < triCount && offset + 50 <= bytes.byteLength; i++) {
       // Skip 12-byte normal
       offset += 12;
-      const base = vertices.length;
+      const tri: Array<[number, number, number]> = [];
+      let valid = true;
       for (let k = 0; k < 3; k++) {
         const x = dv.getFloat32(offset, true);
         const y = dv.getFloat32(offset + 4, true);
         const z = dv.getFloat32(offset + 8, true);
-        vertices.push([x, y, z]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+          valid = false;
+        } else {
+          tri.push([x, y, z]);
+        }
         offset += 12;
       }
-      faces.push([base, base + 1, base + 2]);
+      if (valid && tri.length === 3) {
+        const base = vertices.length;
+        vertices.push(tri[0], tri[1], tri[2]);
+        faces.push([base, base + 1, base + 2]);
+      }
       offset += 2; // attribute byte count
     }
   }

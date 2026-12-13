@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { api, ensureApiSession, isStandaloneMode } from './api';
+import { api, clearApiSessionToken, ensureApiSession, isStandaloneMode } from './api';
 import {
   isNativeAndroid,
   openNativeFileWithApp,
@@ -136,16 +136,26 @@ export async function loadFileAsUint8Array(item: StorageItem): Promise<Uint8Arra
     throw new Error('File content is empty or unreadable.');
   }
 
-  const token = await ensureApiSession();
-  const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt);
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, { credentials: 'same-origin', headers });
-  if (!res.ok) {
-    throw new Error(`Could not load file (HTTP ${res.status}).`);
-  }
-  const ab = await res.arrayBuffer();
-  return new Uint8Array(ab);
+  const fetchBytes = async (retryAuth: boolean): Promise<Uint8Array> => {
+    const token = await ensureApiSession();
+    const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt);
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(url, { credentials: 'same-origin', headers });
+    if (res.status === 401 && retryAuth) {
+      clearApiSessionToken();
+      const refreshed = await ensureApiSession({ forceRefresh: true });
+      if (refreshed) {
+        return fetchBytes(false);
+      }
+    }
+    if (!res.ok) {
+      throw new Error(`Could not load file (HTTP ${res.status}).`);
+    }
+    const ab = await res.arrayBuffer();
+    return new Uint8Array(ab);
+  };
+  return fetchBytes(true);
 }
 
 /**

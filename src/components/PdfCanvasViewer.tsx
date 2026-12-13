@@ -40,6 +40,7 @@ interface PdfCanvasViewerProps {
   onSaved?: () => void;
   onGoToFile?: (savedPath: string) => void;
   onOpenTrash?: () => void;
+  onDiscardClose?: () => void;
   beforeCloseGuardRef?: React.MutableRefObject<(() => boolean) | null>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -49,6 +50,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   onSaved,
   onGoToFile,
   onOpenTrash,
+  onDiscardClose,
   beforeCloseGuardRef,
   onNotify,
 }) => {
@@ -57,6 +59,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
   const [undoStack, setUndoStack] = useState<Uint8Array[]>([]);
   const [redoStack, setRedoStack] = useState<Uint8Array[]>([]);
   const [isDirty, setIsDirty] = useState(false);
+  const savedBytesRef = useRef<Uint8Array | null>(null);
 
   const [pageNum, setPageNum] = useState(1);
   const [numPages, setNumPages] = useState(0);
@@ -110,6 +113,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     loadFileAsUint8Array(item)
       .then((bytes) => {
         if (cancelled) return;
+        savedBytesRef.current = bytes;
         setPdfBytes(bytes);
       })
       .catch((err) => {
@@ -330,7 +334,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((s) => [...s, pdfBytes]);
     setPdfBytes(prevBytes);
-    setIsDirty(undoStack.length > 1);
+    setIsDirty(prevBytes !== savedBytesRef.current);
   };
 
   const handleRedo = () => {
@@ -339,7 +343,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     setRedoStack((s) => s.slice(0, -1));
     setUndoStack((s) => [...s, pdfBytes]);
     setPdfBytes(nextBytes);
-    setIsDirty(true);
+    setIsDirty(nextBytes !== savedBytesRef.current);
   };
 
   const handleSearchPdf = async (e: React.FormEvent) => {
@@ -379,35 +383,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
     }
   };
 
-  const moveCurrentPage = async (direction: -1 | 1) => {
-    if (!pdfBytes || numPages < 2) return;
-    const currentIdx = Math.min(Math.max(0, pageNum - 1), numPages - 1);
-    const targetIdx = currentIdx + direction;
-    if (targetIdx < 0 || targetIdx >= numPages) return;
-
-    await stagePdfMutation(async (doc) => {
-      const order = Array.from({ length: doc.getPageCount() }, (_, i) => i);
-      const tmp = order[currentIdx];
-      order[currentIdx] = order[targetIdx];
-      order[targetIdx] = tmp;
-
-      const rebuilt = await PDFDocument.create();
-      const copied = await rebuilt.copyPages(doc, order);
-      copied.forEach((p) => rebuilt.addPage(p));
-      if (metaTitle) rebuilt.setTitle(metaTitle);
-      if (metaAuthor) rebuilt.setAuthor(metaAuthor);
-
-      const out = await rebuilt.save();
-      // Replace doc pages cleanly by pushing rebuilt bytes directly via outer hook
-      setUndoStack((prev) => [...prev.slice(-15), pdfBytes]);
-      setRedoStack([]);
-      setPdfBytes(out);
-      setIsDirty(true);
-      setPageNum(targetIdx + 1);
-      throw new Error('__REBUILT_OK__');
-    }, `Moved page ${pageNum} to position ${targetIdx + 1}`).catch(() => {});
-  };
-
   const handleMovePageSafe = async (direction: -1 | 1) => {
     if (!pdfBytes || numPages < 2) return;
     const currentIdx = Math.min(Math.max(0, pageNum - 1), numPages - 1);
@@ -438,7 +413,6 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
       setApplyingEdit(false);
     }
   };
-  void moveCurrentPage;
 
   const handleOpenExternal = async () => {
     const res = await openItemWithExternalApp(item);
@@ -901,6 +875,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
         onOpenTrash={onOpenTrash}
         onSaved={(res) => {
           if (res.mode === 'replace_with_trash') {
+            savedBytesRef.current = pdfBytes;
             setIsDirty(false);
           }
           onSaved?.();
@@ -950,7 +925,7 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
             <p className="text-xs text-slate-300">
               Your PDF annotations/page edits are staged in memory and have not been saved yet.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setUnsavedConfirmOpen(false)}
@@ -958,6 +933,18 @@ export const PdfCanvasViewer: React.FC<PdfCanvasViewerProps> = ({
               >
                 Keep Editing
               </button>
+              {onDiscardClose && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnsavedConfirmOpen(false);
+                    onDiscardClose();
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

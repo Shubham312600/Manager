@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
   FolderOpen,
@@ -152,9 +153,23 @@ export const ArchivesView: React.FC<ArchivesViewProps> = ({
                       {formatRelativeTime(item.modifiedAt)}
                     </div>
                     {verified && (
-                      <div className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 mt-1">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Verified ({verified.count} entries)</span>
+                      <div
+                        className={`inline-flex items-center gap-1 text-xs mt-1 ${
+                          verified.ok
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {verified.ok ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {verified.ok
+                            ? `Verified (${verified.count} entries)`
+                            : `Integrity issues detected (${verified.count} entries)`}
+                        </span>
                       </div>
                     )}
                   </div>

@@ -60,6 +60,7 @@ interface EditorCommonProps {
   onSaved?: () => void;
   onGoToFile?: (savedPath: string) => void;
   onOpenTrash?: () => void;
+  onDiscardClose?: () => void;
   beforeCloseGuardRef?: React.MutableRefObject<(() => boolean) | null>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -100,15 +101,22 @@ function evalSimpleArithmetic(expr: string): number {
     throw new Error('Invalid expression');
   }
   let pos = 0;
+  let depth = 0;
+  const MAX_DEPTH = 64;
 
   const parseExpr = (): number => {
-    let val = parseTerm();
-    while (pos < tokens.length && (tokens[pos] === '+' || tokens[pos] === '-')) {
-      const op = tokens[pos++];
-      const rhs = parseTerm();
-      val = op === '+' ? val + rhs : val - rhs;
+    if (++depth > MAX_DEPTH) throw new Error('Expression too deep');
+    try {
+      let val = parseTerm();
+      while (pos < tokens.length && (tokens[pos] === '+' || tokens[pos] === '-')) {
+        const op = tokens[pos++];
+        const rhs = parseTerm();
+        val = op === '+' ? val + rhs : val - rhs;
+      }
+      return val;
+    } finally {
+      depth--;
     }
-    return val;
   };
 
   const parseTerm = (): number => {
@@ -127,26 +135,31 @@ function evalSimpleArithmetic(expr: string): number {
   };
 
   const parseFactor = (): number => {
-    if (tokens[pos] === '+') {
-      pos++;
-      return parseFactor();
+    if (++depth > MAX_DEPTH) throw new Error('Expression too deep');
+    try {
+      if (tokens[pos] === '+') {
+        pos++;
+        return parseFactor();
+      }
+      if (tokens[pos] === '-') {
+        pos++;
+        return -parseFactor();
+      }
+      if (tokens[pos] === '(') {
+        pos++;
+        const val = parseExpr();
+        if (tokens[pos] !== ')') throw new Error('Unclosed parenthesis');
+        pos++;
+        return val;
+      }
+      const tok = tokens[pos++];
+      if (!tok) throw new Error('Unexpected end');
+      const num = Number(tok);
+      if (!Number.isFinite(num)) throw new Error('Invalid number');
+      return num;
+    } finally {
+      depth--;
     }
-    if (tokens[pos] === '-') {
-      pos++;
-      return -parseFactor();
-    }
-    if (tokens[pos] === '(') {
-      pos++;
-      const val = parseExpr();
-      if (tokens[pos] !== ')') throw new Error('Unclosed parenthesis');
-      pos++;
-      return val;
-    }
-    const tok = tokens[pos++];
-    if (!tok) throw new Error('Unexpected end');
-    const num = Number(tok);
-    if (!Number.isFinite(num)) throw new Error('Invalid number');
-    return num;
   };
 
   const result = parseExpr();
@@ -190,6 +203,10 @@ export function evaluateSpreadsheetCell(
         const rMax = Math.max(start.r, end.r);
         const cMin = Math.min(start.c, end.c);
         const cMax = Math.max(start.c, end.c);
+        const MAX_RANGE_CELLS = 5000;
+        if ((rMax - rMin + 1) * (cMax - cMin + 1) > MAX_RANGE_CELLS) {
+          throw new Error('#ERR');
+        }
         for (let rr = rMin; rr <= rMax; rr++) {
           for (let cc = cMin; cc <= cMax; cc++) {
             const rawCell = evaluateSpreadsheetCell(grid, rr, cc, nextVisited).trim();
@@ -268,6 +285,7 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
   onSaved,
   onGoToFile,
   onOpenTrash,
+  onDiscardClose,
   beforeCloseGuardRef,
   onNotify,
 }) => {
@@ -557,6 +575,48 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
             );
           }}
         />
+
+        {unsavedPromptOpen && (
+          <div className="fixed inset-0 z-60 bg-black/75 flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-3xl bg-[#13102b] border border-indigo-400/25 p-5 space-y-4 text-slate-100">
+              <h3 className="text-base font-bold text-white">Unsaved EPUB Edits</h3>
+              <p className="text-xs text-slate-300">
+                Save your chapter edits via Smart Save before leaving &ldquo;{item.name}&rdquo;.
+              </p>
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUnsavedPromptOpen(false)}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#1f1b42] text-xs font-semibold cursor-pointer"
+                >
+                  Keep Editing
+                </button>
+                {onDiscardClose && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUnsavedPromptOpen(false);
+                      onDiscardClose();
+                    }}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Discard &amp; Close
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnsavedPromptOpen(false);
+                    setSmartSaveTarget('primary');
+                  }}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-xs font-bold text-white cursor-pointer"
+                >
+                  Smart Save
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -811,7 +871,7 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
             <p className="text-xs text-slate-300">
               Save your changes via Smart Save before leaving &ldquo;{item.name}&rdquo;.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setUnsavedPromptOpen(false)}
@@ -819,6 +879,19 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
               >
                 Keep Editing
               </button>
+              {onDiscardClose && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearEditorDraft(`${item.storageProviderId}:${item.path}`);
+                    setUnsavedPromptOpen(false);
+                    onDiscardClose();
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -844,6 +917,7 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
   onSaved,
   onGoToFile,
   onOpenTrash,
+  onDiscardClose,
   beforeCloseGuardRef,
   onNotify,
 }) => {
@@ -929,17 +1003,29 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
   const handleUndo = () => {
     if (undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
+    const prevNames = Object.keys(prev);
     setUndoStack((s) => s.slice(0, -1));
     setRedoStack((s) => [...s, sheets]);
     setSheets(prev);
+    setSheetNames(prevNames);
+    if (!prev[activeSheet] && prevNames[0]) {
+      setActiveSheet(prevNames[0]);
+      setSelectedCell({ r: 0, c: 0 });
+    }
   };
 
   const handleRedo = () => {
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
+    const nextNames = Object.keys(next);
     setRedoStack((s) => s.slice(0, -1));
     setUndoStack((s) => [...s, sheets]);
     setSheets(next);
+    setSheetNames(nextNames);
+    if (!next[activeSheet] && nextNames[0]) {
+      setActiveSheet(nextNames[0]);
+      setSelectedCell({ r: 0, c: 0 });
+    }
   };
 
   const updateCell = (r: number, c: number, val: string) => {
@@ -1014,21 +1100,21 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
 
   const handleFindReplaceAll = () => {
     if (!findQuery) return;
+    const current = sheets[activeSheet] || [];
     let count = 0;
-    commitSheets((prev) => {
-      const current = prev[activeSheet] || [];
-      const next = current.map((row) =>
-        row.map((cell) => {
-          if (cell.includes(findQuery)) {
-            const parts = cell.split(findQuery);
-            count += parts.length - 1;
-            return parts.join(replaceQuery);
-          }
-          return cell;
-        })
-      );
-      return { ...prev, [activeSheet]: next };
-    });
+    const nextGrid = current.map((row) =>
+      row.map((cell) => {
+        if (cell.includes(findQuery)) {
+          const parts = cell.split(findQuery);
+          count += parts.length - 1;
+          return parts.join(replaceQuery);
+        }
+        return cell;
+      })
+    );
+    if (count > 0) {
+      commitSheets((prev) => ({ ...prev, [activeSheet]: nextGrid }));
+    }
     onNotify(
       count > 0 ? `Replaced ${count} occurrence(s) in ${activeSheet}` : `No matches for "${findQuery}"`,
       'info'
@@ -1375,7 +1461,7 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
             <p className="text-xs text-slate-300">
               Save your edits via Smart Save before closing &ldquo;{item.name}&rdquo;.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setUnsavedPromptOpen(false)}
@@ -1383,6 +1469,18 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
               >
                 Keep Editing
               </button>
+              {onDiscardClose && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnsavedPromptOpen(false);
+                    onDiscardClose();
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1412,6 +1510,7 @@ export const PresentationStudioEditor: React.FC<EditorCommonProps> = ({
   onSaved,
   onGoToFile,
   onOpenTrash,
+  onDiscardClose,
   beforeCloseGuardRef,
   onNotify,
 }) => {
@@ -1859,7 +1958,7 @@ export const PresentationStudioEditor: React.FC<EditorCommonProps> = ({
             <p className="text-xs text-slate-300">
               Save your slide edits via Smart Save before leaving &ldquo;{item.name}&rdquo;.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setUnsavedPromptOpen(false)}
@@ -1867,6 +1966,18 @@ export const PresentationStudioEditor: React.FC<EditorCommonProps> = ({
               >
                 Keep Editing
               </button>
+              {onDiscardClose && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnsavedPromptOpen(false);
+                    onDiscardClose();
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

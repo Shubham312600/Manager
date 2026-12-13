@@ -207,12 +207,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.4.0 (versionCode 11) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, and exceljs editors are configured', () => {
+test('Version bumped to 1.6.1 (versionCode 14) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, Cloud Storage redesign, Tools & Utilities upgrade, and exceljs editors are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.4.0');
+  assert.equal(pkg.version, '1.6.1');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -220,8 +220,8 @@ test('Version bumped to 1.4.0 (versionCode 11) and hardened Android bridge, Work
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.4\.0"/);
-  assert.match(buildGradle, /:\s*11\b/);
+  assert.match(buildGradle, /:\s*"1\.6\.1"/);
+  assert.match(buildGradle, /:\s*14\b/);
   assert.match(buildGradle, /androidx\.work:work-runtime/);
   assert.match(buildGradle, /androidx\.work:work-testing/);
   assert.doesNotMatch(
@@ -292,6 +292,26 @@ test('Version bumped to 1.4.0 (versionCode 11) and hardened Android bridge, Work
   assert.match(mainActivity, /queryMediaStoreCategory/);
   assert.match(mainActivity, /requestMediaStorePermissions/);
   assert.match(mainActivity, /nexus-media-permissions-updated/);
+  assert.match(mainActivity, /inspectLocalApk/);
+  assert.match(mainActivity, /listInstalledApps/);
+  assert.match(mainActivity, /launchInstalledApp/);
+  assert.match(mainActivity, /openAppSystemSettings/);
+  assert.match(mainActivity, /shareInstalledAppApk/);
+
+  const apkInspectorJava = readFile('android/app/src/main/java/com/nexus/filemanager/ApkInspector.java');
+  assert.match(apkInspectorJava, /getPackageArchiveInfo/);
+  assert.match(apkInspectorJava, /GET_SIGNING_CERTIFICATES/);
+
+  const installedAppsJava = readFile('android/app/src/main/java/com/nexus/filemanager/InstalledAppsManager.java');
+  assert.match(installedAppsJava, /ACTION_MAIN/);
+  assert.match(installedAppsJava, /CATEGORY_LAUNCHER/);
+  assert.match(installedAppsJava, /ACTION_APPLICATION_DETAILS_SETTINGS/);
+
+  const toolsHubCode = readFile('src/components/ToolsHubView.tsx');
+  assert.match(toolsHubCode, /TOOL_REGISTRY/);
+  assert.match(toolsHubCode, /ToolsCustomizeModal/);
+  assert.match(toolsHubCode, /ApkToolsWorkspace/);
+  assert.match(toolsHubCode, /SecurityToolsWorkspace/);
 
   const standaloneCode = readFile('src/lib/standaloneStorage.ts');
   assert.doesNotMatch(standaloneCode, /Welcome\.md/, 'Must not seed dummy Welcome.md file');
@@ -330,8 +350,16 @@ test('Version bumped to 1.4.0 (versionCode 11) and hardened Android bridge, Work
 
   const cloudViewCode = readFile('src/components/CloudStorageView.tsx');
   assert.doesNotMatch(cloudViewCode, /VITE_API_BASE_URL/, 'Cloud view must not show backend proxy error modal');
-  assert.match(cloudViewCode, /EmailAuthForm/);
-  assert.match(cloudViewCode, /AuthProviderBadge/);
+  assert.match(cloudViewCode, /CloudHeaderAndProfile/);
+  assert.match(cloudViewCode, /CloudUsageDashboard/);
+  assert.match(cloudViewCode, /ConnectedProvidersSection/);
+  assert.match(cloudViewCode, /CloudQuickActionModals/);
+  assert.match(cloudViewCode, /CloudActivityAndBookmarks/);
+  assert.match(cloudViewCode, /SecurityInfoModal/);
+
+  const cloudHeaderCode = readFile('src/components/cloud/CloudHeaderAndProfile.tsx');
+  assert.match(cloudHeaderCode, /EmailAuthForm/);
+  assert.match(cloudHeaderCode, /AuthProviderBadge/);
 
   const drawerCode = readFile('src/components/SlideDrawer.tsx');
   assert.match(drawerCode, /touchstart/);
