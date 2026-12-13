@@ -68,6 +68,7 @@ import {
   permanentlyDeleteRecycleEntries,
   renameItemOnDisk,
   restoreFromRecycleBin,
+  safeSaveFileOnDisk,
   scanForDuplicates,
   searchFiles,
 } from './server/lib/storageService';
@@ -90,7 +91,12 @@ import {
   runSyncPair,
   verifyAndRestoreBackup,
 } from './server/lib/cloudAndBackupService';
-import { redactSensitiveForLogs, resolveSafeSubpath, validateSingleName } from './server/lib/security';
+import {
+  buildContentDisposition,
+  redactSensitiveForLogs,
+  resolveSafeSubpath,
+  validateSingleName,
+} from './server/lib/security';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -277,9 +283,22 @@ async function startServer() {
       let totalBytes = 0;
       for (const file of uploadedFiles) {
         const safeName = validateSingleName(file.originalname);
-        const destFull = resolveSafeSubpath(destDir, safeName);
+        let finalName = safeName;
+        let destFull = resolveSafeSubpath(destDir, finalName);
+        if (fs.existsSync(destFull)) {
+          const lower = safeName.toLowerCase();
+          const doubleExt = ['.tar.gz', '.tar.bz2', '.tar.xz'].find((e) => lower.endsWith(e));
+          const ext = doubleExt || path.extname(safeName);
+          const base = ext ? safeName.slice(0, safeName.length - ext.length) : safeName;
+          let counter = 1;
+          while (fs.existsSync(destFull)) {
+            finalName = `${base} (${counter})${ext}`;
+            destFull = resolveSafeSubpath(destDir, finalName);
+            counter++;
+          }
+        }
         await fsp.writeFile(destFull, file.buffer);
-        saved.push(parentPath ? `${parentPath}/${safeName}` : safeName);
+        saved.push(parentPath ? `${parentPath}/${finalName}` : finalName);
         totalBytes += file.size;
       }
 
@@ -299,7 +318,7 @@ async function startServer() {
 
       res.json({ uploaded: saved });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
@@ -402,6 +421,7 @@ async function startServer() {
   });
 
   app.put('/api/files/content', async (req, res) => {
+    let tempPath: string | null = null;
     try {
       const {
         providerId = 'local_internal',
@@ -414,21 +434,35 @@ async function startServer() {
         itemPath: string;
         content: string;
       };
+      if (!itemPath || typeof content !== 'string') {
+        return res.status(400).json({ error: 'itemPath and text content are required.' });
+      }
       const rootDir = getRootDirForProvider(providerId, accountId);
       const cleanRel = normalizeRelPath(itemPath);
       const fullPath = resolveSafeSubpath(rootDir, cleanRel);
+      if (fs.existsSync(fullPath)) {
+        const existingStat = await fsp.lstat(fullPath);
+        if (existingStat.isDirectory()) {
+          return res.status(400).json({ error: 'Cannot write text content to a directory path.' });
+        }
+      }
       await fsp.mkdir(path.dirname(fullPath), { recursive: true });
-      const tempPath = `${fullPath}.tmp_${Date.now()}`;
+      tempPath = `${fullPath}.tmp_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
       await fsp.writeFile(tempPath, content, 'utf8');
       await fsp.rename(tempPath, fullPath);
+      tempPath = null;
       const stat = await fsp.stat(fullPath);
       res.json({ path: cleanRel, size: stat.size, modifiedAt: Math.round(stat.mtimeMs) });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      if (tempPath) {
+        await fsp.unlink(tempPath).catch(() => {});
+      }
+      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
   app.put('/api/files/binary', async (req, res) => {
+    let tempPath: string | null = null;
     try {
       const {
         providerId = 'local_internal',
@@ -447,16 +481,107 @@ async function startServer() {
       const rootDir = getRootDirForProvider(providerId, accountId);
       const cleanRel = normalizeRelPath(itemPath);
       const fullPath = resolveSafeSubpath(rootDir, cleanRel);
+      if (fs.existsSync(fullPath)) {
+        const existingStat = await fsp.lstat(fullPath);
+        if (existingStat.isDirectory()) {
+          return res.status(400).json({ error: 'Cannot write binary data to a directory path.' });
+        }
+      }
       await fsp.mkdir(path.dirname(fullPath), { recursive: true });
-      const cleanedBase64 = base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64;
-      const buf = Buffer.from(cleanedBase64.replace(/\s+/g, ''), 'base64');
-      const tempPath = `${fullPath}.tmp_${Date.now()}`;
+      const cleanedBase64 = (base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64).replace(
+        /\s+/g,
+        ''
+      );
+      if (cleanedBase64.length > 0 && !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64)) {
+        return res.status(400).json({ error: 'Invalid base64 binary payload.' });
+      }
+      const buf = Buffer.from(cleanedBase64, 'base64');
+      tempPath = `${fullPath}.tmp_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
       await fsp.writeFile(tempPath, buf);
       await fsp.rename(tempPath, fullPath);
+      tempPath = null;
       const stat = await fsp.stat(fullPath);
       res.json({ path: cleanRel, size: stat.size, modifiedAt: Math.round(stat.mtimeMs) });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      if (tempPath) {
+        await fsp.unlink(tempPath).catch(() => {});
+      }
+      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+    }
+  });
+
+  app.post('/api/files/smart-save', async (req, res) => {
+    try {
+      const {
+        providerId = 'local_internal',
+        accountId = null,
+        originalPath,
+        mode = 'copy',
+        targetPath,
+        content,
+        base64,
+        overwriteCopy = false,
+        formatLabel,
+        simulateStep6Failure = false,
+      } = req.body as {
+        providerId?: StorageProviderId;
+        accountId?: string | null;
+        originalPath: string;
+        mode: 'copy' | 'replace_with_trash';
+        targetPath?: string;
+        content?: string;
+        base64?: string;
+        overwriteCopy?: boolean;
+        formatLabel?: string;
+        simulateStep6Failure?: boolean;
+      };
+      if (!originalPath) {
+        return res.status(400).json({ error: 'originalPath is required for Smart Save.' });
+      }
+      if (mode !== 'copy' && mode !== 'replace_with_trash') {
+        return res.status(400).json({ error: 'Invalid Smart Save mode.' });
+      }
+      let data: Buffer;
+      if (typeof base64 === 'string') {
+        const cleaned = (base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64).replace(
+          /\s+/g,
+          ''
+        );
+        if (cleaned.length > 0 && !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+          return res.status(400).json({ error: 'Invalid base64 binary payload.' });
+        }
+        data = Buffer.from(cleaned, 'base64');
+      } else if (typeof content === 'string') {
+        data = Buffer.from(content, 'utf8');
+      } else {
+        return res.status(400).json({ error: 'Either content or base64 payload is required.' });
+      }
+
+      const result = await safeSaveFileOnDisk({
+        providerId,
+        accountId,
+        originalPath,
+        mode,
+        targetPath,
+        data,
+        allowAutoUniqueCopy: Boolean(req.body?.allowAutoUniqueCopy || overwriteCopy),
+        simulateStep6Failure: Boolean(simulateStep6Failure),
+      });
+
+      if (!result.ok) {
+        return res.status(500).json(result);
+      }
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message;
+      if (msg.startsWith('CONFLICT:')) {
+        return res.status(409).json({
+          conflict: true,
+          itemName: msg.slice('CONFLICT:'.length),
+          error: `A file already exists at "${msg.slice('CONFLICT:'.length)}". Choose a different name or allow overwrite.`,
+        });
+      }
+      res.status(400).json({ error: redactSensitiveForLogs(msg) });
     }
   });
 
@@ -475,14 +600,55 @@ async function startServer() {
       const detectedMime = (mime.lookup(fullPath) || 'application/octet-stream').toString();
       res.setHeader('Content-Type', detectedMime);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      const filename = path.basename(fullPath).replace(/"/g, '');
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader(
         'Content-Disposition',
-        `${download ? 'attachment' : 'inline'}; filename="${filename}"`
+        buildContentDisposition(download ? 'attachment' : 'inline', path.basename(fullPath))
       );
-      fs.createReadStream(fullPath).pipe(res);
+
+      const rangeHeader = req.headers.range;
+      let start = 0;
+      let end = Math.max(0, stat.size - 1);
+      if (rangeHeader && stat.size > 0 && !download) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (match) {
+          const parsedStart = match[1] ? Number(match[1]) : 0;
+          const parsedEnd = match[2] ? Number(match[2]) : stat.size - 1;
+          if (
+            !Number.isFinite(parsedStart) ||
+            !Number.isFinite(parsedEnd) ||
+            parsedStart < 0 ||
+            parsedStart >= stat.size ||
+            parsedEnd < parsedStart
+          ) {
+            res.setHeader('Content-Range', `bytes */${stat.size}`);
+            return res.status(416).end();
+          }
+          start = parsedStart;
+          end = Math.min(parsedEnd, stat.size - 1);
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+        }
+      } else {
+        res.setHeader('Content-Length', String(stat.size));
+      }
+
+      if (stat.size === 0) {
+        return res.end();
+      }
+
+      const stream = fs.createReadStream(fullPath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed while streaming file content.' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
     } catch (err) {
-      res.status(404).json({ error: (err as Error).message });
+      res.status(404).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
@@ -614,7 +780,19 @@ async function startServer() {
       const parentRel = relPath.includes('/')
         ? relPath.slice(0, relPath.lastIndexOf('/'))
         : '';
-      const parentPath = parentRel ? `/Internal Storage/${parentRel}/` : '/Internal Storage/';
+      const providerRootLabel: Record<string, string> = {
+        local_internal: 'Internal Storage',
+        local_sdcard: 'SD Card',
+        local_usb: 'USB OTG',
+        cloud_gdrive: 'Google Drive',
+        cloud_webdav: 'WebDAV',
+        cloud_dropbox: 'Dropbox',
+        cloud_onedrive: 'OneDrive',
+        cloud_sftp: 'SFTP',
+        cloud_s3: 'S3 Storage',
+      };
+      const rootLabel = providerRootLabel[providerId] || 'Storage';
+      const parentPath = parentRel ? `/${rootLabel}/${parentRel}/` : `/${rootLabel}/`;
 
       res.json({
         name: path.basename(fullPath),
@@ -639,7 +817,7 @@ async function startServer() {
         folderCount,
       });
     } catch (err) {
-      res.status(404).json({ error: (err as Error).message });
+      res.status(404).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
@@ -973,17 +1151,19 @@ async function startServer() {
         archivePath,
         destDir = '',
         selectedEntries,
+        conflictPolicy = 'rename',
       } = req.body as {
         providerId?: StorageProviderId;
         accountId?: string | null;
         archivePath: string;
         destDir: string;
         selectedEntries?: string[];
+        conflictPolicy?: 'rename' | 'skip' | 'overwrite' | 'fail';
       };
       const rootDir = getRootDirForProvider(providerId, accountId);
       const archiveFull = resolveSafeSubpath(rootDir, normalizeRelPath(archivePath));
       const destFull = resolveSafeSubpath(rootDir, normalizeRelPath(destDir));
-      const result = await extractArchive(archiveFull, destFull, selectedEntries);
+      const result = await extractArchive(archiveFull, destFull, selectedEntries, conflictPolicy);
 
       recordOperation(db, {
         id: crypto.randomUUID(),
@@ -1000,7 +1180,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
@@ -1056,14 +1236,19 @@ async function startServer() {
 
   app.post('/api/recycle-bin/restore', async (req, res) => {
     try {
-      const { ids = [], conflictPolicy = 'rename' } = req.body as {
+      const {
+        ids = [],
+        conflictPolicy = 'rename',
+        destDir,
+      } = req.body as {
         ids: string[];
         conflictPolicy?: 'rename' | 'replace' | 'skip';
+        destDir?: string;
       };
-      const result = await restoreFromRecycleBin(ids, conflictPolicy);
+      const result = await restoreFromRecycleBin(ids, conflictPolicy, destDir);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
     }
   });
 
@@ -1435,7 +1620,7 @@ async function startServer() {
   void DEFAULT_PREFERENCES;
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Nexus File Manager running at http://localhost:${PORT}`);
+    console.log(`ZManager running at http://localhost:${PORT}`);
   });
 }
 

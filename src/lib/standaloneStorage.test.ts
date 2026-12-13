@@ -60,3 +60,40 @@ test('standaloneApi supports full local file lifecycle, manual ordering, prefere
   // Restore theme default
   await standaloneApi.updatePreferences({ theme: 'dark' });
 });
+
+test('standaloneApi.smartSave supports verified Copy, Replace Original to Trash, and Restore to Another Folder', async () => {
+  await standaloneApi.createFolder('local_internal', null, '', 'SmartDir');
+  await standaloneApi.createFile('local_internal', null, 'SmartDir', 'doc.txt', 'v1 original');
+
+  // Save as New Copy
+  const copyRes = await standaloneApi.smartSave({
+    providerId: 'local_internal',
+    accountId: null,
+    originalPath: 'SmartDir/doc.txt',
+    targetPath: 'SmartDir/doc_edited.txt',
+    mode: 'copy',
+    content: 'v2 copy',
+    overwriteCopy: false,
+  });
+  assert.equal(copyRes.ok, true);
+  assert.equal(copyRes.savedPath, 'SmartDir/doc_edited.txt');
+  assert.equal((await standaloneApi.readTextContent('local_internal', null, 'SmartDir/doc.txt')).content, 'v1 original');
+
+  // Replace Original & move original to Trash
+  const replaceRes = await standaloneApi.smartSave({
+    providerId: 'local_internal',
+    accountId: null,
+    originalPath: 'SmartDir/doc.txt',
+    mode: 'replace_with_trash',
+    content: 'v3 replaced',
+  });
+  assert.equal(replaceRes.ok, true);
+  assert.equal(replaceRes.trashEntry?.originReason, 'replaced_original');
+  assert.equal((await standaloneApi.readTextContent('local_internal', null, 'SmartDir/doc.txt')).content, 'v3 replaced');
+
+  // Restore replaced original to another folder
+  const restoreRes = await standaloneApi.restoreRecycleBin([replaceRes.trashEntry!.id], 'rename', 'RestoredCopy');
+  assert.equal(restoreRes.restored[0], 'RestoredCopy/doc.txt');
+  assert.equal((await standaloneApi.readTextContent('local_internal', null, 'RestoredCopy/doc.txt')).content, 'v1 original');
+});
+

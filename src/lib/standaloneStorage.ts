@@ -27,6 +27,8 @@ import type {
   OfflineCacheEntry,
   OperationRecord,
   RecycleBinEntry,
+  SmartSaveMode,
+  SmartSaveResult,
   StorageAnalysisReport,
   StorageItem,
   StorageLocation,
@@ -39,6 +41,9 @@ import type {
 import type { CloudProviderCatalogItem, DirectoryResponse, OverviewResponse } from './api';
 
 const STATE_KEY = 'nexus_standalone_state_v1';
+const NATIVE_TRASH_DIR = '.zmanager_trash';
+const NATIVE_TEMP_DIR = '.zmanager_temp';
+const NATIVE_RECOVERY_DIR = '.zmanager_recovery';
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   theme: 'dark',
@@ -84,10 +89,17 @@ interface StandaloneState {
   bookmarks: BookmarkEntry[];
   favorites: FavoriteEntry[];
   associations: AppAssociationRecord[];
-  recycleBin: Array<RecycleBinEntry & { content?: string; isBase64?: boolean }>;
+  recycleBin: Array<
+    RecycleBinEntry & {
+      content?: string;
+      isBase64?: boolean;
+      children?: VirtualFileNode[];
+    }
+  >;
   operations: OperationRecord[];
   excludedFolders: string[];
   backups: BackupRecord[];
+  backupsData?: Record<string, string>;
   virtualFiles: Record<string, VirtualFileNode>;
 }
 
@@ -105,13 +117,23 @@ function readRawStorage(key: string): string | null {
 }
 
 function writeRawStorage(key: string, value: string): void {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
       window.localStorage.setItem(key, value);
       return;
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (
+        name === 'QuotaExceededError' ||
+        name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        (err instanceof DOMException && (err.code === 22 || err.code === 1014))
+      ) {
+        throw new Error(
+          'Browser storage quota exceeded. Delete unused files or empty the Recycle Bin to free space.'
+        );
+      }
+      // Fall back to memory storage only if localStorage is blocked by privacy policy
     }
-  } catch {
-    // Fallback to in-memory storage
   }
   memoryStorage.set(key, value);
 }
@@ -129,6 +151,7 @@ function createInitialState(): StandaloneState {
     operations: [],
     excludedFolders: [],
     backups: [],
+    backupsData: {},
     virtualFiles: {},
   };
 }
@@ -157,6 +180,7 @@ function loadState(): StandaloneState {
       operations: Array.isArray(parsed.operations) ? parsed.operations : [],
       excludedFolders: Array.isArray(parsed.excludedFolders) ? parsed.excludedFolders : [],
       backups: Array.isArray(parsed.backups) ? parsed.backups : [],
+      backupsData: parsed.backupsData && typeof parsed.backupsData === 'object' ? parsed.backupsData : {},
       virtualFiles: parsed.virtualFiles || initial.virtualFiles,
     };
   } catch {
@@ -168,6 +192,97 @@ function loadState(): StandaloneState {
 
 function saveState(state: StandaloneState): void {
   writeRawStorage(STATE_KEY, JSON.stringify(state));
+}
+
+function validateItemName(name: string): string {
+  const trimmed = (name || '').trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') {
+    throw new Error('Invalid file or folder name.');
+  }
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    throw new Error('Name cannot contain path separators.');
+  }
+  return trimmed;
+}
+
+function splitBaseAndExt(name: string): { base: string; ext: string } {
+  const lower = name.toLowerCase();
+  const doubleExt = ['.tar.gz', '.tar.bz2', '.tar.xz'].find((e) => lower.endsWith(e));
+  if (doubleExt) {
+    return { base: name.slice(0, name.length - doubleExt.length), ext: name.slice(name.length - doubleExt.length) };
+  }
+  const idx = name.lastIndexOf('.');
+  if (idx <= 0 || idx === name.length - 1) return { base: name, ext: '' };
+  return { base: name.slice(0, idx), ext: name.slice(idx) };
+}
+
+function generateUniqueVirtualPath(state: StandaloneState, candidatePath: string): string {
+  const clean = normalizePath(candidatePath);
+  if (!state.virtualFiles[clean]) return clean;
+  const parent = getParentPath(clean);
+  const { base, ext } = splitBaseAndExt(getBaseName(clean));
+  let counter = 1;
+  while (counter < 10000) {
+    const next = joinPath(parent, `${base} (${counter})${ext}`);
+    if (!state.virtualFiles[next]) return next;
+    counter++;
+  }
+  return joinPath(parent, `${base}_${Date.now()}${ext}`);
+}
+
+function bytesToBase64Chunked(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let binary = '';
+    const chunkSize = 0x2000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
+function base64ToBytesSafe(base64: string): Uint8Array {
+  const cleaned = (base64.includes(',') ? base64.slice(base64.indexOf(',') + 1) : base64).replace(
+    /\s+/g,
+    ''
+  );
+  if (typeof atob === 'function') {
+    const bin = atob(cleaned);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  const buf = Buffer.from(cleaned, 'base64');
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function decodeBase64ToUtf8(base64: string): string {
+  const bytes = base64ToBytesSafe(base64);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+async function nativePathExists(directory: Directory, targetPath: string): Promise<boolean> {
+  try {
+    await Filesystem.stat({ path: targetPath, directory });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveNativeUniquePath(directory: Directory, candidatePath: string): Promise<string> {
+  const clean = normalizePath(candidatePath);
+  if (!(await nativePathExists(directory, clean))) return clean;
+  const parent = getParentPath(clean);
+  const { base, ext } = splitBaseAndExt(getBaseName(clean));
+  let counter = 1;
+  while (counter < 10000) {
+    const next = joinPath(parent, `${base} (${counter})${ext}`);
+    if (!(await nativePathExists(directory, next))) return next;
+    counter++;
+  }
+  return joinPath(parent, `${base}_${Date.now()}${ext}`);
 }
 
 function normalizePath(p: string): string {
@@ -782,12 +897,19 @@ export const standaloneApi = {
     parentPath: string,
     name: string
   ): Promise<{ path: string }> {
+    const safeName = validateItemName(name);
     const state = loadState();
-    const targetPath = joinPath(parentPath, name);
+    const targetPath = joinPath(parentPath, safeName);
     if (isNativeFilesystemAvailable()) {
       const directory = await getNativeBaseDirectory();
+      if (await nativePathExists(directory, targetPath)) {
+        throw new Error(`An item named "${safeName}" already exists.`);
+      }
       await Filesystem.mkdir({ path: targetPath, directory, recursive: true });
     } else {
+      if (state.virtualFiles[targetPath]) {
+        throw new Error(`An item named "${safeName}" already exists.`);
+      }
       const now = Date.now();
       state.virtualFiles[targetPath] = {
         path: targetPath,
@@ -798,7 +920,7 @@ export const standaloneApi = {
         modifiedAt: now,
       };
     }
-    addOp(state, 'copy', `Created folder ${name}`, targetPath);
+    addOp(state, 'copy', `Created folder ${safeName}`, targetPath);
     saveState(state);
     return { path: targetPath };
   },
@@ -810,10 +932,14 @@ export const standaloneApi = {
     name: string,
     content = ''
   ): Promise<{ path: string }> {
+    const safeName = validateItemName(name);
     const state = loadState();
-    const targetPath = joinPath(parentPath, name);
+    const targetPath = joinPath(parentPath, safeName);
     if (isNativeFilesystemAvailable()) {
       const directory = await getNativeBaseDirectory();
+      if (await nativePathExists(directory, targetPath)) {
+        throw new Error(`A file named "${safeName}" already exists.`);
+      }
       await Filesystem.writeFile({
         path: targetPath,
         data: content,
@@ -822,6 +948,9 @@ export const standaloneApi = {
         recursive: true,
       });
     } else {
+      if (state.virtualFiles[targetPath]) {
+        throw new Error(`A file named "${safeName}" already exists.`);
+      }
       const now = Date.now();
       state.virtualFiles[targetPath] = {
         path: targetPath,
@@ -832,7 +961,7 @@ export const standaloneApi = {
         modifiedAt: now,
       };
     }
-    addOp(state, 'upload', `Created ${name}`, targetPath, undefined, content.length);
+    addOp(state, 'upload', `Created ${safeName}`, targetPath, undefined, content.length);
     saveState(state);
     return { path: targetPath };
   },
@@ -846,21 +975,23 @@ export const standaloneApi = {
     const state = loadState();
     const uploaded: string[] = [];
     for (const file of Array.from(files)) {
-      const targetPath = joinPath(parentPath, file.name);
+      const safeName = validateItemName(file.name);
+      const rawTargetPath = joinPath(parentPath, safeName);
       const buf = new Uint8Array(await file.arrayBuffer());
-      let binary = '';
-      for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
-      const base64 = btoa(binary);
+      const base64 = bytesToBase64Chunked(buf);
 
       if (isNativeFilesystemAvailable()) {
         const directory = await getNativeBaseDirectory();
+        const targetPath = await resolveNativeUniquePath(directory, rawTargetPath);
         await Filesystem.writeFile({
           path: targetPath,
           data: base64,
           directory,
           recursive: true,
         });
+        uploaded.push(targetPath);
       } else {
+        const targetPath = generateUniqueVirtualPath(state, rawTargetPath);
         const now = Date.now();
         state.virtualFiles[targetPath] = {
           path: targetPath,
@@ -871,8 +1002,8 @@ export const standaloneApi = {
           createdAt: now,
           modifiedAt: now,
         };
+        uploaded.push(targetPath);
       }
-      uploaded.push(targetPath);
     }
     addOp(state, 'upload', `Uploaded ${uploaded.length} file(s)`, normalizePath(parentPath));
     saveState(state);
@@ -885,13 +1016,21 @@ export const standaloneApi = {
     itemPath: string,
     newName: string
   ): Promise<{ path: string }> {
+    const safeName = validateItemName(newName);
     const state = loadState();
     const oldPath = normalizePath(itemPath);
     const parent = getParentPath(oldPath);
-    const newPath = joinPath(parent, newName);
+    const newPath = joinPath(parent, safeName);
+
+    if (oldPath === newPath) {
+      return { path: newPath };
+    }
 
     if (isNativeFilesystemAvailable()) {
       const directory = await getNativeBaseDirectory();
+      if (await nativePathExists(directory, newPath)) {
+        throw new Error(`An item named "${safeName}" already exists.`);
+      }
       await Filesystem.rename({
         from: oldPath,
         to: newPath,
@@ -901,6 +1040,9 @@ export const standaloneApi = {
     } else {
       const existing = state.virtualFiles[oldPath];
       if (!existing) throw new Error('Item not found');
+      if (state.virtualFiles[newPath]) {
+        throw new Error(`An item named "${safeName}" already exists.`);
+      }
       const nextFiles: Record<string, VirtualFileNode> = {};
       for (const [k, node] of Object.entries(state.virtualFiles)) {
         if (k === oldPath) {
@@ -915,14 +1057,38 @@ export const standaloneApi = {
       state.virtualFiles = nextFiles;
     }
 
-    // Preserve manual order slot on rename
+    // Preserve manual order slot, favorites, bookmarks, and excluded folders on rename
     const key = scopeKey(providerId, accountId, parent);
     if (state.manualOrders[key]) {
       state.manualOrders[key] = state.manualOrders[key].map((row) =>
         row.childItemId === oldPath ? { ...row, childItemId: newPath, updatedAt: Date.now() } : row
       );
     }
-    addOp(state, 'rename', `Renamed to ${newName}`, oldPath, newPath);
+    state.favorites = state.favorites.map((fav) => {
+      if (fav.storageProviderId !== providerId) return fav;
+      if (fav.itemPath === oldPath) return { ...fav, itemPath: newPath, itemName: safeName };
+      if (fav.itemPath.startsWith(`${oldPath}/`)) {
+        return { ...fav, itemPath: `${newPath}${fav.itemPath.slice(oldPath.length)}` };
+      }
+      return fav;
+    });
+    state.bookmarks = state.bookmarks.map((bm) => {
+      if (bm.storageProviderId !== providerId) return bm;
+      const cleanBm = normalizePath(bm.targetPath);
+      if (cleanBm === oldPath) return { ...bm, targetPath: newPath };
+      if (cleanBm.startsWith(`${oldPath}/`)) {
+        return { ...bm, targetPath: `${newPath}${cleanBm.slice(oldPath.length)}` };
+      }
+      return bm;
+    });
+    state.excludedFolders = state.excludedFolders.map((ex) => {
+      const cleanEx = normalizePath(ex);
+      if (cleanEx === oldPath) return newPath;
+      if (cleanEx.startsWith(`${oldPath}/`)) return `${newPath}${cleanEx.slice(oldPath.length)}`;
+      return ex;
+    });
+
+    addOp(state, 'rename', `Renamed to ${safeName}`, oldPath, newPath);
     saveState(state);
     return { path: newPath };
   },
@@ -940,16 +1106,59 @@ export const standaloneApi = {
     const state = loadState();
     const processed: string[] = [];
     const skipped: string[] = [];
+    const cleanDestDir = normalizePath(payload.destDir);
 
     for (const rawSrc of payload.sourcePaths) {
       const src = normalizePath(rawSrc);
-      const dest = joinPath(payload.destDir, getBaseName(src));
+      const baseName = getBaseName(src);
+      let dest = joinPath(cleanDestDir, baseName);
+
       if (src === dest) {
-        skipped.push(src);
-        continue;
+        if (payload.action === 'move') {
+          skipped.push(src);
+          continue;
+        }
+        if (payload.conflictPolicy === 'fail') {
+          const err = new Error(`CONFLICT:${baseName}`) as Error & { status?: number; payload?: unknown };
+          err.status = 409;
+          err.payload = { conflict: true, itemName: baseName };
+          throw err;
+        }
+        if (payload.conflictPolicy === 'skip') {
+          skipped.push(src);
+          continue;
+        }
       }
+
+      if (dest === src || dest.startsWith(`${src}/`)) {
+        throw new Error(`Cannot ${payload.action} "${baseName}" inside itself.`);
+      }
+
       if (isNativeFilesystemAvailable()) {
         const directory = await getNativeBaseDirectory();
+        const exists = await nativePathExists(directory, dest);
+        if (exists) {
+          if (payload.conflictPolicy === 'fail') {
+            const err = new Error(`CONFLICT:${baseName}`) as Error & { status?: number; payload?: unknown };
+            err.status = 409;
+            err.payload = { conflict: true, itemName: baseName };
+            throw err;
+          }
+          if (payload.conflictPolicy === 'skip') {
+            skipped.push(src);
+            continue;
+          }
+          if (payload.conflictPolicy === 'rename') {
+            dest = await resolveNativeUniquePath(directory, dest);
+          } else if (payload.conflictPolicy === 'replace') {
+            const st = await Filesystem.stat({ path: dest, directory }).catch(() => null);
+            if (st?.type === 'directory') {
+              await Filesystem.rmdir({ path: dest, directory, recursive: true });
+            } else {
+              await Filesystem.deleteFile({ path: dest, directory }).catch(() => {});
+            }
+          }
+        }
         if (payload.action === 'copy') {
           await Filesystem.copy({ from: src, to: dest, directory, toDirectory: directory });
         } else {
@@ -961,9 +1170,39 @@ export const standaloneApi = {
           skipped.push(src);
           continue;
         }
-        state.virtualFiles[dest] = { ...node, path: dest, modifiedAt: Date.now() };
+        if (state.virtualFiles[dest]) {
+          if (payload.conflictPolicy === 'fail') {
+            const err = new Error(`CONFLICT:${baseName}`) as Error & { status?: number; payload?: unknown };
+            err.status = 409;
+            err.payload = { conflict: true, itemName: baseName };
+            throw err;
+          }
+          if (payload.conflictPolicy === 'skip') {
+            skipped.push(src);
+            continue;
+          }
+          if (payload.conflictPolicy === 'rename') {
+            dest = generateUniqueVirtualPath(state, dest);
+          } else if (payload.conflictPolicy === 'replace') {
+            delete state.virtualFiles[dest];
+            for (const k of Object.keys(state.virtualFiles)) {
+              if (k.startsWith(`${dest}/`)) delete state.virtualFiles[k];
+            }
+          }
+        }
+
+        const now = Date.now();
+        const matchingEntries = Object.entries(state.virtualFiles).filter(
+          ([k]) => k === src || k.startsWith(`${src}/`)
+        );
+        for (const [origKey, origNode] of matchingEntries) {
+          const nextKey = origKey === src ? dest : `${dest}${origKey.slice(src.length)}`;
+          state.virtualFiles[nextKey] = { ...origNode, path: nextKey, modifiedAt: now };
+        }
         if (payload.action === 'move') {
-          delete state.virtualFiles[src];
+          for (const [origKey] of matchingEntries) {
+            delete state.virtualFiles[origKey];
+          }
         }
       }
       processed.push(dest);
@@ -984,11 +1223,13 @@ export const standaloneApi = {
     providerId: StorageProviderId,
     accountId: string | null,
     paths: string[],
-    permanent = false
-  ): Promise<{ deletedCount: number; recycledCount: number }> {
+    permanent = false,
+    originReason: 'deleted' | 'replaced_original' = 'deleted'
+  ): Promise<{ deletedCount: number; recycledCount: number; entries: RecycleBinEntry[] }> {
     const state = loadState();
     let deletedCount = 0;
     let recycledCount = 0;
+    const entries: RecycleBinEntry[] = [];
 
     for (const rawPath of paths) {
       const cleanPath = normalizePath(rawPath);
@@ -1006,15 +1247,26 @@ export const standaloneApi = {
           // Proceed with delete attempt
         }
 
-        if (isDir) {
-          await Filesystem.rmdir({ path: cleanPath, directory, recursive: true });
+        if (permanent) {
+          if (isDir) {
+            await Filesystem.rmdir({ path: cleanPath, directory, recursive: true });
+          } else {
+            await Filesystem.deleteFile({ path: cleanPath, directory });
+          }
+          deletedCount += 1;
         } else {
-          await Filesystem.deleteFile({ path: cleanPath, directory });
-        }
-        deletedCount += 1;
-        if (!permanent) {
-          state.recycleBin.unshift({
-            id: makeId('rb'),
+          const id = makeId('rb');
+          const storedBlobName = `${id}_${name}`;
+          const trashPath = joinPath(NATIVE_TRASH_DIR, storedBlobName);
+          await Filesystem.mkdir({ path: NATIVE_TRASH_DIR, directory, recursive: true }).catch(() => {});
+          await Filesystem.rename({
+            from: cleanPath,
+            to: trashPath,
+            directory,
+            toDirectory: directory,
+          });
+          const entry: RecycleBinEntry = {
+            id,
             originalPath: cleanPath,
             originalName: name,
             storageProviderId: providerId,
@@ -1023,16 +1275,27 @@ export const standaloneApi = {
             size,
             isDirectory: isDir,
             mimeType: inferMimeType(name, isDir),
-            storedBlobName: cleanPath,
-          });
+            storedBlobName,
+            originReason,
+          };
+          state.recycleBin.unshift(entry);
+          entries.push(entry);
+          deletedCount += 1;
           recycledCount += 1;
         }
       } else {
         const node = state.virtualFiles[cleanPath];
         if (node) {
+          const children: VirtualFileNode[] = [];
+          for (const [k, child] of Object.entries(state.virtualFiles)) {
+            if (k.startsWith(`${cleanPath}/`)) {
+              children.push({ ...child });
+            }
+          }
           if (!permanent) {
-            state.recycleBin.unshift({
-              id: makeId('rb'),
+            const id = makeId('rb');
+            const entry = {
+              id,
               originalPath: cleanPath,
               originalName: name,
               storageProviderId: providerId,
@@ -1041,15 +1304,19 @@ export const standaloneApi = {
               size: node.size,
               isDirectory: node.isDirectory,
               mimeType: inferMimeType(name, node.isDirectory),
-              storedBlobName: cleanPath,
+              storedBlobName: `${id}_${name}`,
+              originReason,
               content: node.content,
               isBase64: node.isBase64,
-            });
+              children: children.length > 0 ? children : undefined,
+            };
+            state.recycleBin.unshift(entry);
+            entries.push(entry);
             recycledCount += 1;
           }
           delete state.virtualFiles[cleanPath];
-          for (const k of Object.keys(state.virtualFiles)) {
-            if (k.startsWith(`${cleanPath}/`)) delete state.virtualFiles[k];
+          for (const child of children) {
+            delete state.virtualFiles[child.path];
           }
           deletedCount += 1;
         }
@@ -1058,7 +1325,7 @@ export const standaloneApi = {
 
     addOp(state, 'delete', `Deleted ${deletedCount} item(s)`, paths[0] || '');
     saveState(state);
-    return { deletedCount, recycledCount };
+    return { deletedCount, recycledCount, entries };
   },
 
   async readTextContent(
@@ -1100,7 +1367,7 @@ export const standaloneApi = {
     const state = loadState();
     const node = state.virtualFiles[cleanPath];
     if (!node || node.isDirectory) throw new Error('File not found');
-    const content = node.isBase64 ? atob(node.content) : node.content;
+    const content = node.isBase64 ? decodeBase64ToUtf8(node.content) : node.content;
     return {
       path: cleanPath,
       name,
@@ -1135,6 +1402,9 @@ export const standaloneApi = {
     } else {
       const state = loadState();
       const existing = state.virtualFiles[cleanPath];
+      if (existing?.isDirectory) {
+        throw new Error('Cannot write text content to a directory path.');
+      }
       state.virtualFiles[cleanPath] = {
         path: cleanPath,
         isDirectory: false,
@@ -1173,6 +1443,9 @@ export const standaloneApi = {
     } else {
       const state = loadState();
       const existing = state.virtualFiles[cleanPath];
+      if (existing?.isDirectory) {
+        throw new Error('Cannot write binary content to a directory path.');
+      }
       state.virtualFiles[cleanPath] = {
         ...existing,
         path: cleanPath,
@@ -1187,6 +1460,326 @@ export const standaloneApi = {
     }
 
     return { path: cleanPath, size, modifiedAt: now };
+  },
+
+  async smartSave(payload: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    originalPath: string;
+    mode: SmartSaveMode;
+    targetPath?: string;
+    content?: string;
+    base64?: string;
+    overwriteCopy?: boolean;
+    formatLabel?: string;
+    simulateStep6Failure?: boolean;
+  }): Promise<SmartSaveResult> {
+    const cleanOriginal = normalizePath(payload.originalPath);
+    const isBinary = typeof payload.base64 === 'string';
+    const normalizedBase64 = isBinary
+      ? (payload.base64!.includes(',')
+          ? payload.base64!.slice(payload.base64!.indexOf(',') + 1)
+          : payload.base64!
+        ).replace(/\s+/g, '')
+      : '';
+    const textContent = !isBinary ? payload.content ?? '' : '';
+    const byteSize = isBinary
+      ? Math.max(
+          0,
+          Math.floor((normalizedBase64.length * 3) / 4) -
+            (normalizedBase64.endsWith('==') ? 2 : normalizedBase64.endsWith('=') ? 1 : 0)
+        )
+      : new TextEncoder().encode(textContent).byteLength;
+
+    const now = Date.now();
+
+    // Mode 1: Save as New Copy (original untouched, no silent overwrite)
+    if (payload.mode === 'copy') {
+      const parent = getParentPath(cleanOriginal);
+      const { base, ext } = splitBaseAndExt(getBaseName(cleanOriginal));
+      const desiredTarget = normalizePath(
+        payload.targetPath || joinPath(parent, `${base}_edited${ext}`)
+      );
+      if (desiredTarget === cleanOriginal) {
+        throw new Error('Copy target cannot be the same path as the original file.');
+      }
+
+      if (isNativeFilesystemAvailable()) {
+        const directory = await getNativeBaseDirectory();
+        if (!payload.overwriteCopy && (await nativePathExists(directory, desiredTarget))) {
+          const err = new Error(`CONFLICT:${getBaseName(desiredTarget)}`) as Error & {
+            status?: number;
+            payload?: unknown;
+          };
+          err.status = 409;
+          err.payload = { conflict: true, itemName: getBaseName(desiredTarget) };
+          throw err;
+        }
+        await Filesystem.writeFile({
+          path: desiredTarget,
+          data: isBinary ? normalizedBase64 : textContent,
+          directory,
+          encoding: isBinary ? undefined : Encoding.UTF8,
+          recursive: true,
+        });
+        const st = await Filesystem.stat({ path: desiredTarget, directory });
+        const state = loadState();
+        addOp(state, 'smart_save', `Saved copy ${getBaseName(desiredTarget)}`, cleanOriginal, desiredTarget, byteSize);
+        saveState(state);
+        return {
+          ok: true,
+          mode: 'copy',
+          savedPath: desiredTarget,
+          savedName: getBaseName(desiredTarget),
+          size: st.size || byteSize,
+          modifiedAt: st.mtime || now,
+          verified: true,
+          message: `Saved new copy "${getBaseName(desiredTarget)}" (original unchanged).`,
+        };
+      }
+
+      const state = loadState();
+      if (!payload.overwriteCopy && state.virtualFiles[desiredTarget]) {
+        const err = new Error(`CONFLICT:${getBaseName(desiredTarget)}`) as Error & {
+          status?: number;
+          payload?: unknown;
+        };
+        err.status = 409;
+        err.payload = { conflict: true, itemName: getBaseName(desiredTarget) };
+        throw err;
+      }
+      state.virtualFiles[desiredTarget] = {
+        path: desiredTarget,
+        isDirectory: false,
+        content: isBinary ? normalizedBase64 : textContent,
+        isBase64: isBinary,
+        size: byteSize,
+        createdAt: now,
+        modifiedAt: now,
+      };
+      addOp(state, 'smart_save', `Saved copy ${getBaseName(desiredTarget)}`, cleanOriginal, desiredTarget, byteSize);
+      saveState(state);
+      return {
+        ok: true,
+        mode: 'copy',
+        savedPath: desiredTarget,
+        savedName: getBaseName(desiredTarget),
+        size: byteSize,
+        modifiedAt: now,
+        verified: true,
+        message: `Saved new copy "${getBaseName(desiredTarget)}" (original unchanged).`,
+      };
+    }
+
+    // Mode 2: Replace Original & Move Original to Trash (8-step verified sequence + rollback)
+    const targetPath = normalizePath(payload.targetPath || cleanOriginal);
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      const origExists = await nativePathExists(directory, cleanOriginal);
+      if (!origExists) {
+        throw new Error('Original file is no longer accessible.');
+      }
+      const tempName = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${getBaseName(targetPath)}`;
+      const tempPath = joinPath(NATIVE_TEMP_DIR, tempName);
+      await Filesystem.mkdir({ path: NATIVE_TEMP_DIR, directory, recursive: true }).catch(() => {});
+      await Filesystem.writeFile({
+        path: tempPath,
+        data: isBinary ? normalizedBase64 : textContent,
+        directory,
+        encoding: isBinary ? undefined : Encoding.UTF8,
+        recursive: true,
+      });
+      const tempStat = await Filesystem.stat({ path: tempPath, directory });
+      if (byteSize > 0 && (tempStat.size || 0) === 0) {
+        await Filesystem.deleteFile({ path: tempPath, directory }).catch(() => {});
+        throw new Error('Temporary output verification failed (empty file). Original untouched.');
+      }
+
+      // Move original to Trash first (after temp verified!)
+      const trashRes = await this.deleteItems(
+        payload.providerId,
+        payload.accountId,
+        [cleanOriginal],
+        false,
+        'replaced_original'
+      );
+      const trashEntry = trashRes.entries[0];
+      if (!trashEntry) {
+        await Filesystem.deleteFile({ path: tempPath, directory }).catch(() => {});
+        throw new Error('Failed to move original file to Trash. Original untouched.');
+      }
+
+      try {
+        if (payload.simulateStep6Failure) {
+          throw new Error('Simulated replacement failure after moving original to Trash.');
+        }
+        await Filesystem.rename({
+          from: tempPath,
+          to: targetPath,
+          directory,
+          toDirectory: directory,
+        });
+        const finalStat = await Filesystem.stat({ path: targetPath, directory });
+        const state = loadState();
+        addOp(
+          state,
+          'smart_save',
+          `Replaced ${getBaseName(targetPath)} (original in Trash)`,
+          cleanOriginal,
+          targetPath,
+          byteSize
+        );
+        saveState(state);
+        return {
+          ok: true,
+          mode: 'replace_with_trash',
+          savedPath: targetPath,
+          savedName: getBaseName(targetPath),
+          size: finalStat.size || byteSize,
+          modifiedAt: finalStat.mtime || now,
+          verified: true,
+          trashEntry,
+          message: `Replaced "${getBaseName(targetPath)}". Original moved to Z Manager Trash.`,
+        };
+      } catch (err) {
+        let originalRestoredFromTrash = false;
+        try {
+          const restored = await this.restoreRecycleBin([trashEntry.id], 'rename');
+          originalRestoredFromTrash = restored.restored.length > 0;
+        } catch {
+          originalRestoredFromTrash = false;
+        }
+        const recoveryPath = joinPath(NATIVE_RECOVERY_DIR, tempName);
+        let preserved = false;
+        try {
+          await Filesystem.mkdir({ path: NATIVE_RECOVERY_DIR, directory, recursive: true }).catch(() => {});
+          await Filesystem.rename({ from: tempPath, to: recoveryPath, directory, toDirectory: directory });
+          preserved = true;
+        } catch {
+          preserved = false;
+        }
+        return {
+          ok: false,
+          mode: 'replace_with_trash',
+          savedPath: preserved ? recoveryPath : targetPath,
+          savedName: getBaseName(targetPath),
+          size: 0,
+          modifiedAt: now,
+          verified: false,
+          trashEntry: originalRestoredFromTrash ? undefined : trashEntry,
+          message: err instanceof Error ? err.message : 'Replacement failed.',
+          recovery: {
+            trashEntryId: originalRestoredFromTrash ? undefined : trashEntry.id,
+            trashOriginalPath: cleanOriginal,
+            preservedTempPath: preserved ? recoveryPath : undefined,
+            autoRestoredOriginal: originalRestoredFromTrash,
+            details: originalRestoredFromTrash
+              ? 'Replacement failed. Original was automatically restored and your edited file was preserved in recovery.'
+              : 'Replacement failed. Original remains safe in Trash and your edited output was preserved.',
+          },
+        };
+      }
+    }
+
+    // Virtual / standalone browser mode
+    const state = loadState();
+    const origNode = state.virtualFiles[cleanOriginal];
+    if (!origNode || origNode.isDirectory) {
+      throw new Error('Original file is no longer accessible.');
+    }
+
+    // Step 4: Move original to Trash (after preparing validated new payload)
+    const trashId = makeId('rb');
+    const trashEntry: RecycleBinEntry = {
+      id: trashId,
+      originalPath: cleanOriginal,
+      originalName: getBaseName(cleanOriginal),
+      storageProviderId: payload.providerId,
+      accountId: payload.accountId,
+      deletedAt: now,
+      size: origNode.size,
+      isDirectory: false,
+      mimeType: inferMimeType(getBaseName(cleanOriginal), false),
+      storedBlobName: `${trashId}_${getBaseName(cleanOriginal)}`,
+      originReason: 'replaced_original',
+    };
+
+    state.recycleBin.unshift({
+      ...trashEntry,
+      content: origNode.content,
+      isBase64: origNode.isBase64,
+    });
+    delete state.virtualFiles[cleanOriginal];
+
+    try {
+      if (payload.simulateStep6Failure) {
+        throw new Error('Simulated replacement failure after moving original to Trash.');
+      }
+      if (targetPath !== cleanOriginal && state.virtualFiles[targetPath]) {
+        throw new Error(`A file already exists at "${getBaseName(targetPath)}".`);
+      }
+      state.virtualFiles[targetPath] = {
+        path: targetPath,
+        isDirectory: false,
+        content: isBinary ? normalizedBase64 : textContent,
+        isBase64: isBinary,
+        size: byteSize,
+        createdAt: origNode.createdAt,
+        modifiedAt: now,
+      };
+      addOp(
+        state,
+        'smart_save',
+        `Replaced ${getBaseName(targetPath)} (original in Trash)`,
+        cleanOriginal,
+        targetPath,
+        byteSize
+      );
+      saveState(state);
+      return {
+        ok: true,
+        mode: 'replace_with_trash',
+        savedPath: targetPath,
+        savedName: getBaseName(targetPath),
+        size: byteSize,
+        modifiedAt: now,
+        verified: true,
+        trashEntry,
+        message: `Replaced "${getBaseName(targetPath)}". Original moved to Z Manager Trash.`,
+      };
+    } catch (err) {
+      // Automatic rollback: restore original from Trash & preserve edited output in recovery
+      state.virtualFiles[cleanOriginal] = origNode;
+      state.recycleBin = state.recycleBin.filter((e) => e.id !== trashId);
+      const recoveryPath = joinPath(NATIVE_RECOVERY_DIR, `recovery_${Date.now()}_${getBaseName(targetPath)}`);
+      state.virtualFiles[recoveryPath] = {
+        path: recoveryPath,
+        isDirectory: false,
+        content: isBinary ? normalizedBase64 : textContent,
+        isBase64: isBinary,
+        size: byteSize,
+        createdAt: now,
+        modifiedAt: now,
+      };
+      saveState(state);
+      return {
+        ok: false,
+        mode: 'replace_with_trash',
+        savedPath: recoveryPath,
+        savedName: getBaseName(targetPath),
+        size: 0,
+        modifiedAt: now,
+        verified: false,
+        message: err instanceof Error ? err.message : 'Replacement failed.',
+        recovery: {
+          trashOriginalPath: cleanOriginal,
+          preservedTempPath: recoveryPath,
+          autoRestoredOriginal: true,
+          details:
+            'Replacement failed. The original file was automatically restored and your edited version was preserved in recovery.',
+        },
+      };
+    }
   },
 
   async getProperties(
@@ -1603,6 +2196,9 @@ export const standaloneApi = {
   async deleteCustomGroup(id: string): Promise<{ ok: boolean }> {
     const state = loadState();
     state.customGroups = state.customGroups.filter((g) => g.id !== id);
+    for (const [k, rows] of Object.entries(state.manualOrders)) {
+      state.manualOrders[k] = rows.map((r) => (r.groupId === id ? { ...r, groupId: null } : r));
+    }
     saveState(state);
     return { ok: true };
   },
@@ -1658,21 +2254,33 @@ export const standaloneApi = {
       const state = loadState();
       const node = state.virtualFiles[cleanPath];
       if (!node) throw new Error('Archive not found');
-      base64Data = node.isBase64 ? node.content : btoa(node.content);
+      base64Data = node.isBase64 ? node.content : bytesToBase64Chunked(new TextEncoder().encode(node.content));
     }
 
     const zip = await JSZip.loadAsync(base64Data, { base64: true });
     const entries: ArchiveEntry[] = [];
     let totalUncompressedBytes = 0;
     for (const [entryPath, file] of Object.entries(zip.files)) {
-      const size = file.dir ? 0 : (await file.async('uint8array')).byteLength;
+      const internalData = (file as unknown as {
+        _data?: { uncompressedSize?: number; compressedSize?: number };
+      })._data;
+      const size = file.dir
+        ? 0
+        : typeof internalData?.uncompressedSize === 'number'
+        ? internalData.uncompressedSize
+        : (await file.async('uint8array')).byteLength;
+      const compressedSize = file.dir
+        ? 0
+        : typeof internalData?.compressedSize === 'number'
+        ? internalData.compressedSize
+        : size;
       totalUncompressedBytes += size;
       entries.push({
         name: getBaseName(entryPath) || entryPath,
         path: entryPath,
         isDirectory: file.dir,
         size,
-        compressedSize: size,
+        compressedSize,
         modifiedAt: file.date?.getTime() || Date.now(),
       });
     }
@@ -1687,31 +2295,61 @@ export const standaloneApi = {
     archiveName: string;
     format: 'zip' | 'tar' | 'tar.gz';
   }): Promise<{ path: string; sizeBytes: number; entryCount: number }> {
+    const safeName = validateItemName(payload.archiveName);
     const zip = new JSZip();
     let entryCount = 0;
+    const state = loadState();
+
+    const addNativeRecursive = async (
+      directory: Directory,
+      relPath: string,
+      zipRel: string
+    ): Promise<void> => {
+      const st = await Filesystem.stat({ path: relPath, directory });
+      if (st.type === 'directory') {
+        const dirListing = await Filesystem.readdir({ path: relPath, directory });
+        for (const child of dirListing.files) {
+          await addNativeRecursive(
+            directory,
+            joinPath(relPath, child.name),
+            `${zipRel}/${child.name}`
+          );
+        }
+      } else {
+        const res = await Filesystem.readFile({ path: relPath, directory });
+        if (typeof res.data === 'string') {
+          zip.file(zipRel, res.data, { base64: true });
+          entryCount += 1;
+        }
+      }
+    };
+
     for (const rawPath of payload.sourcePaths) {
       const cleanPath = normalizePath(rawPath);
       const name = getBaseName(cleanPath);
       if (isNativeFilesystemAvailable()) {
         const directory = await getNativeBaseDirectory();
-        const res = await Filesystem.readFile({ path: cleanPath, directory });
-        if (typeof res.data === 'string') {
-          zip.file(name, res.data, { base64: true });
-          entryCount += 1;
-        }
+        await addNativeRecursive(directory, cleanPath, name);
       } else {
-        const state = loadState();
         const node = state.virtualFiles[cleanPath];
-        if (node && !node.isDirectory) {
+        if (!node) continue;
+        if (node.isDirectory) {
+          const prefix = `${cleanPath}/`;
+          for (const [k, child] of Object.entries(state.virtualFiles)) {
+            if (!child.isDirectory && k.startsWith(prefix)) {
+              const relZipPath = `${name}/${k.slice(prefix.length)}`;
+              zip.file(relZipPath, child.content, { base64: Boolean(child.isBase64) });
+              entryCount += 1;
+            }
+          }
+        } else {
           zip.file(name, node.content, { base64: Boolean(node.isBase64) });
           entryCount += 1;
         }
       }
     }
     const base64Zip = await zip.generateAsync({ type: 'base64' });
-    const fileName = payload.archiveName.endsWith('.zip')
-      ? payload.archiveName
-      : `${payload.archiveName}.zip`;
+    const fileName = safeName.endsWith('.zip') ? safeName : `${safeName}.zip`;
     const outPath = joinPath(payload.destDir, fileName);
     const sizeBytes = Math.floor((base64Zip.length * 3) / 4);
 
@@ -1719,7 +2357,6 @@ export const standaloneApi = {
       const directory = await getNativeBaseDirectory();
       await Filesystem.writeFile({ path: outPath, data: base64Zip, directory, recursive: true });
     } else {
-      const state = loadState();
       const now = Date.now();
       state.virtualFiles[outPath] = {
         path: outPath,
@@ -1742,39 +2379,68 @@ export const standaloneApi = {
     archivePath: string;
     destDir: string;
     selectedEntries?: string[];
+    conflictPolicy?: 'rename' | 'skip' | 'overwrite' | 'fail';
   }): Promise<{ extractedCount: number; extractedBytes: number }> {
     const cleanArchive = normalizePath(payload.archivePath);
+    const conflictPolicy = payload.conflictPolicy || 'rename';
+    const state = loadState();
     let base64Data = '';
     if (isNativeFilesystemAvailable()) {
       const directory = await getNativeBaseDirectory();
       const res = await Filesystem.readFile({ path: cleanArchive, directory });
       base64Data = typeof res.data === 'string' ? res.data : '';
     } else {
-      const state = loadState();
       const node = state.virtualFiles[cleanArchive];
       if (!node) throw new Error('Archive not found');
-      base64Data = node.isBase64 ? node.content : btoa(node.content);
+      base64Data = node.isBase64 ? node.content : bytesToBase64Chunked(new TextEncoder().encode(node.content));
     }
 
     const zip = await JSZip.loadAsync(base64Data, { base64: true });
     const selected = payload.selectedEntries ? new Set(payload.selectedEntries) : null;
     let extractedCount = 0;
     let extractedBytes = 0;
+    const MAX_STANDALONE_EXTRACT_BYTES = 50 * 1024 * 1024;
 
     for (const [entryPath, file] of Object.entries(zip.files)) {
       if (file.dir) continue;
       if (selected && !selected.has(entryPath)) continue;
-      if (entryPath.includes('..') || entryPath.startsWith('/')) {
-        throw new Error('Blocked unsafe archive entry path');
+      const normalizedEntry = entryPath.replace(/\\/g, '/');
+      if (
+        normalizedEntry.startsWith('/') ||
+        /^[a-zA-Z]:/.test(normalizedEntry) ||
+        normalizedEntry.split('/').some((seg) => seg === '..')
+      ) {
+        throw new Error(`Blocked unsafe archive entry path: ${entryPath}`);
       }
-      const target = joinPath(payload.destDir, entryPath);
+      let target = joinPath(payload.destDir, normalizedEntry);
       const b64 = await file.async('base64');
       const size = Math.floor((b64.length * 3) / 4);
+      if (extractedBytes + size > MAX_STANDALONE_EXTRACT_BYTES) {
+        throw new Error('Archive extraction aborted: uncompressed size exceeds 50 MB safety limit.');
+      }
+
       if (isNativeFilesystemAvailable()) {
         const directory = await getNativeBaseDirectory();
+        if (await nativePathExists(directory, target)) {
+          if (conflictPolicy === 'fail') {
+            throw new Error(`File already exists at "${target}".`);
+          }
+          if (conflictPolicy === 'skip') continue;
+          if (conflictPolicy === 'rename') {
+            target = await resolveNativeUniquePath(directory, target);
+          }
+        }
         await Filesystem.writeFile({ path: target, data: b64, directory, recursive: true });
       } else {
-        const state = loadState();
+        if (state.virtualFiles[target]) {
+          if (conflictPolicy === 'fail') {
+            throw new Error(`File already exists at "${target}".`);
+          }
+          if (conflictPolicy === 'skip') continue;
+          if (conflictPolicy === 'rename') {
+            target = generateUniqueVirtualPath(state, target);
+          }
+        }
         const now = Date.now();
         state.virtualFiles[target] = {
           path: target,
@@ -1785,10 +2451,14 @@ export const standaloneApi = {
           createdAt: now,
           modifiedAt: now,
         };
-        saveState(state);
       }
       extractedCount += 1;
       extractedBytes += size;
+    }
+
+    if (!isNativeFilesystemAvailable()) {
+      addOp(state, 'extract', `Extracted ${getBaseName(cleanArchive)} (${extractedCount} files)`, cleanArchive, payload.destDir, extractedBytes);
+      saveState(state);
     }
 
     return { extractedCount, extractedBytes };
@@ -1809,8 +2479,70 @@ export const standaloneApi = {
     };
   },
 
-  async modifyArchiveEntry(): Promise<{ ok: boolean }> {
-    throw new Error('In-place ZIP modification requires a connected Nexus server.');
+  async modifyArchiveEntry(payload?: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    archivePath: string;
+    action: 'rename' | 'remove';
+    entryPath: string;
+    newName?: string;
+  }): Promise<{ ok: boolean }> {
+    if (!payload) {
+      throw new Error('Missing archive modification parameters.');
+    }
+    const cleanArchive = normalizePath(payload.archivePath);
+    const state = loadState();
+    let base64Data = '';
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      const res = await Filesystem.readFile({ path: cleanArchive, directory });
+      base64Data = typeof res.data === 'string' ? res.data : '';
+    } else {
+      const node = state.virtualFiles[cleanArchive];
+      if (!node) throw new Error('Archive not found.');
+      base64Data = node.isBase64 ? node.content : bytesToBase64Chunked(new TextEncoder().encode(node.content));
+    }
+
+    const zip = await JSZip.loadAsync(base64Data, { base64: true });
+    const entry = zip.file(payload.entryPath);
+    if (!entry) {
+      throw new Error(`Archive entry "${payload.entryPath}" not found.`);
+    }
+
+    if (payload.action === 'remove') {
+      zip.remove(payload.entryPath);
+    } else if (payload.action === 'rename') {
+      const safeNew = validateItemName(payload.newName || '');
+      const parentDir = getParentPath(payload.entryPath);
+      const nextEntryPath = parentDir ? `${parentDir}/${safeNew}` : safeNew;
+      if (zip.file(nextEntryPath)) {
+        throw new Error(`Entry "${nextEntryPath}" already exists in the archive.`);
+      }
+      const data = await entry.async('uint8array');
+      zip.file(nextEntryPath, data);
+      zip.remove(payload.entryPath);
+    }
+
+    const updatedBase64 = await zip.generateAsync({ type: 'base64' });
+    const sizeBytes = Math.floor((updatedBase64.length * 3) / 4);
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      await Filesystem.writeFile({ path: cleanArchive, data: updatedBase64, directory, recursive: true });
+    } else {
+      const existing = state.virtualFiles[cleanArchive];
+      state.virtualFiles[cleanArchive] = {
+        ...existing,
+        path: cleanArchive,
+        isDirectory: false,
+        content: updatedBase64,
+        isBase64: true,
+        size: sizeBytes,
+        createdAt: existing?.createdAt ?? Date.now(),
+        modifiedAt: Date.now(),
+      };
+      saveState(state);
+    }
+    return { ok: true };
   },
 
   async getRecycleBin(): Promise<{ entries: RecycleBinEntry[]; totalBytes: number }> {
@@ -1819,22 +2551,78 @@ export const standaloneApi = {
     return { entries: state.recycleBin, totalBytes };
   },
 
-  async restoreRecycleBin(ids: string[]): Promise<{ restored: string[]; skipped: string[] }> {
+  async restoreRecycleBin(
+    ids: string[],
+    conflictPolicy: 'rename' | 'replace' | 'skip' = 'rename',
+    destDir?: string
+  ): Promise<{ restored: string[]; skipped: string[] }> {
     const state = loadState();
     const idSet = new Set(ids);
     const restored: string[] = [];
     const skipped: string[] = [];
     const remaining: typeof state.recycleBin = [];
+    const cleanDestDir = destDir !== undefined ? normalizePath(destDir) : undefined;
 
     for (const entry of state.recycleBin) {
       if (!idSet.has(entry.id)) {
         remaining.push(entry);
         continue;
       }
-      if (!isNativeFilesystemAvailable() && entry.content !== undefined) {
+
+      let targetPath =
+        cleanDestDir !== undefined
+          ? joinPath(cleanDestDir, entry.originalName)
+          : normalizePath(entry.originalPath);
+
+      if (isNativeFilesystemAvailable()) {
+        const directory = await getNativeBaseDirectory();
+        const trashPath = joinPath(NATIVE_TRASH_DIR, entry.storedBlobName);
+        if (!(await nativePathExists(directory, trashPath))) {
+          skipped.push(entry.originalPath);
+          continue;
+        }
+        if (await nativePathExists(directory, targetPath)) {
+          if (conflictPolicy === 'skip') {
+            skipped.push(targetPath);
+            remaining.push(entry);
+            continue;
+          }
+          if (conflictPolicy === 'rename') {
+            targetPath = await resolveNativeUniquePath(directory, targetPath);
+          } else if (conflictPolicy === 'replace') {
+            const st = await Filesystem.stat({ path: targetPath, directory }).catch(() => null);
+            if (st?.type === 'directory') {
+              await Filesystem.rmdir({ path: targetPath, directory, recursive: true });
+            } else {
+              await Filesystem.deleteFile({ path: targetPath, directory }).catch(() => {});
+            }
+          }
+        }
+        const parent = getParentPath(targetPath);
+        if (parent) {
+          await Filesystem.mkdir({ path: parent, directory, recursive: true }).catch(() => {});
+        }
+        await Filesystem.rename({
+          from: trashPath,
+          to: targetPath,
+          directory,
+          toDirectory: directory,
+        });
+        restored.push(targetPath);
+      } else if (entry.content !== undefined) {
+        if (state.virtualFiles[targetPath]) {
+          if (conflictPolicy === 'skip') {
+            skipped.push(targetPath);
+            remaining.push(entry);
+            continue;
+          }
+          if (conflictPolicy === 'rename') {
+            targetPath = generateUniqueVirtualPath(state, targetPath);
+          }
+        }
         const now = Date.now();
-        state.virtualFiles[entry.originalPath] = {
-          path: entry.originalPath,
+        state.virtualFiles[targetPath] = {
+          path: targetPath,
           isDirectory: entry.isDirectory,
           content: entry.content,
           isBase64: entry.isBase64,
@@ -1842,7 +2630,14 @@ export const standaloneApi = {
           createdAt: now,
           modifiedAt: now,
         };
-        restored.push(entry.originalPath);
+        if (entry.children && entry.children.length > 0) {
+          for (const child of entry.children) {
+            const relSuffix = child.path.slice(entry.originalPath.length);
+            const restoredChildPath = `${targetPath}${relSuffix}`;
+            state.virtualFiles[restoredChildPath] = { ...child, path: restoredChildPath };
+          }
+        }
+        restored.push(targetPath);
       } else {
         skipped.push(entry.originalPath);
       }
@@ -1855,15 +2650,30 @@ export const standaloneApi = {
   async deleteRecycleBin(ids: string[]): Promise<{ removed: number }> {
     const state = loadState();
     const idSet = new Set(ids);
-    const before = state.recycleBin.length;
+    const toRemove = state.recycleBin.filter((e) => idSet.has(e.id));
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      for (const entry of toRemove) {
+        const trashPath = joinPath(NATIVE_TRASH_DIR, entry.storedBlobName);
+        if (entry.isDirectory) {
+          await Filesystem.rmdir({ path: trashPath, directory, recursive: true }).catch(() => {});
+        } else {
+          await Filesystem.deleteFile({ path: trashPath, directory }).catch(() => {});
+        }
+      }
+    }
     state.recycleBin = state.recycleBin.filter((e) => !idSet.has(e.id));
     saveState(state);
-    return { removed: before - state.recycleBin.length };
+    return { removed: toRemove.length };
   },
 
   async emptyRecycleBin(): Promise<{ removed: number }> {
     const state = loadState();
     const removed = state.recycleBin.length;
+    if (isNativeFilesystemAvailable()) {
+      const directory = await getNativeBaseDirectory();
+      await Filesystem.rmdir({ path: NATIVE_TRASH_DIR, directory, recursive: true }).catch(() => {});
+    }
     state.recycleBin = [];
     saveState(state);
     return { removed };
@@ -1875,8 +2685,23 @@ export const standaloneApi = {
     excludeFolders?: string[];
   }): Promise<{ scannedFiles: number; groups: DuplicateGroup[]; totalWastedBytes: number }> {
     const state = loadState();
+    const excludeExtSet = new Set(
+      (payload.excludeExtensions || []).map((e) => e.replace(/^\./, '').toLowerCase()).filter(Boolean)
+    );
+    const excludeFolderList = [...(payload.excludeFolders || []), ...state.excludedFolders]
+      .map((f) => normalizePath(f).toLowerCase())
+      .filter(Boolean);
+
     const all = await collectFilesRecursive('local_internal', payload.scopePath || '', state, 3, 200);
-    const files = all.filter((i) => !i.isDirectory && i.size > 0 && i.size <= 5 * 1024 * 1024);
+    const files = all.filter((i) => {
+      if (i.isDirectory || i.size <= 0 || i.size > 5 * 1024 * 1024) return false;
+      if (excludeExtSet.has(i.extension.toLowerCase())) return false;
+      const lowerPath = i.path.toLowerCase();
+      if (excludeFolderList.some((ex) => lowerPath === ex || lowerPath.startsWith(`${ex}/`))) {
+        return false;
+      }
+      return true;
+    });
     const byHash = new Map<string, StorageItem[]>();
 
     for (const file of files) {
@@ -1928,43 +2753,68 @@ export const standaloneApi = {
     rightAccountId?: string | null;
     rightPath: string;
   }): Promise<FileCompareResult> {
-    const left = await this.readTextContent(
-      payload.leftProviderId || 'local_internal',
-      payload.leftAccountId || null,
-      payload.leftPath
-    );
-    const right = await this.readTextContent(
-      payload.rightProviderId || 'local_internal',
-      payload.rightAccountId || null,
-      payload.rightPath
-    );
-    const [leftHash, rightHash] = await Promise.all([
-      sha256Hex(left.content),
-      sha256Hex(right.content),
+    const loadSide = async (
+      providerId: StorageProviderId,
+      accountId: string | null,
+      itemPath: string
+    ) => {
+      const raw = await this.readRawFileData(providerId, accountId, itemPath);
+      const props = await this.getProperties(providerId, accountId, itemPath);
+      const bytes = raw.blob
+        ? new Uint8Array(await raw.blob.arrayBuffer())
+        : raw.base64 !== undefined
+        ? base64ToBytesSafe(raw.base64)
+        : new TextEncoder().encode(raw.text || '');
+      const sampleLen = Math.min(bytes.length, 4096);
+      let hasNull = false;
+      for (let i = 0; i < sampleLen; i++) {
+        if (bytes[i] === 0) {
+          hasNull = true;
+          break;
+        }
+      }
+      const binaryExts = new Set([
+        'png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf', 'zip', 'tar', 'gz', 'mp3', 'mp4', 'wav',
+        'docx', 'xlsx', 'pptx', 'apk', 'db', 'sqlite', 'ttf', 'otf', 'woff2', 'mid', 'midi',
+      ]);
+      const isBinary = hasNull || binaryExts.has(getExtension(props.name));
+      const sha256 = await sha256Hex(bytes);
+      const text = isBinary ? '' : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      return { props, sha256, isBinary, text };
+    };
+
+    const [left, right] = await Promise.all([
+      loadSide(payload.leftProviderId || 'local_internal', payload.leftAccountId || null, payload.leftPath),
+      loadSide(payload.rightProviderId || 'local_internal', payload.rightAccountId || null, payload.rightPath),
     ]);
-    const diff = computeLineDiff(left.content, right.content);
+
+    const diff =
+      !left.isBinary && !right.isBinary
+        ? computeLineDiff(left.text, right.text)
+        : { lines: [], addedCount: 0, removedCount: 0, unchangedCount: 0 };
+
     return {
       left: {
-        name: left.name,
-        path: left.path,
-        size: left.size,
-        modifiedAt: left.modifiedAt,
-        mimeType: inferMimeType(left.name, false),
-        sha256: leftHash,
-        isBinary: false,
+        name: left.props.name,
+        path: left.props.path,
+        size: left.props.size,
+        modifiedAt: left.props.modifiedAt,
+        mimeType: left.props.mimeType,
+        sha256: left.sha256,
+        isBinary: left.isBinary,
       },
       right: {
-        name: right.name,
-        path: right.path,
-        size: right.size,
-        modifiedAt: right.modifiedAt,
-        mimeType: inferMimeType(right.name, false),
-        sha256: rightHash,
-        isBinary: false,
+        name: right.props.name,
+        path: right.props.path,
+        size: right.props.size,
+        modifiedAt: right.props.modifiedAt,
+        mimeType: right.props.mimeType,
+        sha256: right.sha256,
+        isBinary: right.isBinary,
       },
-      identicalContent: leftHash === rightHash,
-      sameName: left.name === right.name,
-      sameSize: left.size === right.size,
+      identicalContent: left.sha256 === right.sha256,
+      sameName: left.props.name === right.props.name,
+      sameSize: left.props.size === right.props.size,
       diffLines: diff.lines,
       addedCount: diff.addedCount,
       removedCount: diff.removedCount,
@@ -2192,17 +3042,21 @@ export const standaloneApi = {
     if (payload.includeAppAssociations) scopes.push('app_associations');
     if (payload.includeSyncConfig) scopes.push('sync_config');
 
-    const snapshot = JSON.stringify({
+    const snapshotObj = {
       preferences: state.preferences,
       bookmarks: state.bookmarks,
       favorites: state.favorites,
       manualOrders: state.manualOrders,
+      customGroups: state.customGroups,
       associations: state.associations,
-    });
+      excludedFolders: state.excludedFolders,
+    };
+    const snapshot = JSON.stringify(snapshotObj);
     const sha256 = await sha256Hex(snapshot);
+    const backupId = makeId('bak');
     const backup: BackupRecord = {
-      id: makeId('bak'),
-      filename: `nexus-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      id: backupId,
+      filename: `zmanager-backup-${new Date().toISOString().slice(0, 10)}.json`,
       destinationLabel: payload.destinationLabel || 'Device Local Storage',
       createdAt: Date.now(),
       sizeBytes: new TextEncoder().encode(snapshot).byteLength,
@@ -2212,6 +3066,7 @@ export const standaloneApi = {
       verified: true,
     };
     state.backups.unshift(backup);
+    state.backupsData = { ...(state.backupsData || {}), [backupId]: snapshot };
     saveState(state);
     return { backup };
   },
@@ -2220,12 +3075,48 @@ export const standaloneApi = {
     const state = loadState();
     const found = state.backups.find((b) => b.id === id);
     if (!found) throw new Error('Backup not found');
+    const rawSnapshot = state.backupsData?.[id];
+    if (!rawSnapshot) {
+      throw new Error('Backup payload is missing from local storage and cannot be restored.');
+    }
+    const actualHash = await sha256Hex(rawSnapshot);
+    if (actualHash !== found.sha256) {
+      throw new Error('Backup SHA-256 integrity verification failed.');
+    }
+    const parsed = JSON.parse(rawSnapshot) as {
+      preferences?: UserPreferences;
+      bookmarks?: BookmarkEntry[];
+      favorites?: FavoriteEntry[];
+      manualOrders?: Record<string, ManualOrderRecord[]>;
+      customGroups?: CustomGroup[];
+      associations?: AppAssociationRecord[];
+      excludedFolders?: string[];
+    };
+    const scopes = new Set(found.includedScopes);
+    if (scopes.has('settings') && parsed.preferences) {
+      state.preferences = { ...DEFAULT_USER_PREFERENCES, ...parsed.preferences };
+    }
+    if (scopes.has('bookmarks_favorites')) {
+      if (Array.isArray(parsed.bookmarks)) state.bookmarks = parsed.bookmarks;
+      if (Array.isArray(parsed.favorites)) state.favorites = parsed.favorites;
+    }
+    if (scopes.has('manual_order')) {
+      if (parsed.manualOrders) state.manualOrders = parsed.manualOrders;
+      if (Array.isArray(parsed.customGroups)) state.customGroups = parsed.customGroups;
+    }
+    if (scopes.has('app_associations') && Array.isArray(parsed.associations)) {
+      state.associations = parsed.associations;
+    }
+    saveState(state);
     return { restoredScopes: found.includedScopes, integrityVerified: true };
   },
 
   async deleteBackup(id: string): Promise<{ ok: boolean }> {
     const state = loadState();
     state.backups = state.backups.filter((b) => b.id !== id);
+    if (state.backupsData) {
+      delete state.backupsData[id];
+    }
     saveState(state);
     return { ok: true };
   },

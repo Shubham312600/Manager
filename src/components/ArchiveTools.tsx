@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   FolderOutput,
+  Pencil,
   ShieldCheck,
   Trash2,
   X,
@@ -208,6 +209,11 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
     const stem = item.name.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
     return `${parent}${stem}_extracted`;
   });
+  const [conflictPolicy, setConflictPolicy] = useState<'rename' | 'skip' | 'overwrite' | 'fail'>(
+    'rename'
+  );
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [integrityReport, setIntegrityReport] = useState<{
     ok: boolean;
     entryCount: number;
@@ -232,22 +238,28 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
   };
 
   useEffect(() => {
-    loadArchive();
+    void loadArchive();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.path]);
 
   const handleExtract = async (onlySelected: boolean) => {
+    const cleanDest = destDir.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleanDest || cleanDest.split('/').some((seg) => seg === '..' || seg === '.')) {
+      onNotify('Enter a valid relative destination folder without ".." segments.', 'error');
+      return;
+    }
     setBusy(true);
     try {
       const res = await api.extractArchive({
         providerId: item.storageProviderId,
         accountId: item.accountId,
         archivePath: item.path,
-        destDir,
+        destDir: cleanDest,
         selectedEntries: onlySelected ? Array.from(selected) : undefined,
+        conflictPolicy,
       });
       onNotify(
-        `Extracted ${res.extractedCount} file(s) (${formatBytes(res.extractedBytes)}) to /${destDir}`,
+        `Extracted ${res.extractedCount} file(s) (${formatBytes(res.extractedBytes)}) to /${cleanDest}`,
         'success'
       );
       onExtracted();
@@ -292,6 +304,29 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
     }
   };
 
+  const handleRenameEntrySubmit = async (entryPath: string) => {
+    const cleaned = renameDraft.trim().replace(/^\/+|\/+$/g, '');
+    if (!cleaned || cleaned === entryPath) {
+      setRenamingPath(null);
+      return;
+    }
+    try {
+      await api.modifyArchiveEntry({
+        providerId: item.storageProviderId,
+        accountId: item.accountId,
+        archivePath: item.path,
+        action: 'rename',
+        entryPath,
+        newName: cleaned,
+      });
+      setRenamingPath(null);
+      onNotify(`Renamed archive entry to "${cleaned}"`, 'success');
+      await loadArchive();
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -306,7 +341,8 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
               {item.name}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-              {format || 'Archive'} · {entries.length} entries · {formatBytes(totalBytes)} uncompressed
+              {format || 'Archive'} · {supportsMod ? 'Read & Modify' : 'Extract Only'} ·{' '}
+              {entries.length} entries · {formatBytes(totalBytes)} uncompressed
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -314,7 +350,7 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
               type="button"
               onClick={handleTestIntegrity}
               disabled={busy || loading}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
               Test Integrity
@@ -323,7 +359,7 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close archive explorer"
-              className="p-2 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-white"
+              className="p-2 rounded-lg text-slate-400 hover:text-slate-800 dark:hover:text-white cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -340,14 +376,27 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
             type="text"
             value={destDir}
             onChange={(e) => setDestDir(e.target.value)}
-            className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100"
+            className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100"
           />
+          <select
+            aria-label="Extraction conflict policy"
+            value={conflictPolicy}
+            onChange={(e) =>
+              setConflictPolicy(e.target.value as 'rename' | 'skip' | 'overwrite' | 'fail')
+            }
+            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-800 dark:text-slate-200"
+          >
+            <option value="rename">Conflicts: Auto-rename</option>
+            <option value="skip">Conflicts: Skip</option>
+            <option value="overwrite">Conflicts: Overwrite</option>
+            <option value="fail">Conflicts: Fail</option>
+          </select>
           {selected.size > 0 && (
             <button
               type="button"
               disabled={busy}
               onClick={() => handleExtract(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-xs font-medium hover:bg-slate-700"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 dark:bg-slate-700 text-white text-xs font-medium hover:bg-slate-700 cursor-pointer"
             >
               Extract Selected ({selected.size})
             </button>
@@ -356,7 +405,7 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
             type="button"
             disabled={busy || loading || !!error}
             onClick={() => handleExtract(false)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
           >
             <FolderOutput className="w-3.5 h-3.5" />
             Extract All
@@ -417,23 +466,69 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
                     />
                     <FileIcon isDirectory={entry.isDirectory} extension={ext} size="sm" />
                     <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {entry.path}
-                      </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {entry.isDirectory ? 'Directory' : formatBytes(entry.size)} ·{' '}
-                        {formatDateTime(entry.modifiedAt)}
-                      </div>
+                      {renamingPath === entry.path ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleRenameEntrySubmit(entry.path);
+                          }}
+                          className="flex items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            className="flex-1 px-2 py-1 rounded border border-blue-500 bg-white dark:bg-slate-900 text-xs font-mono"
+                          />
+                          <button
+                            type="submit"
+                            className="px-2 py-1 rounded bg-blue-600 text-white text-xs font-medium cursor-pointer"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingPath(null)}
+                            className="px-2 py-1 rounded text-xs text-slate-500 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {entry.path}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {entry.isDirectory ? 'Directory' : formatBytes(entry.size)} ·{' '}
+                            {formatDateTime(entry.modifiedAt)}
+                          </div>
+                        </>
+                      )}
                     </div>
-                    {supportsMod && !entry.isDirectory && (
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveEntry(entry.path)}
-                        aria-label={`Remove ${entry.name} from archive`}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    {supportsMod && !entry.isDirectory && renamingPath !== entry.path && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingPath(entry.path);
+                            setRenameDraft(entry.path);
+                          }}
+                          aria-label={`Rename ${entry.name} inside archive`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveEntry(entry.path)}
+                          aria-label={`Remove ${entry.name} from archive`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     )}
                   </li>
                 );

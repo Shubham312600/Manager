@@ -6,6 +6,7 @@ import {
   AlignRight,
   Bold,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Circle,
@@ -13,6 +14,7 @@ import {
   Eye,
   EyeOff,
   FileWarning,
+  FolderOpen,
   Frame,
   Info,
   Italic,
@@ -50,7 +52,7 @@ import {
   STICKER_CATALOG,
 } from '../lib/imageEditorEngine';
 import { formatBytes } from '../lib/format';
-import type { StorageItem } from '../types/fileManager';
+import type { SmartSaveResult, StorageItem } from '../types/fileManager';
 import type { ActiveToolOptions } from './ImageEditorCanvas';
 
 const SWATCH_COLORS = [
@@ -1082,7 +1084,12 @@ interface SaveExportModalProps {
   outputHeight: number;
   saving: boolean;
   progressText: string | null;
+  saveResult?: SmartSaveResult | null;
+  errorMessage?: string | null;
+  onResetResult?: () => void;
   onClose: () => void;
+  onGoToFile?: (savedPath: string) => void;
+  onOpenTrash?: () => void;
   onExport: (config: ExportConfig) => void;
 }
 
@@ -1092,7 +1099,12 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
   outputHeight,
   saving,
   progressText,
+  saveResult,
+  errorMessage,
+  onResetResult,
   onClose,
+  onGoToFile,
+  onOpenTrash,
   onExport,
 }) => {
   const originalExt = (item.extension || item.name.split('.').pop() || 'jpg').toLowerCase();
@@ -1104,12 +1116,139 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
   const [format, setFormat] = useState<ExportFormat>(initialFmt);
   const [quality, setQuality] = useState<number>(0.92);
   const [fileName, setFileName] = useState<string>(`${stem}_edited`);
-  const [confirmOverwrite, setConfirmOverwrite] = useState<boolean>(false);
+  const [confirmReplaceTrash, setConfirmReplaceTrash] = useState<boolean>(false);
+
+  const isGifSource = originalExt === 'gif';
+  const isFormatExtensionMatch =
+    (format === 'jpeg' && (originalExt === 'jpg' || originalExt === 'jpeg')) ||
+    (format === 'png' && originalExt === 'png') ||
+    (format === 'webp' && originalExt === 'webp');
 
   const previewPath =
     mode === 'replace' ? item.path : buildCopyFilePath(item.path, format, fileName);
 
-  const canSubmit = !saving && (mode === 'copy' || confirmOverwrite);
+  const canSubmit = !saving && (mode === 'copy' ? fileName.trim().length > 0 : confirmReplaceTrash);
+
+  if (saveResult) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Image save result"
+        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
+      >
+        <div className="w-full max-w-md rounded-3xl bg-[#13102b] border border-indigo-400/25 shadow-2xl p-5 space-y-4 text-slate-100">
+          {saveResult.ok ? (
+            <>
+              <div className="flex items-start gap-3">
+                <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-white">
+                    {saveResult.mode === 'replace_with_trash'
+                      ? 'Replaced Original (Original in Trash)'
+                      : 'Saved Verified New Copy'}
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-1 break-all font-mono">
+                    /{saveResult.savedPath}
+                  </p>
+                  <p className="text-xs text-slate-400 mt-1">
+                    {outputWidth} × {outputHeight} px · {formatBytes(saveResult.size)} verified
+                  </p>
+                </div>
+              </div>
+              {saveResult.trashEntry && (
+                <div className="rounded-2xl bg-[#1b163a] border border-indigo-400/20 p-3 text-xs text-slate-300 space-y-1">
+                  <div className="font-semibold text-indigo-200 flex items-center gap-1.5">
+                    <Trash2 className="w-3.5 h-3.5 text-amber-400" />
+                    Original Safely Moved to Trash
+                  </div>
+                  <p className="text-slate-400">
+                    &ldquo;{saveResult.trashEntry.originalName}&rdquo; can be restored from
+                    Recycle Bin at any time.
+                  </p>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                {saveResult.trashEntry && onOpenTrash && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTrash();
+                    }}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1f1b42] hover:bg-[#2a2455] text-amber-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> View Trash
+                  </button>
+                )}
+                {onGoToFile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onGoToFile(saveResult.savedPath);
+                    }}
+                    className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1f1b42] hover:bg-[#2a2455] text-indigo-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Go to File
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-bold cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="w-6 h-6 text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <h3 className="text-base font-bold text-white">Save Did Not Complete</h3>
+                  <p className="text-xs text-rose-200 mt-1">
+                    {saveResult.recovery?.details || saveResult.message || 'Unable to verify saved file.'}
+                  </p>
+                  {saveResult.recovery && (
+                    <p className="text-xs text-slate-300 mt-2">
+                      {saveResult.recovery.autoRestoredOriginal
+                        ? 'Original file was automatically restored intact.'
+                        : 'Check Trash or recovery folder to inspect your files.'}
+                      {saveResult.recovery.preservedTempPath && (
+                        <span className="block font-mono text-[11px] text-indigo-300 mt-1">
+                          Preserved copy: /{saveResult.recovery.preservedTempPath}
+                        </span>
+                      )}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {onResetResult && (
+                  <button
+                    type="button"
+                    onClick={onResetResult}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1f1b42] hover:bg-[#2a2455] text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Try Again
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1118,10 +1257,10 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
       aria-label="Save and export image"
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-3"
     >
-      <div className="w-full max-w-md rounded-3xl bg-[#13102b] border border-indigo-400/25 shadow-2xl p-5 space-y-4 text-slate-100">
+      <div className="w-full max-w-md rounded-3xl bg-[#13102b] border border-indigo-400/25 shadow-2xl p-5 space-y-4 text-slate-100 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h3 className="text-base font-bold text-white">Save &amp; Export Image</h3>
+            <h3 className="text-base font-bold text-white">Smart Save &amp; Export Image</h3>
             <p className="text-xs text-slate-400 mt-0.5 font-mono">
               Output: {outputWidth} × {outputHeight} px
             </p>
@@ -1137,13 +1276,23 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
           </button>
         </div>
 
-        {/* Save Mode: Copy by default, Replace Original requires explicit opt-in */}
-        <div className="grid grid-cols-2 gap-2">
+        {isGifSource && (
+          <div className="flex items-start gap-2 rounded-2xl bg-amber-950/40 border border-amber-500/30 p-3 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+            <span>
+              Animated GIF frames cannot be re-encoded in-browser. Saving exports the current
+              flattened frame as {format.toUpperCase()}. Save as New Copy to keep the original GIF.
+            </span>
+          </div>
+        )}
+
+        {/* Two-Method Smart Save */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => {
               setMode('copy');
-              setConfirmOverwrite(false);
+              setConfirmReplaceTrash(false);
             }}
             className={`p-3 rounded-2xl border text-left cursor-pointer ${
               mode === 'copy'
@@ -1151,20 +1300,25 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
                 : 'bg-[#1a1638] border-indigo-400/15 text-slate-300'
             }`}
           >
-            <div className="text-xs font-bold">Save as Copy (Safe)</div>
+            <div className="text-xs font-bold">Save as New Copy</div>
             <div className="text-[11px] text-slate-400 mt-0.5">Keeps original untouched</div>
           </button>
           <button
             type="button"
+            disabled={!isFormatExtensionMatch}
             onClick={() => setMode('replace')}
-            className={`p-3 rounded-2xl border text-left cursor-pointer ${
+            className={`p-3 rounded-2xl border text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
               mode === 'replace'
-                ? 'bg-rose-950/50 border-rose-500/60 text-white'
+                ? 'bg-amber-950/45 border-amber-500/60 text-white'
                 : 'bg-[#1a1638] border-indigo-400/15 text-slate-300'
             }`}
           >
             <div className="text-xs font-bold">Replace Original</div>
-            <div className="text-[11px] text-slate-400 mt-0.5">Overwrites current file</div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              {isFormatExtensionMatch
+                ? 'Moves original safely to Trash'
+                : `Match .${originalExt.toUpperCase()} format to replace`}
+            </div>
           </button>
         </div>
 
@@ -1182,7 +1336,17 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
               <button
                 key={f.id}
                 type="button"
-                onClick={() => setFormat(f.id)}
+                onClick={() => {
+                  setFormat(f.id);
+                  const stillMatches =
+                    (f.id === 'jpeg' && (originalExt === 'jpg' || originalExt === 'jpeg')) ||
+                    (f.id === 'png' && originalExt === 'png') ||
+                    (f.id === 'webp' && originalExt === 'webp');
+                  if (!stillMatches && mode === 'replace') {
+                    setMode('copy');
+                    setConfirmReplaceTrash(false);
+                  }
+                }}
                 className={`p-2 rounded-xl border text-center cursor-pointer ${
                   format === f.id
                     ? 'bg-[#2a2159] border-[#7c5cff] text-white'
@@ -1227,18 +1391,38 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
             />
           </div>
         ) : (
-          <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-rose-950/40 border border-rose-500/35 text-xs text-rose-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={confirmOverwrite}
-              onChange={(e) => setConfirmOverwrite(e.target.checked)}
-              className="mt-0.5 accent-rose-500"
-            />
-            <span>
-              I understand this will permanently overwrite <strong>{item.name}</strong> and cannot be
-              undone after closing.
-            </span>
-          </label>
+          <div className="space-y-2.5">
+            <div className="rounded-2xl bg-amber-950/35 border border-amber-500/35 p-3 text-xs text-amber-100 space-y-1">
+              <div className="font-bold flex items-center gap-1.5 text-amber-300">
+                <Trash2 className="w-3.5 h-3.5" />
+                Verified Replace &amp; Trash Protection
+              </div>
+              <p className="text-amber-200/90">
+                Target: <strong className="font-mono">/{item.path}</strong>
+              </p>
+              <p className="text-amber-200/80">
+                The new image is written and verified first. Then your original file is safely moved
+                to <strong>Trash (Recycle Bin)</strong> where it can be restored anytime.
+              </p>
+            </div>
+            <label className="flex items-start gap-2.5 p-3 rounded-2xl bg-[#1a1638] border border-indigo-400/25 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmReplaceTrash}
+                onChange={(e) => setConfirmReplaceTrash(e.target.checked)}
+                className="mt-0.5 accent-[#7c5cff]"
+              />
+              <span>
+                Confirm replacing <strong>{item.name}</strong> and moving the original to Trash.
+              </span>
+            </label>
+          </div>
+        )}
+
+        {errorMessage && (
+          <div className="rounded-xl bg-rose-950/45 border border-rose-500/40 px-3 py-2 text-xs text-rose-200">
+            {errorMessage}
+          </div>
         )}
 
         <div className="rounded-xl bg-[#0c0a1f] border border-indigo-400/15 px-3 py-2 text-[11px] font-mono text-slate-400 truncate">
@@ -1257,7 +1441,7 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
             type="button"
             disabled={saving}
             onClick={onClose}
-            className="px-4 py-2.5 rounded-xl bg-[#1f1b42] hover:bg-[#2a2455] text-slate-200 text-xs font-semibold cursor-pointer"
+            className="min-h-[42px] px-4 py-2 rounded-xl bg-[#1f1b42] hover:bg-[#2a2455] text-slate-200 text-xs font-semibold cursor-pointer"
           >
             Cancel
           </button>
@@ -1265,10 +1449,10 @@ export const SaveExportModal: React.FC<SaveExportModalProps> = ({
             type="button"
             disabled={!canSubmit}
             onClick={() => onExport({ mode, format, quality, fileName })}
-            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-bold disabled:opacity-45 cursor-pointer"
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-bold disabled:opacity-45 cursor-pointer"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            <span>{mode === 'replace' ? 'Overwrite Original' : 'Save Copy'}</span>
+            <span>{mode === 'replace' ? 'Replace & Move Original to Trash' : 'Save New Copy'}</span>
           </button>
         </div>
       </div>

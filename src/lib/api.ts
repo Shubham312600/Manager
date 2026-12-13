@@ -15,6 +15,8 @@ import type {
   OfflineCacheEntry,
   OperationRecord,
   RecycleBinEntry,
+  SmartSaveMode,
+  SmartSaveResult,
   StorageAnalysisReport,
   StorageItem,
   StorageLocation,
@@ -348,15 +350,59 @@ export const api = {
       () => standaloneApi.saveBinaryContent(providerId, accountId, itemPath, base64)
     ),
 
+  smartSave: (payload: {
+    providerId: StorageProviderId;
+    accountId: string | null;
+    originalPath: string;
+    mode: SmartSaveMode;
+    targetPath?: string;
+    content?: string;
+    base64?: string;
+    overwriteCopy?: boolean;
+    formatLabel?: string;
+    simulateStep6Failure?: boolean;
+  }) =>
+    withFallback(
+      async () => {
+        const res = await fetch(resolveApiUrl('/api/files/smart-save'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.toLowerCase().includes('application/json')) {
+          return parseJsonResponse<SmartSaveResult>(res);
+        }
+        const data = (await res.json()) as SmartSaveResult & { error?: string; conflict?: boolean; itemName?: string };
+        // Preserve structured recovery response on 500 smart-save failure
+        if (res.status === 500 && data && typeof data === 'object' && 'recovery' in data) {
+          return data as SmartSaveResult;
+        }
+        if (!res.ok) {
+          const err = new Error(data.error || `Smart Save failed (${res.status})`) as Error & {
+            status?: number;
+            payload?: unknown;
+          };
+          err.status = res.status;
+          err.payload = data;
+          throw err;
+        }
+        return data as SmartSaveResult;
+      },
+      () => standaloneApi.smartSave(payload)
+    ),
+
   getRawFileUrl: (
     providerId: StorageProviderId,
     accountId: string | null,
     itemPath: string,
-    download = false
+    download = false,
+    cacheBuster?: number | string
   ) => {
     const params = new URLSearchParams({ providerId, path: itemPath });
     if (accountId) params.set('accountId', accountId);
     if (download) params.set('download', '1');
+    if (cacheBuster !== undefined && !download) params.set('v', String(cacheBuster));
     return resolveApiUrl(`/api/files/raw?${params.toString()}`);
   },
 
@@ -561,6 +607,7 @@ export const api = {
     archivePath: string;
     destDir: string;
     selectedEntries?: string[];
+    conflictPolicy?: 'rename' | 'skip' | 'overwrite' | 'fail';
   }) =>
     withFallback(
       () =>
@@ -598,7 +645,7 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () => standaloneApi.modifyArchiveEntry()
+      () => standaloneApi.modifyArchiveEntry(payload)
     ),
 
   // Recycle Bin
@@ -607,14 +654,18 @@ export const api = {
       () => request<{ entries: RecycleBinEntry[]; totalBytes: number }>('/api/recycle-bin'),
       () => standaloneApi.getRecycleBin()
     ),
-  restoreRecycleBin: (ids: string[], conflictPolicy: 'rename' | 'replace' | 'skip' = 'rename') =>
+  restoreRecycleBin: (
+    ids: string[],
+    conflictPolicy: 'rename' | 'replace' | 'skip' = 'rename',
+    destDir?: string
+  ) =>
     withFallback(
       () =>
         request<{ restored: string[]; skipped: string[] }>('/api/recycle-bin/restore', {
           method: 'POST',
-          body: JSON.stringify({ ids, conflictPolicy }),
+          body: JSON.stringify({ ids, conflictPolicy, destDir }),
         }),
-      () => standaloneApi.restoreRecycleBin(ids)
+      () => standaloneApi.restoreRecycleBin(ids, conflictPolicy, destDir)
     ),
   deleteRecycleBin: (ids: string[]) =>
     withFallback(

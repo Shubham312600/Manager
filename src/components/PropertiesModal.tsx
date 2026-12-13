@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, Copy, Loader2 } from 'lucide-react';
 import { api, type ItemPropertiesResponse } from '../lib/api';
+import { getCapabilityForFile } from '../lib/fileCapabilityRegistry';
 import {
   bitsToOctal,
   bitsToSymbolicRwx,
@@ -31,6 +32,7 @@ type SubDialogKind = null | 'modify_time' | 'permissions' | 'owner_group';
 export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   item,
   onClose,
+  onOpenWith,
   onNotify,
   onMutated,
 }) => {
@@ -71,6 +73,26 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   useEffect(() => {
     void loadProperties();
   }, [loadProperties]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (subDialog) {
+        setSubDialog(null);
+      } else if (moreMenuOpen) {
+        setMoreMenuOpen(false);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [subDialog, moreMenuOpen, onClose]);
+
+  const fileCapability = useMemo(
+    () => (item.isDirectory ? null : getCapabilityForFile(item.name, item.mimeType)),
+    [item.isDirectory, item.name, item.mimeType]
+  );
 
   const ownerOptions = useMemo(
     () =>
@@ -292,6 +314,15 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                   { label: 'Name', value: details?.name || item.name, copy: details?.name || item.name },
                   { label: 'Parent', value: resolvedParent, copy: resolvedParent },
                   { label: 'Type', value: resolvedType, copy: resolvedType },
+                  ...(fileCapability
+                    ? [
+                        {
+                          label: 'Editor',
+                          value: `${fileCapability.formatLabel} · ${fileCapability.supportTier}`,
+                          copy: `${fileCapability.formatLabel} (${fileCapability.supportTier})`,
+                        },
+                      ]
+                    : []),
                   {
                     label: 'Size',
                     value: formatMtSizeWithBytes(resolvedSize),
@@ -440,6 +471,20 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                   >
                     Permissions
                   </button>
+                  {!item.isDirectory && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onClose();
+                        onOpenWith(item);
+                      }}
+                      className="w-full px-4 py-3 text-left text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+                    >
+                      Open with...
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"

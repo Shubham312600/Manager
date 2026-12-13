@@ -52,6 +52,9 @@ export function encryptSecret(plaintext: string): string {
 export function decryptSecret(ciphertextB64: string): string {
   const key = getVaultKey();
   const raw = Buffer.from(ciphertextB64, 'base64');
+  if (raw.length < 28) {
+    throw new Error('Encrypted payload is corrupted or truncated.');
+  }
   const iv = raw.subarray(0, 12);
   const tag = raw.subarray(12, 28);
   const encrypted = raw.subarray(28);
@@ -152,7 +155,8 @@ function runMigrations(db: DatabaseSync): void {
       size INTEGER NOT NULL,
       is_directory INTEGER NOT NULL,
       mime_type TEXT NOT NULL,
-      stored_blob_name TEXT NOT NULL
+      stored_blob_name TEXT NOT NULL,
+      origin_reason TEXT NOT NULL DEFAULT 'deleted'
     );
 
     CREATE TABLE IF NOT EXISTS operation_history (
@@ -269,9 +273,17 @@ function runMigrations(db: DatabaseSync): void {
     );
   `);
 
+  // Safe column migration for existing SQLite databases
+  const recycleCols = db.prepare('PRAGMA table_info(recycle_bin)').all() as Array<{ name: string }>;
+  if (!recycleCols.some((c) => c.name === 'origin_reason')) {
+    db.exec("ALTER TABLE recycle_bin ADD COLUMN origin_reason TEXT NOT NULL DEFAULT 'deleted';");
+  }
+
   const row = db.prepare('SELECT MAX(version) as v FROM schema_version').get() as { v: number | null };
   if (!row || !row.v) {
-    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (1)').run();
+    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (2)').run();
+  } else if (row.v < 2) {
+    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (2)').run();
   }
 }
 
@@ -403,6 +415,71 @@ export function updateManualOrderOnRename(
       db.prepare(
         `UPDATE manual_order SET parent_folder_id = ?, child_item_id = ?, updated_at = ? WHERE id = ?`
       ).run(newParent, newChild, now, String(r.id));
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function updateMetadataPathsOnRename(
+  db: DatabaseSync,
+  providerId: StorageProviderId,
+  accountId: string | null,
+  oldRelPath: string,
+  newRelPath: string,
+  newBaseName: string
+): void {
+  const acct = accountId ?? null;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Update exact and child favorites
+    const favRows = db
+      .prepare(
+        `SELECT id, item_path FROM favorites
+         WHERE storage_provider_id = ? AND COALESCE(account_id, '') = COALESCE(?, '')
+           AND (item_path = ? OR item_path LIKE ?)`
+      )
+      .all(providerId, acct, oldRelPath, `${oldRelPath}/%`) as Array<{ id: string; item_path: string }>;
+    for (const r of favRows) {
+      const nextPath =
+        r.item_path === oldRelPath ? newRelPath : newRelPath + r.item_path.slice(oldRelPath.length);
+      const nextName = r.item_path === oldRelPath ? newBaseName : path.posix.basename(nextPath);
+      db.prepare('UPDATE favorites SET item_path = ?, item_name = ? WHERE id = ?').run(
+        nextPath,
+        nextName,
+        r.id
+      );
+    }
+
+    // Update exact and child bookmarks
+    const bmRows = db
+      .prepare(
+        `SELECT id, target_path FROM bookmarks
+         WHERE storage_provider_id = ? AND COALESCE(account_id, '') = COALESCE(?, '')
+           AND (target_path = ? OR target_path LIKE ?)`
+      )
+      .all(providerId, acct, oldRelPath, `${oldRelPath}/%`) as Array<{ id: string; target_path: string }>;
+    for (const r of bmRows) {
+      const nextPath =
+        r.target_path === oldRelPath
+          ? newRelPath
+          : newRelPath + r.target_path.slice(oldRelPath.length);
+      db.prepare('UPDATE bookmarks SET target_path = ? WHERE id = ?').run(nextPath, r.id);
+    }
+
+    // Update excluded folders if local_internal
+    if (providerId === 'local_internal') {
+      const exRows = db
+        .prepare('SELECT path FROM excluded_folders WHERE path = ? OR path LIKE ?')
+        .all(oldRelPath, `${oldRelPath}/%`) as Array<{ path: string }>;
+      for (const r of exRows) {
+        const nextPath =
+          r.path === oldRelPath ? newRelPath : newRelPath + r.path.slice(oldRelPath.length);
+        db.prepare('UPDATE excluded_folders SET path = ? WHERE path = ?').run(nextPath, r.path);
+      }
     }
 
     db.exec('COMMIT');
@@ -658,6 +735,8 @@ export function getUserPreferences(db: DatabaseSync): UserPreferences {
   return prefs as unknown as UserPreferences;
 }
 
+const ALLOWED_PREFERENCE_KEYS = new Set(Object.keys(DEFAULT_PREFERENCES));
+
 export function updateUserPreferences(
   db: DatabaseSync,
   patch: Partial<UserPreferences>
@@ -666,7 +745,7 @@ export function updateUserPreferences(
     'INSERT INTO user_preferences(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   );
   for (const [k, v] of Object.entries(patch)) {
-    if (v !== undefined) {
+    if (v !== undefined && ALLOWED_PREFERENCE_KEYS.has(k)) {
       stmt.run(k, JSON.stringify(v));
     }
   }
@@ -887,13 +966,15 @@ export function listRecycleBin(db: DatabaseSync): RecycleBinEntry[] {
     isDirectory: Boolean(r.is_directory),
     mimeType: String(r.mime_type),
     storedBlobName: String(r.stored_blob_name),
+    originReason:
+      r.origin_reason === 'replaced_original' ? 'replaced_original' : 'deleted',
   }));
 }
 
 export function insertRecycleBinEntry(db: DatabaseSync, entry: RecycleBinEntry): void {
   db.prepare(
-    `INSERT INTO recycle_bin (id, original_path, original_name, storage_provider_id, account_id, deleted_at, size, is_directory, mime_type, stored_blob_name)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO recycle_bin (id, original_path, original_name, storage_provider_id, account_id, deleted_at, size, is_directory, mime_type, stored_blob_name, origin_reason)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     entry.id,
     entry.originalPath,
@@ -904,7 +985,8 @@ export function insertRecycleBinEntry(db: DatabaseSync, entry: RecycleBinEntry):
     entry.size,
     entry.isDirectory ? 1 : 0,
     entry.mimeType,
-    entry.storedBlobName
+    entry.storedBlobName,
+    entry.originReason ?? 'deleted'
   );
 }
 

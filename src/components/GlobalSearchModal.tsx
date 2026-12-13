@@ -126,38 +126,46 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
               No matching files found.
             </div>
           ) : (
-            results.slice(0, 60).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  onClose();
-                  if (item.isDirectory) {
-                    onOpenFolder(item.path);
-                  } else {
-                    onOpenFile(item);
-                  }
-                }}
-                className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors text-left cursor-pointer"
-              >
-                <FileIcon
-                  isDirectory={item.isDirectory}
-                  extension={item.extension}
-                  mimeType={item.mimeType}
-                  size="md"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {item.name}
+            <>
+              {results.slice(0, 60).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    if (item.isDirectory) {
+                      onOpenFolder(item.path);
+                    } else {
+                      onOpenFile(item);
+                    }
+                  }}
+                  className="w-full px-4 py-3 flex items-center gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors text-left cursor-pointer"
+                >
+                  <FileIcon
+                    isDirectory={item.isDirectory}
+                    extension={item.extension}
+                    mimeType={item.mimeType}
+                    size="md"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {item.name}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                      {item.parentId || 'Internal Storage'}
+                      {!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''} ·{' '}
+                      {formatRelativeTime(item.modifiedAt)}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                    {item.parentId || 'Internal Storage'}
-                    {!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''} ·{' '}
-                    {formatRelativeTime(item.modifiedAt)}
-                  </div>
+                </button>
+              ))}
+              {results.length > 60 && (
+                <div className="px-4 py-3 text-center text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/50">
+                  Showing first 60 of {results.length} matches — refine your search query to narrow
+                  results.
                 </div>
-              </button>
-            ))
+              )}
+            </>
           )}
         </div>
       </div>

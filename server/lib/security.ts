@@ -115,10 +115,60 @@ export function validateSingleName(name: string): string {
 }
 
 /**
- * Redacts credentials embedded in URLs or key-value log strings.
+ * Validates outbound HTTP/HTTPS URLs (e.g. WebDAV) against SSRF attacks targeting
+ * loopback, private RFC1918, link-local cloud metadata, and non-HTTP schemes.
+ */
+export function validateOutboundUrl(urlStr: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr.trim());
+  } catch {
+    throw new Error('Invalid URL format.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http:// and https:// URLs are permitted.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    /^fc00:|^fd[0-9a-f]{2}:|^fe80:/i.test(host)
+  ) {
+    throw new Error('Connections to loopback, link-local, or private internal network hosts are blocked for security.');
+  }
+  return parsed;
+}
+
+/**
+ * Sanitizes a filename for Content-Disposition headers (prevents CRLF injection)
+ * and builds an RFC 5987 UTF-8 header value.
+ */
+export function buildContentDisposition(disposition: 'inline' | 'attachment', filename: string): string {
+  const cleaned = filename.replace(/[\r\n\0]/g, '_');
+  const asciiFallback = cleaned.replace(/["\\]/g, '_').replace(/[^\x20-\x7E]/g, '_');
+  const encodedUtf8 = encodeURIComponent(cleaned).replace(/'/g, '%27');
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+/**
+ * Redacts credentials embedded in URLs, Bearer headers, .env keys, or absolute server paths.
  */
 export function redactSensitiveForLogs(input: string): string {
   return input
     .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/g, '$1$2:[REDACTED]@')
-    .replace(/(password|token|secret|authorization|apikey)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]');
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE_KEY|ACCESS_KEY|API_KEY|APIKEY|AUTH|COOKIE)[A-Z0-9_]*)\s*[:=]\s*[^\s,;]+/gi,
+      '$1=[REDACTED]'
+    )
+    .replace(/\/(?:app|home|root|var|etc|tmp)\/[^\s'"]+/g, '[PATH]');
 }

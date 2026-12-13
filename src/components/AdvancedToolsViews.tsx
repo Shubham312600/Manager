@@ -42,6 +42,8 @@ export const RecycleBinView: React.FC<{
   const [conflictPolicy, setConflictPolicy] = useState<'rename' | 'replace' | 'skip'>('rename');
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmPermIds, setConfirmPermIds] = useState<string[] | null>(null);
+  const [restoreAltIds, setRestoreAltIds] = useState<string[] | null>(null);
+  const [restoreAltFolder, setRestoreAltFolder] = useState('');
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
@@ -51,19 +53,28 @@ export const RecycleBinView: React.FC<{
       setEntries(res.entries);
       setTotalBytes(res.totalBytes);
       setSelected(new Set());
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to load Recycle Bin.', 'error');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onNotify]);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
-  const handleRestore = async (ids: string[]) => {
+  const handleRestore = async (ids: string[], destDir?: string) => {
     try {
-      const res = await api.restoreRecycleBin(ids, conflictPolicy);
-      onNotify(`Restored ${res.restored.length} item(s)`, 'success');
+      const res = await api.restoreRecycleBin(ids, conflictPolicy, destDir);
+      onNotify(
+        destDir
+          ? `Restored ${res.restored.length} item(s) to /${destDir}`
+          : `Restored ${res.restored.length} item(s) to original location`,
+        'success'
+      );
+      setRestoreAltIds(null);
+      setRestoreAltFolder('');
       await load();
       onChanged();
     } catch (err) {
@@ -122,15 +133,26 @@ export const RecycleBinView: React.FC<{
               <button
                 type="button"
                 onClick={() => handleRestore(Array.from(selected))}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Restore ({selected.size})
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setRestoreAltIds(Array.from(selected));
+                  setRestoreAltFolder('');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Restore to Folder
+              </button>
+              <button
+                type="button"
                 onClick={() => setConfirmPermIds(Array.from(selected))}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Delete Permanently
@@ -141,7 +163,7 @@ export const RecycleBinView: React.FC<{
             <button
               type="button"
               onClick={() => setConfirmEmpty(true)}
-              className="px-3.5 py-2 rounded-xl border border-rose-500/40 text-rose-600 dark:text-rose-400 text-xs font-medium hover:bg-rose-50 dark:hover:bg-rose-950/40"
+              className="px-3.5 py-2 rounded-xl border border-rose-500/40 text-rose-600 dark:text-rose-400 text-xs font-medium hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
             >
               Empty Bin
             </button>
@@ -159,67 +181,137 @@ export const RecycleBinView: React.FC<{
               Recycle Bin is empty
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Items deleted from Internal Storage appear here so you can restore them safely.
+              Deleted files and original files replaced via Smart Save appear here so you can
+              restore them safely.
             </p>
           </div>
         ) : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-            {entries.map((entry) => (
-              <li
-                key={entry.id}
-                className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <input
-                    type="checkbox"
-                    checked={selected.has(entry.id)}
-                    onChange={() =>
-                      setSelected((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(entry.id)) next.delete(entry.id);
-                        else next.add(entry.id);
-                        return next;
-                      })
-                    }
-                    aria-label={`Select deleted item ${entry.originalName}`}
-                    className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
-                  />
-                  <FileIcon
-                    isDirectory={entry.isDirectory}
-                    extension={entry.originalName.split('.').pop() || ''}
-                    mimeType={entry.mimeType}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {entry.originalName}
-                    </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                      Original: /{entry.originalPath} · {formatBytes(entry.size)} · Deleted{' '}
-                      {formatRelativeTime(entry.deletedAt)}
+            {entries.map((entry) => {
+              const isReplacedOriginal = entry.originReason === 'replaced_original';
+              return (
+                <li
+                  key={entry.id}
+                  className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(entry.id)}
+                      onChange={() =>
+                        setSelected((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(entry.id)) next.delete(entry.id);
+                          else next.add(entry.id);
+                          return next;
+                        })
+                      }
+                      aria-label={`Select deleted item ${entry.originalName}`}
+                      className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                    />
+                    <FileIcon
+                      isDirectory={entry.isDirectory}
+                      extension={entry.originalName.split('.').pop() || ''}
+                      mimeType={entry.mimeType}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {entry.originalName}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold shrink-0 ${
+                            isReplacedOriginal
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          · {isReplacedOriginal ? 'Replaced original' : 'Deleted'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                        Original: /{entry.originalPath} · {formatBytes(entry.size)} ·{' '}
+                        {isReplacedOriginal ? 'Replaced' : 'Deleted'}{' '}
+                        {formatRelativeTime(entry.deletedAt)}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleRestore([entry.id])}
-                    className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
-                  >
-                    Restore
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmPermIds([entry.id])}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </li>
-            ))}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleRestore([entry.id])}
+                      className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 cursor-pointer"
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRestoreAltIds([entry.id]);
+                        setRestoreAltFolder('');
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Restore Elsewhere
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmPermIds([entry.id])}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
+
+      {/* Restore to Another Location Modal */}
+      {restoreAltIds && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleRestore(restoreAltIds, restoreAltFolder.trim());
+            }}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+          >
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Restore to Another Location
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Enter a relative destination folder inside Internal Storage (leave blank to restore to
+              storage root).
+            </p>
+            <input
+              type="text"
+              aria-label="Destination folder path"
+              placeholder="e.g. Restored or Documents/Backups"
+              value={restoreAltFolder}
+              onChange={(e) => setRestoreAltFolder(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRestoreAltIds(null)}
+                className="px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+              >
+                Restore Here
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {(confirmEmpty || confirmPermIds) && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
@@ -239,7 +331,7 @@ export const RecycleBinView: React.FC<{
                   setConfirmEmpty(false);
                   setConfirmPermIds(null);
                 }}
-                className="px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300"
+                className="px-4 py-2 rounded-xl text-sm text-slate-600 dark:text-slate-300 cursor-pointer"
               >
                 Cancel
               </button>
@@ -248,7 +340,7 @@ export const RecycleBinView: React.FC<{
                 onClick={() =>
                   confirmEmpty ? handleEmpty() : confirmPermIds && handlePermDelete(confirmPermIds)
                 }
-                className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700"
+                className="px-4 py-2 rounded-xl text-sm font-medium bg-rose-600 text-white hover:bg-rose-700 cursor-pointer"
               >
                 Delete Permanently
               </button>
@@ -526,25 +618,30 @@ export const FileCompareView: React.FC<{
     };
   }, []);
 
-  const runCompare = useCallback(async () => {
-    if (!leftPath.trim() || !rightPath.trim()) return;
-    setLoading(true);
-    try {
-      const res = await api.compareFiles({ leftPath: leftPath.trim(), rightPath: rightPath.trim() });
-      setResult(res);
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-      setResult(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [leftPath, rightPath, onNotify]);
+  const runCompare = useCallback(
+    async (lPath = leftPath, rPath = rightPath) => {
+      if (!lPath.trim() || !rPath.trim()) return;
+      setLoading(true);
+      try {
+        const res = await api.compareFiles({ leftPath: lPath.trim(), rightPath: rPath.trim() });
+        setResult(res);
+      } catch (err) {
+        onNotify((err as Error).message, 'error');
+        setResult(null);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [leftPath, rightPath, onNotify]
+  );
 
+  // Only auto-run when explicitly initialized with both file paths (never on every keystroke)
   useEffect(() => {
-    if (leftPath.trim() && rightPath.trim()) {
-      runCompare();
+    if (initialLeftPath.trim() && initialRightPath.trim()) {
+      void runCompare(initialLeftPath, initialRightPath);
     }
-  }, [runCompare]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialLeftPath, initialRightPath]);
 
   return (
     <div className="p-5 lg:p-8 max-w-6xl mx-auto space-y-6">

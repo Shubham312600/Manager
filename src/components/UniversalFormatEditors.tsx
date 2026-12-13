@@ -8,6 +8,8 @@ import {
   Contact,
   Database,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileCode2,
   Loader2,
   Plus,
@@ -16,11 +18,13 @@ import {
   Trash2,
   Type,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import {
+  isSensitiveConfigFile,
+} from '../lib/fileCapabilityRegistry';
 import {
   loadFileAsUint8Array,
   openItemWithExternalApp,
-  saveFileBinaryBytes,
+  uint8ArrayToBase64,
 } from '../lib/fileMediaLoader';
 import {
   formatHexRows,
@@ -41,26 +45,42 @@ import {
   type VCardData,
 } from '../lib/universalFormatParsers';
 import type { StorageItem } from '../types/fileManager';
+import { type SmartSavePayload, UniversalSmartSaveModal } from './UniversalSmartSaveModal';
 
 interface UniversalStudioProps {
   item: StorageItem;
   onSaved?: () => void;
+  onGoToFile?: (savedPath: string) => void;
+  onOpenTrash?: () => void;
+  beforeCloseGuardRef?: React.MutableRefObject<(() => boolean) | null>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
   item,
   onSaved,
+  onGoToFile,
+  onOpenTrash,
   onNotify,
 }) => {
   const def = useMemo(() => getFormatDefinition(item.extension || item.name), [item]);
   const ext = def.ext;
+  const isSensitiveEnv = ext === 'env' || isSensitiveConfigFile(item.name);
 
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [bytes, setBytes] = useState<Uint8Array>(new Uint8Array());
   const [textSource, setTextSource] = useState('');
   const [activeTab, setActiveTab] = useState<'primary' | 'source' | 'hex'>('primary');
+  const [revealSecrets, setRevealSecrets] = useState(false);
+
+  // Smart Save pending request
+  const [pendingSave, setPendingSave] = useState<{
+    payload: SmartSavePayload;
+    allowReplace: boolean;
+    replaceDisabledReason?: string;
+    defaultOutputExtension?: string;
+    onApplied?: () => void;
+  } | null>(null);
 
   // Config (.ini/.conf/.env)
   const [configRows, setConfigRows] = useState<ConfigEntry[]>([]);
@@ -106,10 +126,12 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    let loadedFontFace: FontFace | null = null;
     setLoading(true);
     setActiveTab('primary');
     setFontFamilyName(null);
     setZipJsonEntries([]);
+    setRevealSecrets(false);
 
     loadFileAsUint8Array(item)
       .then(async (raw) => {
@@ -126,13 +148,15 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
           setIcal(parseICalendar(decoded));
         } else if (['ttf', 'otf', 'woff', 'woff2'].includes(ext) && typeof FontFace !== 'undefined') {
           try {
-            const fam = `NexusPreviewFont_${Date.now()}`;
+            const fam = `ZManagerPreviewFont_${Date.now()}`;
             const copy = new ArrayBuffer(raw.byteLength);
             new Uint8Array(copy).set(raw);
             const face = new FontFace(fam, copy);
             await face.load();
+            if (cancelled) return;
+            loadedFontFace = face;
             document.fonts.add(face);
-            if (!cancelled) setFontFamilyName(fam);
+            setFontFamilyName(fam);
           } catch {
             // Fall back to binary metadata inspector
           }
@@ -162,6 +186,13 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
 
     return () => {
       cancelled = true;
+      if (loadedFontFace && typeof document !== 'undefined' && document.fonts) {
+        try {
+          document.fonts.delete(loadedFontFace);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     };
   }, [item, ext, onNotify]);
 
@@ -313,64 +344,67 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
     }
   }, [activeTab, ext, dxfEntities]);
 
-  const handleSaveText = async (nextText: string) => {
-    setSaving(true);
-    try {
-      await api.saveTextContent(item.storageProviderId, item.accountId, item.path, nextText);
-      setTextSource(nextText);
-      setBytes(new TextEncoder().encode(nextText));
-      onNotify(`Saved "${item.name}"`, 'success');
-      onSaved?.();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save file.', 'error');
-    } finally {
-      setSaving(false);
-    }
+  const openSmartSaveText = (nextText: string, formatLabel = def.label) => {
+    setPendingSave({
+      payload: { content: nextText, formatLabel },
+      allowReplace: true,
+      onApplied: () => {
+        setTextSource(nextText);
+        setBytes(new TextEncoder().encode(nextText));
+      },
+    });
   };
 
   const handleSaveSketchJson = async () => {
     if (!selectedZipEntry) return;
-    setSaving(true);
     try {
       const zip = await JSZip.loadAsync(bytes);
       zip.file(selectedZipEntry, selectedZipText);
       const nextBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
-      await saveFileBinaryBytes(item, nextBytes);
-      setBytes(nextBytes);
-      onNotify(`Saved "${selectedZipEntry}" inside ${item.name}`, 'success');
-      onSaved?.();
+      setPendingSave({
+        payload: { base64: uint8ArrayToBase64(nextBytes), formatLabel: 'Sketch Archive' },
+        allowReplace: true,
+        onApplied: () => setBytes(nextBytes),
+      });
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save Sketch JSON.', 'error');
-    } finally {
-      setSaving(false);
+      onNotify(err instanceof Error ? err.message : 'Failed to prepare Sketch JSON.', 'error');
     }
   };
 
-  const handleApplyHexPatch = async () => {
+  const handleApplyHexPatch = () => {
     const offset = parseInt(hexPatchOffset, 16);
     const cleanHex = hexPatchValue.replace(/[^0-9a-fA-F]/g, '');
-    if (!Number.isFinite(offset) || offset < 0 || cleanHex.length === 0 || cleanHex.length % 2 !== 0) {
+    if (
+      !Number.isFinite(offset) ||
+      offset < 0 ||
+      cleanHex.length === 0 ||
+      cleanHex.length % 2 !== 0
+    ) {
       onNotify('Enter a valid hex offset (e.g. 00) and even-length hex bytes (e.g. 4869).', 'error');
       return;
     }
-    setSaving(true);
-    try {
-      const patchLen = cleanHex.length / 2;
-      const next = new Uint8Array(Math.max(bytes.byteLength, offset + patchLen));
-      next.set(bytes);
-      for (let i = 0; i < patchLen; i++) {
-        next[offset + i] = parseInt(cleanHex.slice(i * 2, i * 2 + 2), 16);
-      }
-      await saveFileBinaryBytes(item, next);
-      setBytes(next);
-      setHexPatchValue('');
-      onNotify(`Patched ${patchLen} byte(s) at 0x${offset.toString(16).toUpperCase()} and saved`, 'success');
-      onSaved?.();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save patched bytes.', 'error');
-    } finally {
-      setSaving(false);
+    const patchLen = cleanHex.length / 2;
+    const maxAllowedEnd = bytes.byteLength + 65536;
+    if (offset + patchLen > maxAllowedEnd) {
+      onNotify(
+        `Hex patch offset 0x${offset.toString(16).toUpperCase()} exceeds safe append limit (max 64 KB beyond current file end).`,
+        'error'
+      );
+      return;
     }
+    const next = new Uint8Array(Math.max(bytes.byteLength, offset + patchLen));
+    next.set(bytes);
+    for (let i = 0; i < patchLen; i++) {
+      next[offset + i] = parseInt(cleanHex.slice(i * 2, i * 2 + 2), 16);
+    }
+    setPendingSave({
+      payload: { base64: uint8ArrayToBase64(next), formatLabel: 'Patched Binary' },
+      allowReplace: true,
+      onApplied: () => {
+        setBytes(next);
+        setHexPatchValue('');
+      },
+    });
   };
 
   if (loading) {
@@ -449,12 +483,11 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
             <div className="flex justify-end">
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleSaveText(textSource)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+                onClick={() => openSmartSaveText(textSource)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-semibold cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
-                {saving ? 'Saving...' : 'Save Source'}
+                Smart Save Source
               </button>
             </div>
             <textarea
@@ -491,11 +524,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
               </label>
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleApplyHexPatch()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold cursor-pointer"
+                onClick={handleApplyHexPatch}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white font-semibold cursor-pointer"
               >
-                <Save className="w-3.5 h-3.5" /> Patch &amp; Save
+                <Save className="w-3.5 h-3.5" /> Patch &amp; Smart Save
               </button>
             </div>
 
@@ -542,12 +574,22 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
             {/* Config Editor (.ini, .conf, .cfg, .env) */}
             {['ini', 'conf', 'cfg', 'env'].includes(ext) && (
               <div className="max-w-3xl mx-auto space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                     <Settings2 className="w-4 h-4 text-blue-500" />
                     Key-Value Configuration
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {isSensitiveEnv && (
+                      <button
+                        type="button"
+                        onClick={() => setRevealSecrets((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 dark:text-amber-300 text-xs font-medium cursor-pointer"
+                      >
+                        {revealSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {revealSecrets ? 'Mask Secrets' : 'Reveal Values'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
@@ -559,11 +601,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={saving}
-                      onClick={() => void handleSaveText(serializeKeyValueConfig(configRows))}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+                      onClick={() => openSmartSaveText(serializeKeyValueConfig(configRows), 'Configuration File')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-semibold cursor-pointer"
                     >
-                      <Save className="w-3.5 h-3.5" /> Save Config
+                      <Save className="w-3.5 h-3.5" /> Smart Save Config
                     </button>
                   </div>
                 </div>
@@ -593,7 +634,7 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                         className="col-span-4 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono font-semibold"
                       />
                       <input
-                        type="text"
+                        type={isSensitiveEnv && !revealSecrets ? 'password' : 'text'}
                         placeholder="Value"
                         value={row.value}
                         onChange={(e) =>
@@ -626,11 +667,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={saving}
-                    onClick={() => void handleSaveText(serializeVCard(vcard))}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                    onClick={() => openSmartSaveText(serializeVCard(vcard), 'vCard Contact')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-semibold cursor-pointer"
                   >
-                    <Save className="w-3.5 h-3.5" /> Save .VCF
+                    <Save className="w-3.5 h-3.5" /> Smart Save .VCF
                   </button>
                 </div>
                 {(
@@ -665,11 +705,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={saving}
-                    onClick={() => void handleSaveText(serializeICalendar(ical))}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                    onClick={() => openSmartSaveText(serializeICalendar(ical), 'iCalendar Event')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-semibold cursor-pointer"
                   >
-                    <Save className="w-3.5 h-3.5" /> Save .ICS
+                    <Save className="w-3.5 h-3.5" /> Smart Save .ICS
                   </button>
                 </div>
                 {(
@@ -860,11 +899,10 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                       </select>
                       <button
                         type="button"
-                        disabled={saving}
                         onClick={() => void handleSaveSketchJson()}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#6c47ff] to-[#5744f7] text-white text-xs font-semibold cursor-pointer"
                       >
-                        <Save className="w-3.5 h-3.5" /> Save to {item.name}
+                        <Save className="w-3.5 h-3.5" /> Smart Save Sketch
                       </button>
                     </div>
                     <textarea
@@ -881,21 +919,23 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                 {inspection.extractedTables && inspection.extractedTables.length > 0 && (
                   <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-semibold">Detected SQLite Table Schemas</h3>
+                      <h3 className="text-sm font-semibold">Detected SQLite Table Schemas (View Only)</h3>
                       <button
                         type="button"
-                        onClick={async () => {
+                        onClick={() => {
                           const sqlDump =
                             inspection.extractedTables!.map((t) => `${t.sql};`).join('\n\n') + '\n';
-                          const targetPath = `${item.path.replace(/\.[^.]+$/, '')}_schema.sql`;
-                          await api.saveTextContent(
-                            item.storageProviderId,
-                            item.accountId,
-                            targetPath,
-                            sqlDump
-                          );
-                          onNotify(`Exported SQL schema to "${targetPath.split('/').pop()}"`, 'success');
-                          onSaved?.();
+                          setPendingSave({
+                            payload: {
+                              content: sqlDump,
+                              outputExtension: 'sql',
+                              formatLabel: 'SQL Schema Export',
+                            },
+                            allowReplace: false,
+                            defaultOutputExtension: 'sql',
+                            replaceDisabledReason:
+                              'Exporting SQLite schema always saves a new .SQL copy so your binary database remains untouched.',
+                          });
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
                       >
@@ -936,6 +976,33 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
           </>
         )}
       </div>
+
+      <UniversalSmartSaveModal
+        open={pendingSave !== null}
+        item={item}
+        allowReplaceOriginal={pendingSave?.allowReplace ?? true}
+        replaceDisabledReason={pendingSave?.replaceDisabledReason}
+        defaultOutputExtension={pendingSave?.defaultOutputExtension}
+        preparePayload={() => {
+          if (!pendingSave) throw new Error('Nothing to save.');
+          return pendingSave.payload;
+        }}
+        onClose={() => setPendingSave(null)}
+        onGoToFile={onGoToFile}
+        onOpenTrash={onOpenTrash}
+        onSaved={(res) => {
+          if (res.mode === 'replace_with_trash') {
+            pendingSave?.onApplied?.();
+          }
+          onSaved?.();
+          onNotify(
+            res.mode === 'replace_with_trash'
+              ? `Replaced "${item.name}" — original safely moved to Trash`
+              : `Saved "${res.savedPath.split('/').pop()}"`,
+            'success'
+          );
+        }}
+      />
     </div>
   );
 };

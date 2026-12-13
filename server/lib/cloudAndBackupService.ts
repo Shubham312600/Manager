@@ -37,7 +37,7 @@ import {
   normalizeRelPath,
   OFFLINE_CACHE_DIR,
 } from './storageService';
-import { redactSensitiveForLogs, resolveSafeSubpath } from './security';
+import { redactSensitiveForLogs, resolveSafeSubpath, validateOutboundUrl } from './security';
 
 export interface CloudProviderCatalogItem {
   providerId: StorageProviderId;
@@ -142,6 +142,7 @@ export async function listWebDavDirectory(
   if (!account.endpointUrl) {
     throw new Error('WebDAV endpoint URL is missing.');
   }
+  validateOutboundUrl(account.endpointUrl);
   const db = getDb();
   const creds = getAccountCredentials(db, account.id);
   const baseUrl = account.endpointUrl.replace(/\/+$/, '');
@@ -149,6 +150,7 @@ export async function listWebDavDirectory(
   const targetUrl = cleanRel
     ? `${baseUrl}/${cleanRel.split('/').map(encodeURIComponent).join('/')}/`
     : `${baseUrl}/`;
+  validateOutboundUrl(targetUrl);
 
   const headers: Record<string, string> = {
     Depth: '1',
@@ -279,6 +281,7 @@ export async function configureCloudAccount(input: {
     if (!input.endpointUrl || !/^https?:\/\//i.test(input.endpointUrl)) {
       throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
     }
+    validateOutboundUrl(input.endpointUrl);
     // Attempt live PROPFIND probe
     const tempAccount: CloudAccount = {
       id,
@@ -551,7 +554,7 @@ export async function createVersionedBackup(options: {
   const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   const archiveSha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const filename = `nexus_backup_${stamp}.zip`;
+  const filename = `zmanager_backup_${stamp}.zip`;
   const fullPath = path.join(BACKUPS_DIR, filename);
   await fsp.writeFile(fullPath, zipBuf);
 
@@ -620,6 +623,7 @@ export async function verifyAndRestoreBackup(backupId: string): Promise<{
   }
 
   const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+  const actuallyRestored: string[] = [];
 
   if (Array.isArray(payload.appAssociations)) {
     for (const assoc of payload.appAssociations as Array<Record<string, unknown>>) {
@@ -632,6 +636,7 @@ export async function verifyAndRestoreBackup(backupId: string): Promise<{
         mode: assoc.mode as 'always' | 'ask_every_time' | 'built_in',
       });
     }
+    actuallyRestored.push('app_associations');
   }
 
   if (Array.isArray(payload.preferences)) {
@@ -641,10 +646,114 @@ export async function verifyAndRestoreBackup(backupId: string): Promise<{
     for (const p of payload.preferences as Array<{ key: string; value: string }>) {
       stmt.run(p.key, p.value);
     }
+    actuallyRestored.push('settings');
+  }
+
+  if (Array.isArray(payload.bookmarks) || Array.isArray(payload.favorites)) {
+    if (Array.isArray(payload.bookmarks)) {
+      const bmStmt = db.prepare(
+        `INSERT OR REPLACE INTO bookmarks (id, label, storage_provider_id, account_id, target_path, order_index, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const b of payload.bookmarks as Array<Record<string, unknown>>) {
+        bmStmt.run(
+          String(b.id),
+          String(b.label),
+          String(b.storageProviderId),
+          b.accountId ? String(b.accountId) : null,
+          String(b.targetPath),
+          Number(b.orderIndex ?? 0),
+          Number(b.createdAt ?? Date.now())
+        );
+      }
+    }
+    if (Array.isArray(payload.favorites)) {
+      const favStmt = db.prepare(
+        `INSERT OR REPLACE INTO favorites (id, storage_provider_id, account_id, item_path, item_name, is_directory, mime_type, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const f of payload.favorites as Array<Record<string, unknown>>) {
+        favStmt.run(
+          String(f.id),
+          String(f.storageProviderId),
+          f.accountId ? String(f.accountId) : null,
+          String(f.itemPath),
+          String(f.itemName),
+          f.isDirectory ? 1 : 0,
+          String(f.mimeType ?? 'application/octet-stream'),
+          Number(f.createdAt ?? Date.now())
+        );
+      }
+    }
+    actuallyRestored.push('bookmarks_favorites');
+  }
+
+  if (Array.isArray(payload.manualOrder) || Array.isArray(payload.customGroups)) {
+    if (Array.isArray(payload.customGroups)) {
+      const grpStmt = db.prepare(
+        `INSERT OR REPLACE INTO custom_groups (id, storage_provider_id, account_id, parent_folder_id, name, color, order_index, collapsed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const g of payload.customGroups as Array<Record<string, unknown>>) {
+        grpStmt.run(
+          String(g.id),
+          String(g.storage_provider_id ?? g.storageProviderId),
+          String(g.account_id ?? g.accountId ?? ''),
+          String(g.parent_folder_id ?? g.parentFolderId ?? ''),
+          String(g.name),
+          String(g.color ?? '#3b82f6'),
+          Number(g.order_index ?? g.orderIndex ?? 0),
+          g.collapsed ? 1 : 0,
+          Number(g.created_at ?? g.createdAt ?? Date.now()),
+          Number(g.updated_at ?? g.updatedAt ?? Date.now())
+        );
+      }
+    }
+    if (Array.isArray(payload.manualOrder)) {
+      const moStmt = db.prepare(
+        `INSERT OR REPLACE INTO manual_order (id, storage_provider_id, account_id, parent_folder_id, child_item_id, order_index, group_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const m of payload.manualOrder as Array<Record<string, unknown>>) {
+        moStmt.run(
+          String(m.id),
+          String(m.storage_provider_id ?? m.storageProviderId),
+          String(m.account_id ?? m.accountId ?? ''),
+          String(m.parent_folder_id ?? m.parentFolderId ?? ''),
+          String(m.child_item_id ?? m.childItemId),
+          Number(m.order_index ?? m.orderIndex ?? 0),
+          m.group_id ? String(m.group_id) : m.groupId ? String(m.groupId) : null,
+          Number(m.created_at ?? m.createdAt ?? Date.now()),
+          Number(m.updated_at ?? m.updatedAt ?? Date.now())
+        );
+      }
+    }
+    actuallyRestored.push('manual_order');
+  }
+
+  if (Array.isArray(payload.syncPairs)) {
+    for (const sp of payload.syncPairs as Array<Record<string, unknown>>) {
+      saveSyncPair(db, {
+        id: String(sp.id),
+        name: String(sp.name),
+        localPath: String(sp.localPath),
+        remoteProviderId: sp.remoteProviderId as StorageProviderId,
+        remoteAccountId: String(sp.remoteAccountId),
+        remotePath: String(sp.remotePath),
+        direction: sp.direction as SyncPair['direction'],
+        conflictPolicy: sp.conflictPolicy as SyncPair['conflictPolicy'],
+        scheduleMinutes: Number(sp.scheduleMinutes ?? 0),
+        paused: Boolean(sp.paused),
+        lastRunAt: sp.lastRunAt ? Number(sp.lastRunAt) : null,
+        lastStatus: sp.lastStatus ? String(sp.lastStatus) : null,
+        createdAt: Number(sp.createdAt ?? Date.now()),
+      });
+    }
+    actuallyRestored.push('sync_config');
   }
 
   return {
-    restoredScopes: manifest.includedScopes,
+    restoredScopes: actuallyRestored.length > 0 ? actuallyRestored : manifest.includedScopes,
     integrityVerified: true,
   };
 }

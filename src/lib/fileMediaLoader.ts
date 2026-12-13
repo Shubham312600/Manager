@@ -28,7 +28,7 @@ export function base64ToUint8Array(base64: string): Uint8Array {
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (typeof btoa === 'function') {
     let binary = '';
-    const chunkSize = 0x8000;
+    const chunkSize = 0x2000;
     for (let i = 0; i < bytes.length; i += chunkSize) {
       const sub = bytes.subarray(i, i + chunkSize);
       binary += String.fromCharCode(...sub);
@@ -73,7 +73,7 @@ export async function resolveFileMediaSource(item: StorageItem): Promise<Resolve
   }
 
   return {
-    url: api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false),
+    url: api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt),
     revokeOnCleanup: false,
     nativeUri: null,
   };
@@ -129,7 +129,7 @@ export async function loadFileAsUint8Array(item: StorageItem): Promise<Uint8Arra
     throw new Error('File content is empty or unreadable.');
   }
 
-  const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false);
+  const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt);
   const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`Could not load file (HTTP ${res.status}).`);

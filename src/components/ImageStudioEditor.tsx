@@ -86,7 +86,7 @@ import {
   undoEditHistory,
   verifyDecodableImageDataUrl,
 } from '../lib/imageEditorEngine';
-import type { StorageItem } from '../types/fileManager';
+import type { SmartSaveResult, StorageItem } from '../types/fileManager';
 import { type ActiveToolOptions, ImageEditorCanvas } from './ImageEditorCanvas';
 import {
   EditWorkspacePanel,
@@ -97,6 +97,7 @@ import {
   ToolSettingsBar,
   UnsavedConfirmDialog,
 } from './ImageEditorPanels';
+import { UniversalSmartSaveModal } from './UniversalSmartSaveModal';
 
 export interface ImageStudioProps {
   item: StorageItem;
@@ -105,6 +106,9 @@ export interface ImageStudioProps {
   onClose?: () => void;
   onOpenWith?: (item: StorageItem) => void;
   onSaved?: () => void;
+  onGoToFile?: (savedPath: string) => void;
+  onOpenTrash?: () => void;
+  beforeCloseGuardRef?: React.MutableRefObject<(() => boolean) | null>;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -115,6 +119,9 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
   onClose,
   onOpenWith,
   onSaved,
+  onGoToFile,
+  onOpenTrash,
+  beforeCloseGuardRef,
   onNotify,
 }) => {
   const ext = (item.extension || item.name.split('.').pop() || '').toLowerCase();
@@ -169,6 +176,9 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
 
   // Modals & bottom sheets
   const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveResult, setSaveResult] = useState<SmartSaveResult | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [svgSaveModalOpen, setSvgSaveModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exportProgress, setExportProgress] = useState<string | null>(null);
   const [resizeModalOpen, setResizeModalOpen] = useState(false);
@@ -182,7 +192,7 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
   // SVG Source Editor state (preserved for .svg files)
   const [svgCode, setSvgCode] = useState('');
   const [svgOriginal, setSvgOriginal] = useState('');
-  const [svgSaving, setSvgSaving] = useState(false);
+  const [svgSaving] = useState(false);
 
   const activeBlobRef = useRef<string | null>(null);
 
@@ -191,6 +201,20 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
     const svgDirty = isSvg && svgCode !== svgOriginal;
     return imgDirty || svgDirty;
   }, [liveState, savedBaseline, isSvg, svgCode, svgOriginal]);
+
+  useEffect(() => {
+    if (!beforeCloseGuardRef) return;
+    beforeCloseGuardRef.current = () => {
+      if (isDirty) {
+        setUnsavedConfirmOpen(true);
+        return false;
+      }
+      return true;
+    };
+    return () => {
+      beforeCloseGuardRef.current = null;
+    };
+  }, [beforeCloseGuardRef, isDirty]);
 
   const outputDims = useMemo(() => {
     if (!naturalDims) return { width: 0, height: 0 };
@@ -575,6 +599,8 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
   const handleExportImage = async (config: ExportConfig) => {
     if (!sourceImg) return;
     setSaving(true);
+    setSaveError(null);
+    setSaveResult(null);
     setExportProgress('Rendering full-resolution output...');
 
     try {
@@ -608,51 +634,53 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
           ? item.path
           : buildCopyFilePath(item.path, config.format, config.fileName);
 
-      setExportProgress('Writing file to storage...');
-      await api.saveBinaryContent(item.storageProviderId, item.accountId, targetPath, base64);
+      setExportProgress(
+        config.mode === 'replace'
+          ? 'Writing verified output and moving original to Trash...'
+          : 'Writing verified copy to storage...'
+      );
+
+      const res = await api.smartSave({
+        providerId: item.storageProviderId,
+        accountId: item.accountId,
+        originalPath: item.path,
+        mode: config.mode === 'replace' ? 'replace_with_trash' : 'copy',
+        targetPath,
+        base64,
+        overwriteCopy: false,
+      });
 
       exportCanvas.width = 0;
       exportCanvas.height = 0;
 
-      setSavedBaseline(cloneEditState(liveState));
-      setSaveModalOpen(false);
-      onSaved?.();
-      onNotify(
-        config.mode === 'replace'
-          ? `Replaced "${item.name}" (${renderedDims.width}×${renderedDims.height})`
-          : `Saved copy "${targetPath.split('/').pop()}" (${renderedDims.width}×${renderedDims.height})`,
-        'success'
-      );
+      setSaveResult(res);
+      if (res.ok) {
+        setSavedBaseline(cloneEditState(liveState));
+        onSaved?.();
+        onNotify(
+          res.mode === 'replace_with_trash'
+            ? `Replaced "${item.name}" — original safely moved to Trash`
+            : `Saved copy "${res.savedPath.split('/').pop()}" (${renderedDims.width}×${renderedDims.height})`,
+          'success'
+        );
+      } else {
+        onNotify(res.message || 'Save did not complete. Original file preserved.', 'error');
+      }
     } catch (err) {
-      onNotify(
+      const msg =
         err instanceof Error
-          ? `Export failed: ${err.message}`
-          : 'Failed to export image. Original file was not modified.',
-        'error'
-      );
+          ? err.message
+          : 'Failed to export image. Original file was not modified.';
+      setSaveError(msg);
+      onNotify(`Export failed: ${msg}`, 'error');
     } finally {
       setSaving(false);
       setExportProgress(null);
     }
   };
 
-  const handleSaveSvgCode = async () => {
-    setSvgSaving(true);
-    try {
-      await api.saveTextContent(item.storageProviderId, item.accountId, item.path, svgCode);
-      setSvgOriginal(svgCode);
-      const blob = new Blob([svgCode], { type: 'image/svg+xml' });
-      const nextUrl = URL.createObjectURL(blob);
-      if (activeBlobRef.current) URL.revokeObjectURL(activeBlobRef.current);
-      activeBlobRef.current = nextUrl;
-      setSourceUrl(nextUrl);
-      onSaved?.();
-      onNotify(`Saved SVG "${item.name}"`, 'success');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save SVG.', 'error');
-    } finally {
-      setSvgSaving(false);
-    }
+  const handleSaveSvgCode = () => {
+    setSvgSaveModalOpen(true);
   };
 
   const handleShare = async () => {
@@ -1491,10 +1519,48 @@ export const ImageStudioEditor: React.FC<ImageStudioProps> = ({
           outputHeight={outputDims.height || naturalDims?.h || 0}
           saving={saving}
           progressText={exportProgress}
-          onClose={() => setSaveModalOpen(false)}
+          saveResult={saveResult}
+          errorMessage={saveError}
+          onResetResult={() => {
+            setSaveResult(null);
+            setSaveError(null);
+          }}
+          onClose={() => {
+            setSaveModalOpen(false);
+            setSaveResult(null);
+            setSaveError(null);
+          }}
+          onGoToFile={onGoToFile}
+          onOpenTrash={onOpenTrash}
           onExport={(cfg) => void handleExportImage(cfg)}
         />
       )}
+
+      <UniversalSmartSaveModal
+        open={svgSaveModalOpen}
+        item={item}
+        preparePayload={() => ({ content: svgCode, formatLabel: 'SVG Vector XML' })}
+        onClose={() => setSvgSaveModalOpen(false)}
+        onGoToFile={onGoToFile}
+        onOpenTrash={onOpenTrash}
+        onSaved={(res) => {
+          if (res.mode === 'replace_with_trash') {
+            setSvgOriginal(svgCode);
+            const blob = new Blob([svgCode], { type: 'image/svg+xml' });
+            const nextUrl = URL.createObjectURL(blob);
+            if (activeBlobRef.current) URL.revokeObjectURL(activeBlobRef.current);
+            activeBlobRef.current = nextUrl;
+            setSourceUrl(nextUrl);
+          }
+          onSaved?.();
+          onNotify(
+            res.mode === 'replace_with_trash'
+              ? `Replaced SVG "${item.name}" — original moved to Trash`
+              : `Saved SVG copy "${res.savedPath.split('/').pop()}"`,
+            'success'
+          );
+        }}
+      />
 
       {resizeModalOpen && (
         <ResizeImageModal

@@ -152,6 +152,30 @@ export interface RecycleBinEntry {
   isDirectory: boolean;
   mimeType: string;
   storedBlobName: string;
+  originReason?: 'deleted' | 'replaced_original';
+}
+
+export type SmartSaveMode = 'copy' | 'replace_with_trash';
+
+export interface SmartSaveRecoveryInfo {
+  trashEntryId?: string;
+  trashOriginalPath?: string;
+  preservedTempPath?: string;
+  autoRestoredOriginal: boolean;
+  details: string;
+}
+
+export interface SmartSaveResult {
+  ok: boolean;
+  mode: SmartSaveMode;
+  savedPath: string;
+  savedName: string;
+  size: number;
+  modifiedAt: number;
+  verified: boolean;
+  trashEntry?: RecycleBinEntry;
+  recovery?: SmartSaveRecoveryInfo;
+  message: string;
 }
 
 export interface BookmarkEntry {
@@ -187,7 +211,8 @@ export type OperationType =
   | 'download'
   | 'sync'
   | 'backup'
-  | 'rename';
+  | 'rename'
+  | 'smart_save';
 
 export type OperationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 

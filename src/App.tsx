@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeftRight,
@@ -152,6 +152,16 @@ export const App: React.FC = () => {
   });
 
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const viewerCloseGuardRef = useRef<(() => boolean) | null>(null);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random();
@@ -159,9 +169,11 @@ export const App: React.FC = () => {
       const filtered = prev.filter((t) => t.message !== message);
       return [...filtered.slice(-2), { id, message, tone }];
     });
-    setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4200);
+    toastTimersRef.current.set(id, timerId);
   }, []);
 
   const refreshOverview = useCallback(async () => {
@@ -215,6 +227,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     return registerAndroidBackButton(() => {
       if (activeViewer) {
+        if (viewerCloseGuardRef.current && !viewerCloseGuardRef.current()) {
+          return true;
+        }
         setActiveViewer(null);
         return true;
       }
@@ -1044,6 +1059,7 @@ export const App: React.FC = () => {
         <BuiltInViewersModal
           item={activeViewer.item}
           kind={activeViewer.kind}
+          beforeCloseGuardRef={viewerCloseGuardRef}
           onClose={() => setActiveViewer(null)}
           onOpenWith={(item) => {
             setActiveViewer(null);
@@ -1052,6 +1068,20 @@ export const App: React.FC = () => {
           onSaved={() => {
             setBrowserRefreshTick((t) => t + 1);
             refreshOverview();
+          }}
+          onGoToFile={(savedPath) => {
+            setActiveViewer(null);
+            const parent = savedPath.includes('/')
+              ? savedPath.slice(0, savedPath.lastIndexOf('/'))
+              : '';
+            navigateTo('internal', parent);
+            setBrowserRefreshTick((t) => t + 1);
+            void refreshOverview();
+          }}
+          onOpenTrash={() => {
+            setActiveViewer(null);
+            navigateTo('recycle_bin');
+            void refreshOverview();
           }}
           onNotify={notify}
         />
@@ -1087,16 +1117,17 @@ export const App: React.FC = () => {
       {openWithTarget && (
         <OpenWithModal
           item={openWithTarget.item}
-          existingAssociation={
-            associations.find(
-              (a) =>
-                a.fileTypeKey ===
-                buildFileTypeKey(
-                  normalizeExtension(openWithTarget.item.extension || openWithTarget.item.name),
-                  openWithTarget.item.mimeType
-                )
-            ) || null
-          }
+          existingAssociation={(() => {
+            const normExt = normalizeExtension(
+              openWithTarget.item.extension || openWithTarget.item.name
+            );
+            const effectiveMime = resolveEffectiveMimeType(
+              normExt,
+              openWithTarget.item.mimeType
+            );
+            const key = buildFileTypeKey(normExt, effectiveMime);
+            return associations.find((a) => a.fileTypeKey === key) || null;
+          })()}
           staleReason={openWithTarget.staleReason}
           onClose={() => setOpenWithTarget(null)}
           onExecuteOpen={handleExecuteOpenWith}
