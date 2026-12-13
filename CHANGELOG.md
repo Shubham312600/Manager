@@ -2,6 +2,23 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.1.0] — 2026-12-13 (Android `versionCode 15`)
+
+### Complete On-Device Android Backend Engines & Phone Runtime Fixes
+- **Eliminated Conflicting Offline Banner & Non-JSON Auth Errors on Android APK (`src/lib/api.ts`, `src/lib/fileMediaLoader.ts`, `src/components/cloud/CloudQuickActionModals.tsx`)**:
+  - Fixed `checkHealth()` and `markBackendUnreachable()` in standalone Android mode so the app never displays the `"Local backend server is not running. Start it with 'npm run dev'"` red banner alongside the green connected toast.
+  - Routed every single API endpoint in `src/lib/api.ts` (all 32 Tools endpoints, Archive capabilities, Cloud account/quota/search/transfer/sync/offline-cache endpoints, and raw file blob reads) through `withFallback(...)` to real on-device engines, eliminating `"Auth endpoint returned non-JSON (HTTP 200)"` errors across APK Analyzer, File Type Detector, and Cloud Storage.
+- **Full On-Device Cryptography, X.509 & Static APK Analyzer (`src/lib/standaloneCryptoAndApk.ts`)**:
+  - Added pure RFC 1321 MD5 + Web Crypto SHA-1/SHA-256/SHA-512 hashing, `ZMENC2` PBKDF2-SHA256 (210,000 iterations) + AES-256-GCM authenticated file encryption/decryption, ASN.1 DER/PEM X.509 certificate inspection (including PKCS#7 embedded certs), and full static APK/XAPK/APKS analysis & side-by-side comparison (binary AXML & XML manifests, `classes*.dex` headers, native `.so` ABIs, v1/v2/v3 signing markers).
+- **Full On-Device Tools Engine (`src/lib/standaloneToolsEngine.ts`, `src/lib/standaloneStorage.ts`)**:
+  - Implemented all 32 tool operations against real device files via Capacitor `Filesystem`: circular-safe Batch Rename with rollback/undo, Checksums, File Split/Join with SHA-256 manifest verification, Magic-Byte & Hex Inspector, Folder Size, Empty Folders, Large Files, Directory Tree, File Age & Temp, ReDoS-safe Content Search, Folder Compare & Sync, Batch Organizer, Archive Batch Extract/Search/Compare/Benchmark/Capabilities, File Encrypt/Decrypt, encrypted Secure Vault, Sensitive & Hidden File Scanners, X.509 Inspector, and native Root availability check.
+- **Direct On-Device WebDAV Cloud Engine (`src/lib/standaloneCloudEngine.ts`)**:
+  - Implemented direct on-device WebDAV HTTP CRUD (`PROPFIND`, `GET`, `PUT`, `MKCOL`, `MOVE`, `DELETE`), RFC 4331 quota parsing, cloud search, local↔WebDAV/Drive transfers, two-way SHA-256 sync pairs, and offline cache pinning, keeping WebDAV passwords strictly in runtime memory (never saved to `localStorage`).
+- **Native Android Wi-Fi LAN HTTP Share Server (`android/app/src/main/java/com/nexus/filemanager/LanShareServer.java`, `MainActivity.java`, `src/lib/capacitorNative.ts`)**:
+  - Built a zero-dependency native Android read-only Wi-Fi HTTP file share server with 192-bit `SecureRandom` constant-time (`MessageDigest.isEqual`) session tokens, canonical path confinement, sandboxed download headers, automatic TTL expiration, and origin-checked WebView bridge methods.
+- **Automated Tests**:
+  - Added `src/lib/standaloneBackendEngines.test.ts` testing RFC 1321 MD5, Web Crypto AES-256-GCM, X.509 DER/PEM decoding, synthetic APK analysis/comparison, WebDAV XML/quota parsing, all on-device tools end-to-end, and a static contract check guaranteeing zero unwired `request()` calls in `src/lib/api.ts`.
+
 ## [2.0.0] — 2026-12-13 (Android `versionCode 14`)
 
 ### Full-Codebase Audit: 100+ Bug, Glitch, Reliability & Security Fixes

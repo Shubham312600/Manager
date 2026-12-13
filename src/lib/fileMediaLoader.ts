@@ -8,6 +8,7 @@ import {
   stageBase64ForNativeOpen,
 } from './capacitorNative';
 import { standaloneApi } from './standaloneStorage';
+import { standaloneCloudApi } from './standaloneCloudEngine';
 import type { StorageItem } from '../types/fileManager';
 
 export interface ResolvedMediaSource {
@@ -74,7 +75,10 @@ export async function resolveFileMediaSource(item: StorageItem): Promise<Resolve
     return loadFileAsBlobUrl(item);
   }
 
-  if (isStandaloneMode() && item.storageProviderId.startsWith('local_')) {
+  if (
+    isStandaloneMode() &&
+    (item.storageProviderId.startsWith('local_') || item.storageProviderId === 'cloud_webdav')
+  ) {
     return loadFileAsBlobUrl(item);
   }
 
@@ -116,21 +120,24 @@ export async function loadFileAsBlobUrl(item: StorageItem): Promise<ResolvedMedi
 export async function loadFileAsUint8Array(item: StorageItem): Promise<Uint8Array> {
   if (
     (Capacitor.isNativePlatform() || isStandaloneMode()) &&
-    item.storageProviderId.startsWith('local_')
+    (item.storageProviderId.startsWith('local_') || item.storageProviderId === 'cloud_webdav')
   ) {
-    const raw = await standaloneApi.readRawFileData(
-      item.storageProviderId,
-      item.accountId,
-      item.path
-    );
-    if (raw.blob) {
+    const raw =
+      item.storageProviderId === 'cloud_webdav'
+        ? await standaloneCloudApi.readWebDavRaw(item.accountId, item.path)
+        : await standaloneApi.readRawFileData(
+            item.storageProviderId,
+            item.accountId,
+            item.path
+          );
+    if ('blob' in raw && raw.blob) {
       const ab = await raw.blob.arrayBuffer();
       return new Uint8Array(ab);
     }
     if (raw.base64 !== undefined) {
       return base64ToUint8Array(raw.base64);
     }
-    if (raw.text !== undefined) {
+    if ('text' in raw && raw.text !== undefined) {
       return new TextEncoder().encode(raw.text);
     }
     throw new Error('File content is empty or unreadable.');

@@ -107,6 +107,9 @@ interface NexusNativeBridgeInterface {
   launchInstalledApp?: (packageName: string) => string;
   openAppSystemSettings?: (packageName: string) => string;
   shareInstalledAppApk?: (packageName: string) => string;
+  startLanShare?: (folderPath: string, port: number, ttlMinutes: number) => string;
+  stopLanShare?: () => string;
+  getLanShareStatus?: () => string;
 }
 
 export type MediaStoreCategory = 'images' | 'videos' | 'audio' | 'documents' | 'downloads';
@@ -1023,4 +1026,71 @@ export function shareNativeInstalledAppApk(
     }
   }
   return { ok: false, error: 'Sharing installed APKs requires the native Android APK runtime.' };
+}
+
+/* ==================== Native Android Local Wi-Fi LAN HTTP Share ==================== */
+
+export interface NativeLanShareStatus {
+  active: boolean;
+  folderPath: string | null;
+  port: number | null;
+  token: string | null;
+  urls: string[];
+  primaryUrl: string | null;
+  startedAt: number | null;
+  expiresAt: number | null;
+  downloadsCount: number;
+  requestsCount: number;
+}
+
+export function startNativeLanShare(
+  folderPath: string,
+  port = 8095,
+  ttlMinutes = 30
+): { ok: boolean; status?: NativeLanShareStatus; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.startLanShare) {
+    try {
+      return JSON.parse(window.NexusNative.startLanShare(folderPath, port, ttlMinutes)) as {
+        ok: boolean;
+        status?: NativeLanShareStatus;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to start LAN share server.' };
+    }
+  }
+  return {
+    ok: false,
+    error: 'Native Android LAN HTTP Share server is available inside the Android APK or with the local Node backend.',
+  };
+}
+
+export function stopNativeLanShare(): { ok: boolean; status?: NativeLanShareStatus; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.stopLanShare) {
+    try {
+      return JSON.parse(window.NexusNative.stopLanShare()) as {
+        ok: boolean;
+        status?: NativeLanShareStatus;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to stop LAN share server.' };
+    }
+  }
+  return { ok: false, error: 'Native Android LAN HTTP Share bridge is unavailable on this platform.' };
+}
+
+export function getNativeLanShareStatus(): { ok: boolean; status?: NativeLanShareStatus; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.getLanShareStatus) {
+    try {
+      return JSON.parse(window.NexusNative.getLanShareStatus()) as {
+        ok: boolean;
+        status?: NativeLanShareStatus;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to inspect LAN share status.' };
+    }
+  }
+  return { ok: false, error: 'Native Android LAN HTTP Share bridge is unavailable on this platform.' };
 }

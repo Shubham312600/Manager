@@ -670,10 +670,12 @@ export const CloudQuickActionModals: React.FC<CloudQuickActionModalsProps> = ({
               type: dl.blob.type || item.mimeType || 'application/octet-stream',
             });
           } else {
-            const rawUrl = api.getRawFileUrl(src.providerId, src.accountId, item.path, true);
-            const resp = await fetch(rawUrl, { credentials: 'same-origin', signal: controller.signal });
-            if (!resp.ok) throw new Error(`Failed reading "${item.name}" (${resp.status})`);
-            const blob = await resp.blob();
+            const blob = await api.readRawFileBlob(
+              src.providerId,
+              src.accountId,
+              item.path,
+              controller.signal
+            );
             fileObj = new File([blob], item.name, {
               type: blob.type || item.mimeType || 'application/octet-stream',
             });

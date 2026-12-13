@@ -33,7 +33,9 @@ import {
   getBackendTargetDescription,
   resolveRuntimeConfig,
 } from './runtimeConfig';
-import { standaloneApi } from './standaloneStorage';
+import { standaloneApi, standaloneBase64ToBytes } from './standaloneStorage';
+import { standaloneCloudApi } from './standaloneCloudEngine';
+import { standaloneToolsApi } from './standaloneToolsEngine';
 
 const runtimeConfig = resolveRuntimeConfig();
 const API_BASE_URL = runtimeConfig.apiBaseUrl;
@@ -83,6 +85,12 @@ function markBackendConnected(): void {
 }
 
 function markBackendUnreachable(detail?: string): string {
+  // In standalone Android APK mode (on-device engine), never flip the app into
+  // "Local backend server is not running. Start it with 'npm run dev'".
+  if (useNativeDeviceStorage) {
+    markBackendConnected();
+    return detail || 'On-device operation failed.';
+  }
   const message = formatBackendConnectionError(detail, API_BASE_URL);
   emitConnectionState({
     status: 'unreachable',
@@ -346,7 +354,8 @@ export interface ItemPropertiesResponse {
 export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
-      return { ok: true, version: '2.0.0' };
+      markBackendConnected();
+      return { ok: true, version: '2.1.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -367,7 +376,21 @@ export const api = {
   getOverview: () =>
     withFallback(
       () => request<OverviewResponse>('/api/overview'),
-      () => standaloneApi.getOverview()
+      async () => {
+        const [overview, { accounts }, offlineCacheBytes] = await Promise.all([
+          standaloneApi.getOverview(),
+          standaloneCloudApi.getCloudAccounts(),
+          standaloneCloudApi.getOfflineCacheTotalBytes(),
+        ]);
+        return {
+          ...overview,
+          cloudAccounts: accounts,
+          analysis: {
+            ...overview.analysis,
+            offlineCacheBytes,
+          },
+        };
+      }
     ),
 
   getLocations: () =>
@@ -387,7 +410,10 @@ export const api = {
     if (showHidden !== undefined) params.set('showHidden', String(showHidden));
     return withFallback(
       () => request<DirectoryResponse>(`/api/files?${params.toString()}`),
-      () => standaloneApi.listDirectory(providerId, accountId, dirPath, showHidden)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.listWebDavDirectory(accountId, dirPath, showHidden ?? true)
+          : standaloneApi.listDirectory(providerId, accountId, dirPath, showHidden)
     );
   },
 
@@ -403,7 +429,10 @@ export const api = {
           method: 'POST',
           body: JSON.stringify({ providerId, accountId, parentPath, name }),
         }),
-      () => standaloneApi.createFolder(providerId, accountId, parentPath, name)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.createWebDavFolder(accountId, parentPath, name)
+          : standaloneApi.createFolder(providerId, accountId, parentPath, name)
     ),
 
   createFile: (
@@ -419,7 +448,10 @@ export const api = {
           method: 'POST',
           body: JSON.stringify({ providerId, accountId, parentPath, name, content }),
         }),
-      () => standaloneApi.createFile(providerId, accountId, parentPath, name, content)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.createWebDavFile(accountId, parentPath, name, content)
+          : standaloneApi.createFile(providerId, accountId, parentPath, name, content)
     ),
 
   uploadFiles: (
@@ -435,7 +467,10 @@ export const api = {
     Array.from(files).forEach((f) => fd.append('files', f));
     return withFallback(
       () => request<{ uploaded: string[] }>('/api/files/upload', { method: 'POST', body: fd }),
-      () => standaloneApi.uploadFiles(providerId, accountId, parentPath, files)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.uploadWebDavFiles(accountId, parentPath, files)
+          : standaloneApi.uploadFiles(providerId, accountId, parentPath, files)
     );
   },
 
@@ -450,7 +485,10 @@ export const api = {
     }
   ): Promise<{ uploaded: string[] }> => {
     if (useNativeDeviceStorage) {
-      const res = await standaloneApi.uploadFiles(providerId, accountId, parentPath, files);
+      const res =
+        providerId === 'cloud_webdav'
+          ? await standaloneCloudApi.uploadWebDavFiles(accountId, parentPath, files)
+          : await standaloneApi.uploadFiles(providerId, accountId, parentPath, files);
       const total = files.reduce((s, f) => s + f.size, 0);
       options?.onProgress?.(total, Math.max(1, total), 0);
       return res;
@@ -548,7 +586,10 @@ export const api = {
           method: 'POST',
           body: JSON.stringify({ providerId, accountId, itemPath, newName }),
         }),
-      () => standaloneApi.renameItem(providerId, accountId, itemPath, newName)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.renameWebDavItem(accountId, itemPath, newName)
+          : standaloneApi.renameItem(providerId, accountId, itemPath, newName)
     ),
 
   transferItems: (payload: {
@@ -567,7 +608,28 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () => standaloneApi.transferItems(payload)
+      async () => {
+        if (
+          payload.sourceProviderId === 'cloud_webdav' ||
+          payload.destProviderId === 'cloud_webdav'
+        ) {
+          const policy =
+            payload.conflictPolicy === 'replace'
+              ? 'overwrite'
+              : payload.conflictPolicy === 'skip'
+              ? 'skip'
+              : 'rename';
+          const res = await standaloneCloudApi.transferCloudFiles({
+            ...payload,
+            conflictPolicy: policy,
+          });
+          return {
+            processed: res.transferred.map((t) => t.destPath),
+            skipped: res.skipped,
+          };
+        }
+        return standaloneApi.transferItems(payload);
+      }
     ),
 
   deleteItems: (
@@ -582,7 +644,10 @@ export const api = {
           method: 'POST',
           body: JSON.stringify({ providerId, accountId, paths, permanent }),
         }),
-      () => standaloneApi.deleteItems(providerId, accountId, paths, permanent)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.deleteWebDavItems(accountId, paths)
+          : standaloneApi.deleteItems(providerId, accountId, paths, permanent)
     ),
 
   readTextContent: (providerId: StorageProviderId, accountId: string | null, itemPath: string) => {
@@ -600,7 +665,10 @@ export const api = {
           readOnly: boolean;
           content: string;
         }>(`/api/files/content?${params.toString()}`),
-      () => standaloneApi.readTextContent(providerId, accountId, itemPath)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.readWebDavText(accountId, itemPath)
+          : standaloneApi.readTextContent(providerId, accountId, itemPath)
     );
   },
 
@@ -616,7 +684,10 @@ export const api = {
           method: 'PUT',
           body: JSON.stringify({ providerId, accountId, itemPath, content }),
         }),
-      () => standaloneApi.saveTextContent(providerId, accountId, itemPath, content)
+      () =>
+        providerId === 'cloud_webdav'
+          ? standaloneCloudApi.saveWebDavText(accountId, itemPath, content)
+          : standaloneApi.saveTextContent(providerId, accountId, itemPath, content)
     ),
 
   saveBinaryContent: (
@@ -710,6 +781,43 @@ export const api = {
     if (download) params.set('download', '1');
     if (cacheBuster !== undefined && !download) params.set('v', String(cacheBuster));
     return resolveApiUrl(`/api/files/raw?${params.toString()}`);
+  },
+
+  readRawFileBlob: async (
+    providerId: StorageProviderId,
+    accountId: string | null,
+    itemPath: string,
+    signal?: AbortSignal
+  ): Promise<Blob> => {
+    if (useNativeDeviceStorage) {
+      const raw =
+        providerId === 'cloud_webdav'
+          ? await standaloneCloudApi.readWebDavRaw(accountId, itemPath)
+          : await standaloneApi.readRawFileData(providerId, accountId, itemPath);
+      if ('blob' in raw && raw.blob) return raw.blob;
+      if (raw.base64 !== undefined) {
+        const bytes = standaloneBase64ToBytes(raw.base64);
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return new Blob([copy.buffer], { type: raw.mimeType || 'application/octet-stream' });
+      }
+      if ('text' in raw && raw.text !== undefined) {
+        return new Blob([raw.text], { type: raw.mimeType || 'text/plain' });
+      }
+      throw new Error('Unable to read file bytes from on-device storage.');
+    }
+    const headers = await buildAuthHeaders(undefined, true);
+    const params = new URLSearchParams({ providerId, path: itemPath, download: '1' });
+    if (accountId) params.set('accountId', accountId);
+    const resp = await fetch(resolveApiUrl(`/api/files/raw?${params.toString()}`), {
+      credentials: 'same-origin',
+      headers,
+      signal,
+    });
+    if (!resp.ok) {
+      throw new Error(`Failed reading file (HTTP ${resp.status})`);
+    }
+    return resp.blob();
   },
 
   getProperties: (providerId: StorageProviderId, accountId: string | null, itemPath: string) => {
@@ -1144,12 +1252,12 @@ export const api = {
   getCloudAccounts: () =>
     withFallback(
       () => request<{ accounts: CloudAccount[] }>('/api/cloud/accounts'),
-      () => standaloneApi.getCloudAccounts()
+      () => standaloneCloudApi.getCloudAccounts()
     ),
   getCloudQuotas: () =>
     withFallback(
       () => request<{ quotas: CloudQuotaEntry[] }>('/api/cloud/quota'),
-      async () => ({ quotas: [] })
+      () => standaloneCloudApi.getCloudQuotas()
     ),
   addCloudAccount: (payload: {
     providerId: StorageProviderId;
@@ -1168,7 +1276,7 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () => standaloneApi.addCloudAccount()
+      () => standaloneCloudApi.addCloudAccount(payload)
     ),
   updateCloudAccount: (
     id: string,
@@ -1187,7 +1295,7 @@ export const api = {
           method: 'PATCH',
           body: JSON.stringify(patch),
         }),
-      () => standaloneApi.addCloudAccount()
+      () => standaloneCloudApi.updateCloudAccount(id, patch)
     ),
   testCloudAccount: (id: string) =>
     withFallback(
@@ -1195,7 +1303,7 @@ export const api = {
         request<{ account: CloudAccount }>(`/api/cloud/accounts/${encodeURIComponent(id)}/test`, {
           method: 'POST',
         }),
-      () => standaloneApi.addCloudAccount()
+      () => standaloneCloudApi.testCloudAccount(id)
     ),
   setDefaultCloudAccount: (id: string) =>
     withFallback(
@@ -1203,12 +1311,12 @@ export const api = {
         request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}/default`, {
           method: 'POST',
         }),
-      () => standaloneApi.setDefaultCloudAccount()
+      () => standaloneCloudApi.setDefaultCloudAccount(id)
     ),
   deleteCloudAccount: (id: string) =>
     withFallback(
       () => request<{ ok: boolean }>(`/api/cloud/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-      () => standaloneApi.deleteCloudAccount()
+      () => standaloneCloudApi.deleteCloudAccount(id)
     ),
   searchCloudFiles: (params: {
     q?: string;
@@ -1230,7 +1338,7 @@ export const api = {
           searchedAccounts: Array<{ accountId: string; displayName: string; providerId: StorageProviderId }>;
           errors: Array<{ accountId: string; displayName: string; error: string }>;
         }>(`/api/cloud/search?${sp.toString()}`),
-      async () => ({ results: [], searchedAccounts: [], errors: [] })
+      () => standaloneCloudApi.searchCloudFiles(params)
     );
   },
   transferCloudFiles: (
@@ -1259,15 +1367,13 @@ export const api = {
           body: JSON.stringify(payload),
           signal,
         }),
-      async () => {
-        throw new Error('Cloud-to-cloud transfer requires the backend server.');
-      }
+      () => standaloneCloudApi.transferCloudFiles(payload)
     ),
 
   getSyncPairs: () =>
     withFallback(
       () => request<{ pairs: SyncPair[]; history: SyncHistoryEntry[] }>('/api/sync/pairs'),
-      () => standaloneApi.getSyncPairs()
+      () => standaloneCloudApi.getSyncPairs()
     ),
   createSyncPair: (payload: {
     name: string;
@@ -1285,7 +1391,7 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () => standaloneApi.createSyncPair()
+      () => standaloneCloudApi.createSyncPair(payload)
     ),
   togglePauseSyncPair: (id: string, paused: boolean) =>
     withFallback(
@@ -1294,7 +1400,7 @@ export const api = {
           method: 'PUT',
           body: JSON.stringify({ paused }),
         }),
-      () => standaloneApi.togglePauseSyncPair()
+      () => standaloneCloudApi.togglePauseSyncPair(id, paused)
     ),
   runSyncPair: (id: string) =>
     withFallback(
@@ -1303,18 +1409,18 @@ export const api = {
           `/api/sync/pairs/${encodeURIComponent(id)}/run`,
           { method: 'POST' }
         ),
-      () => standaloneApi.runSyncPair()
+      () => standaloneCloudApi.runSyncPair(id)
     ),
   deleteSyncPair: (id: string) =>
     withFallback(
       () => request<{ ok: boolean }>(`/api/sync/pairs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-      () => standaloneApi.deleteSyncPair()
+      () => standaloneCloudApi.deleteSyncPair(id)
     ),
 
   getOfflineCache: () =>
     withFallback(
       () => request<{ entries: OfflineCacheEntry[]; totalBytes: number }>('/api/offline-cache'),
-      () => standaloneApi.getOfflineCache()
+      () => standaloneCloudApi.getOfflineCache()
     ),
   pinOfflineCache: (providerId: StorageProviderId, accountId: string, remotePath: string) =>
     withFallback(
@@ -1323,12 +1429,12 @@ export const api = {
           method: 'POST',
           body: JSON.stringify({ providerId, accountId, remotePath }),
         }),
-      () => standaloneApi.pinOfflineCache()
+      () => standaloneCloudApi.pinOfflineCache(providerId, accountId, remotePath)
     ),
   clearOfflineCache: () =>
     withFallback(
       () => request<{ ok: boolean }>('/api/offline-cache/clear', { method: 'POST' }),
-      () => standaloneApi.clearOfflineCache()
+      () => standaloneCloudApi.clearOfflineCache()
     ),
 
   getBackups: () =>
@@ -1434,28 +1540,36 @@ export const api = {
       () => standaloneApi.getRootStatus()
     ),
 
-  // Tools & Utilities API
+  // Tools & Utilities API (every endpoint works both on Express backend and on-device Android standalone)
   toolsBatchRename: (operations: Array<{ sourcePath: string; newName: string }>) =>
-    request<{
-      renamed: Array<{ from: string; to: string }>;
-      undoOperations: Array<{ sourcePath: string; newName: string }>;
-    }>('/api/tools/batch-rename', {
-      method: 'POST',
-      body: JSON.stringify({ operations }),
-    }),
+    withFallback(
+      () =>
+        request<{
+          renamed: Array<{ from: string; to: string }>;
+          undoOperations: Array<{ sourcePath: string; newName: string }>;
+        }>('/api/tools/batch-rename', {
+          method: 'POST',
+          body: JSON.stringify({ operations }),
+        }),
+      () => standaloneToolsApi.toolsBatchRename(operations)
+    ),
 
   toolsComputeChecksums: (paths: string[], algorithms: Array<'md5' | 'sha1' | 'sha256' | 'sha512'>) =>
-    request<{
-      results: Array<{
-        path: string;
-        name: string;
-        size: number;
-        hashes: Partial<Record<'md5' | 'sha1' | 'sha256' | 'sha512', string>>;
-      }>;
-    }>('/api/tools/checksum', {
-      method: 'POST',
-      body: JSON.stringify({ paths, algorithms }),
-    }),
+    withFallback(
+      () =>
+        request<{
+          results: Array<{
+            path: string;
+            name: string;
+            size: number;
+            hashes: Partial<Record<'md5' | 'sha1' | 'sha256' | 'sha512', string>>;
+          }>;
+        }>('/api/tools/checksum', {
+          method: 'POST',
+          body: JSON.stringify({ paths, algorithms }),
+        }),
+      () => standaloneToolsApi.toolsComputeChecksums(paths, algorithms)
+    ),
 
   toolsSplitFile: (payload: {
     sourcePath: string;
@@ -1463,17 +1577,21 @@ export const api = {
     partCount?: number;
     targetFolder?: string;
   }) =>
-    request<{
-      sourcePath: string;
-      sourceSize: number;
-      sha256: string;
-      partSizeBytes: number;
-      parts: Array<{ path: string; name: string; size: number }>;
-      manifestPath: string;
-    }>('/api/tools/split', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          sourcePath: string;
+          sourceSize: number;
+          sha256: string;
+          partSizeBytes: number;
+          parts: Array<{ path: string; name: string; size: number }>;
+          manifestPath: string;
+        }>('/api/tools/split', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsSplitFile(payload)
+    ),
 
   toolsJoinFiles: (payload: {
     partPaths: string[];
@@ -1481,125 +1599,161 @@ export const api = {
     expectedSha256?: string;
     confirmOverwrite?: boolean;
   }) =>
-    request<{
-      outputPath: string;
-      totalBytes: number;
-      sha256: string;
-      verifiedAgainstManifest: boolean | null;
-      partsJoined: number;
-    }>('/api/tools/join', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          outputPath: string;
+          totalBytes: number;
+          sha256: string;
+          verifiedAgainstManifest: boolean | null;
+          partsJoined: number;
+        }>('/api/tools/join', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsJoinFiles(payload)
+    ),
 
   getArchiveCapabilities: () =>
-    request<{
-      capabilities: Array<{
-        format: string;
-        extensions: string[];
-        extractSupported: boolean;
-        createSupported: boolean;
-        modifySupported: boolean;
-        note: string;
-      }>;
-    }>('/api/archives/capabilities'),
+    withFallback(
+      () =>
+        request<{
+          capabilities: Array<{
+            format: string;
+            extensions: string[];
+            extractSupported: boolean;
+            createSupported: boolean;
+            modifySupported: boolean;
+            note: string;
+          }>;
+        }>('/api/archives/capabilities'),
+      () => standaloneToolsApi.getArchiveCapabilities()
+    ),
 
   toolsInspectMagicAndHex: (relPath: string, offset = 0, length = 2048) =>
-    request<{
-      path: string;
-      name: string;
-      fileSize: number;
-      offset: number;
-      bytesRead: number;
-      signature: {
-        detectedFormat: string;
-        mimeType: string;
-        signatureHex: string;
-        expectedExtensions: string[];
-        actualExtension: string;
-        extensionMismatch: boolean;
-        isBinary: boolean;
-        note?: string;
-      };
-      hexDump: Array<{ offset: string; hex: string; ascii: string }>;
-    }>(
-      `/api/tools/inspect-magic?path=${encodeURIComponent(relPath)}&offset=${offset}&length=${length}`
+    withFallback(
+      () =>
+        request<{
+          path: string;
+          name: string;
+          fileSize: number;
+          offset: number;
+          bytesRead: number;
+          signature: {
+            detectedFormat: string;
+            mimeType: string;
+            signatureHex: string;
+            expectedExtensions: string[];
+            actualExtension: string;
+            extensionMismatch: boolean;
+            isBinary: boolean;
+            note?: string;
+          };
+          hexDump: Array<{ offset: string; hex: string; ascii: string }>;
+        }>(
+          `/api/tools/inspect-magic?path=${encodeURIComponent(relPath)}&offset=${offset}&length=${length}`
+        ),
+      () => standaloneToolsApi.toolsInspectMagicAndHex(relPath, offset, length)
     ),
 
   toolsFolderSize: (relPath = '') =>
-    request<{
-      path: string;
-      totalBytes: number;
-      totalFiles: number;
-      totalFolders: number;
-      breakdown: Array<{
-        name: string;
-        path: string;
-        isDirectory: boolean;
-        bytes: number;
-        fileCount: number;
-        folderCount: number;
-      }>;
-    }>(`/api/tools/folder-size?path=${encodeURIComponent(relPath)}`),
+    withFallback(
+      () =>
+        request<{
+          path: string;
+          totalBytes: number;
+          totalFiles: number;
+          totalFolders: number;
+          breakdown: Array<{
+            name: string;
+            path: string;
+            isDirectory: boolean;
+            bytes: number;
+            fileCount: number;
+            folderCount: number;
+          }>;
+        }>(`/api/tools/folder-size?path=${encodeURIComponent(relPath)}`),
+      () => standaloneToolsApi.toolsFolderSize(relPath)
+    ),
 
   toolsFindEmptyFolders: (relPath = '') =>
-    request<{
-      rootPath: string;
-      emptyFolders: Array<{ path: string; name: string; modifiedAt: number }>;
-    }>(`/api/tools/empty-folders?path=${encodeURIComponent(relPath)}`),
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          emptyFolders: Array<{ path: string; name: string; modifiedAt: number }>;
+        }>(`/api/tools/empty-folders?path=${encodeURIComponent(relPath)}`),
+      () => standaloneToolsApi.toolsFindEmptyFolders(relPath)
+    ),
 
   toolsDeleteEmptyFolders: (paths: string[], confirmDelete: boolean) =>
-    request<{ deleted: string[]; skipped: Array<{ path: string; reason: string }> }>(
-      '/api/tools/empty-folders/delete',
-      {
-        method: 'POST',
-        body: JSON.stringify({ paths, confirmDelete }),
-      }
+    withFallback(
+      () =>
+        request<{ deleted: string[]; skipped: Array<{ path: string; reason: string }> }>(
+          '/api/tools/empty-folders/delete',
+          {
+            method: 'POST',
+            body: JSON.stringify({ paths, confirmDelete }),
+          }
+        ),
+      () => standaloneToolsApi.toolsDeleteEmptyFolders(paths, confirmDelete)
     ),
 
   toolsFindLargeFiles: (relPath = '', minBytes = 1024 * 1024, limit = 100) =>
-    request<{
-      rootPath: string;
-      minBytes: number;
-      totalMatches: number;
-      totalBytes: number;
-      files: Array<{
-        path: string;
-        name: string;
-        size: number;
-        modifiedAt: number;
-        extension: string;
-      }>;
-    }>(
-      `/api/tools/large-files?path=${encodeURIComponent(relPath)}&minBytes=${minBytes}&limit=${limit}`
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          minBytes: number;
+          totalMatches: number;
+          totalBytes: number;
+          files: Array<{
+            path: string;
+            name: string;
+            size: number;
+            modifiedAt: number;
+            extension: string;
+          }>;
+        }>(
+          `/api/tools/large-files?path=${encodeURIComponent(relPath)}&minBytes=${minBytes}&limit=${limit}`
+        ),
+      () => standaloneToolsApi.toolsFindLargeFiles(relPath, minBytes, limit)
     ),
 
   toolsDirectoryTree: (relPath = '', maxDepth = 4) =>
-    request<{
-      tree: {
-        name: string;
-        path: string;
-        isDirectory: boolean;
-        size: number;
-        children?: unknown[];
-      };
-      ascii: string;
-      truncated: boolean;
-    }>(`/api/tools/directory-tree?path=${encodeURIComponent(relPath)}&maxDepth=${maxDepth}`),
+    withFallback(
+      () =>
+        request<{
+          tree: {
+            name: string;
+            path: string;
+            isDirectory: boolean;
+            size: number;
+            children?: unknown[];
+          };
+          ascii: string;
+          truncated: boolean;
+        }>(`/api/tools/directory-tree?path=${encodeURIComponent(relPath)}&maxDepth=${maxDepth}`),
+      () => standaloneToolsApi.toolsDirectoryTree(relPath, maxDepth)
+    ),
 
   toolsFileAgeAndTemp: (relPath = '') =>
-    request<{
-      rootPath: string;
-      buckets: Array<{ label: string; count: number; bytes: number }>;
-      tempCandidates: Array<{
-        path: string;
-        name: string;
-        size: number;
-        modifiedAt: number;
-        reason: string;
-      }>;
-      tempTotalBytes: number;
-    }>(`/api/tools/file-age?path=${encodeURIComponent(relPath)}`),
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          buckets: Array<{ label: string; count: number; bytes: number }>;
+          tempCandidates: Array<{
+            path: string;
+            name: string;
+            size: number;
+            modifiedAt: number;
+            reason: string;
+          }>;
+          tempTotalBytes: number;
+        }>(`/api/tools/file-age?path=${encodeURIComponent(relPath)}`),
+      () => standaloneToolsApi.toolsFileAgeAndTemp(relPath)
+    ),
 
   toolsContentSearch: (payload: {
     path: string;
@@ -1608,44 +1762,52 @@ export const api = {
     caseSensitive?: boolean;
     maxMatches?: number;
   }) =>
-    request<{
-      rootPath: string;
-      query: string;
-      filesScanned: number;
-      matches: Array<{
-        path: string;
-        name: string;
-        lineNumber: number;
-        linePreview: string;
-      }>;
-    }>('/api/tools/content-search', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          query: string;
+          filesScanned: number;
+          matches: Array<{
+            path: string;
+            name: string;
+            lineNumber: number;
+            linePreview: string;
+          }>;
+        }>('/api/tools/content-search', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsContentSearch(payload)
+    ),
 
   toolsFolderCompare: (leftPath: string, rightPath: string, compareHash = false) =>
-    request<{
-      leftPath: string;
-      rightPath: string;
-      summary: {
-        total: number;
-        onlyLeft: number;
-        onlyRight: number;
-        different: number;
-        same: number;
-      };
-      entries: Array<{
-        relativePath: string;
-        status: 'only_left' | 'only_right' | 'different' | 'same';
-        leftSize: number | null;
-        rightSize: number | null;
-        leftModifiedAt: number | null;
-        rightModifiedAt: number | null;
-      }>;
-    }>('/api/tools/folder-compare', {
-      method: 'POST',
-      body: JSON.stringify({ leftPath, rightPath, compareHash }),
-    }),
+    withFallback(
+      () =>
+        request<{
+          leftPath: string;
+          rightPath: string;
+          summary: {
+            total: number;
+            onlyLeft: number;
+            onlyRight: number;
+            different: number;
+            same: number;
+          };
+          entries: Array<{
+            relativePath: string;
+            status: 'only_left' | 'only_right' | 'different' | 'same';
+            leftSize: number | null;
+            rightSize: number | null;
+            leftModifiedAt: number | null;
+            rightModifiedAt: number | null;
+          }>;
+        }>('/api/tools/folder-compare', {
+          method: 'POST',
+          body: JSON.stringify({ leftPath, rightPath, compareHash }),
+        }),
+      () => standaloneToolsApi.toolsFolderCompare(leftPath, rightPath, compareHash)
+    ),
 
   toolsFolderSync: (payload: {
     sourcePath: string;
@@ -1653,12 +1815,16 @@ export const api = {
     relativePaths: string[];
     confirmOverwrite: boolean;
   }) =>
-    request<{ copied: string[]; skipped: Array<{ path: string; reason: string }> }>(
-      '/api/tools/folder-sync',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
+    withFallback(
+      () =>
+        request<{ copied: string[]; skipped: Array<{ path: string; reason: string }> }>(
+          '/api/tools/folder-sync',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneToolsApi.toolsFolderSync(payload)
     ),
 
   toolsOrganizeFolder: (
@@ -1666,117 +1832,149 @@ export const api = {
     mode: 'by_category' | 'by_extension' | 'by_year_month',
     apply: boolean
   ) =>
-    request<{
-      folder: string;
-      mode: string;
-      applied: boolean;
-      movedCount: number;
-      plan: Array<{ sourcePath: string; targetPath: string; group: string }>;
-    }>('/api/tools/organize-folder', {
-      method: 'POST',
-      body: JSON.stringify({ path: relPath, mode, apply }),
-    }),
+    withFallback(
+      () =>
+        request<{
+          folder: string;
+          mode: string;
+          applied: boolean;
+          movedCount: number;
+          plan: Array<{ sourcePath: string; targetPath: string; group: string }>;
+        }>('/api/tools/organize-folder', {
+          method: 'POST',
+          body: JSON.stringify({ path: relPath, mode, apply }),
+        }),
+      () => standaloneToolsApi.toolsOrganizeFolder(relPath, mode, apply)
+    ),
 
   toolsArchiveBatchExtract: (
     archivePaths: string[],
     targetFolder: string,
     confirmOverwrite: boolean
   ) =>
-    request<{
-      results: Array<{
-        archivePath: string;
-        destination: string;
-        ok: boolean;
-        extractedFiles?: number;
-        error?: string;
-      }>;
-    }>('/api/tools/archive/batch-extract', {
-      method: 'POST',
-      body: JSON.stringify({ archivePaths, targetFolder, confirmOverwrite }),
-    }),
-
-  toolsArchiveSearch: (folderPath: string, query: string) =>
-    request<{
-      rootPath: string;
-      query: string;
-      archivesScanned: number;
-      matches: Array<{
-        archivePath: string;
-        entryName: string;
-        size: number;
-        isDirectory: boolean;
-      }>;
-    }>('/api/tools/archive/search', {
-      method: 'POST',
-      body: JSON.stringify({ folderPath, query }),
-    }),
-
-  toolsArchiveCompare: (leftPath: string, rightPath: string) =>
-    request<{
-      leftPath: string;
-      rightPath: string;
-      summary: {
-        total: number;
-        onlyLeft: number;
-        onlyRight: number;
-        differentSize: number;
-        same: number;
-      };
-      entries: Array<{
-        name: string;
-        status: 'only_left' | 'only_right' | 'different_size' | 'same';
-        leftSize: number | null;
-        rightSize: number | null;
-      }>;
-    }>('/api/tools/archive/compare', {
-      method: 'POST',
-      body: JSON.stringify({ leftPath, rightPath }),
-    }),
-
-  toolsArchiveBenchmark: (relPath: string) =>
-    request<{
-      path: string;
-      originalBytes: number;
-      results: Array<{
-        level: number;
-        label: string;
-        compressedBytes: number;
-        ratioPercent: number;
-        elapsedMs: number;
-      }>;
-    }>('/api/tools/archive/benchmark', {
-      method: 'POST',
-      body: JSON.stringify({ path: relPath }),
-    }),
-
-  toolsAnalyzeApkPath: (relPath: string) =>
-    request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
-      '/api/tools/apk/analyze',
-      {
-        method: 'POST',
-        body: JSON.stringify({ path: relPath }),
-      }
+    withFallback(
+      () =>
+        request<{
+          results: Array<{
+            archivePath: string;
+            destination: string;
+            ok: boolean;
+            extractedFiles?: number;
+            error?: string;
+          }>;
+        }>('/api/tools/archive/batch-extract', {
+          method: 'POST',
+          body: JSON.stringify({ archivePaths, targetFolder, confirmOverwrite }),
+        }),
+      () => standaloneToolsApi.toolsArchiveBatchExtract(archivePaths, targetFolder, confirmOverwrite)
     ),
 
-  toolsAnalyzeApkUpload: (file: File) => {
-    const fd = new FormData();
-    fd.append('apk', file);
-    return request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
-      '/api/tools/apk/analyze-upload',
-      {
-        method: 'POST',
-        body: fd,
-      }
-    );
-  },
+  toolsArchiveSearch: (folderPath: string, query: string) =>
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          query: string;
+          archivesScanned: number;
+          matches: Array<{
+            archivePath: string;
+            entryName: string;
+            size: number;
+            isDirectory: boolean;
+          }>;
+        }>('/api/tools/archive/search', {
+          method: 'POST',
+          body: JSON.stringify({ folderPath, query }),
+        }),
+      () => standaloneToolsApi.toolsArchiveSearch(folderPath, query)
+    ),
+
+  toolsArchiveCompare: (leftPath: string, rightPath: string) =>
+    withFallback(
+      () =>
+        request<{
+          leftPath: string;
+          rightPath: string;
+          summary: {
+            total: number;
+            onlyLeft: number;
+            onlyRight: number;
+            differentSize: number;
+            same: number;
+          };
+          entries: Array<{
+            name: string;
+            status: 'only_left' | 'only_right' | 'different_size' | 'same';
+            leftSize: number | null;
+            rightSize: number | null;
+          }>;
+        }>('/api/tools/archive/compare', {
+          method: 'POST',
+          body: JSON.stringify({ leftPath, rightPath }),
+        }),
+      () => standaloneToolsApi.toolsArchiveCompare(leftPath, rightPath)
+    ),
+
+  toolsArchiveBenchmark: (relPath: string) =>
+    withFallback(
+      () =>
+        request<{
+          path: string;
+          originalBytes: number;
+          results: Array<{
+            level: number;
+            label: string;
+            compressedBytes: number;
+            ratioPercent: number;
+            elapsedMs: number;
+          }>;
+        }>('/api/tools/archive/benchmark', {
+          method: 'POST',
+          body: JSON.stringify({ path: relPath }),
+        }),
+      () => standaloneToolsApi.toolsArchiveBenchmark(relPath)
+    ),
+
+  toolsAnalyzeApkPath: (relPath: string) =>
+    withFallback(
+      () =>
+        request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
+          '/api/tools/apk/analyze',
+          {
+            method: 'POST',
+            body: JSON.stringify({ path: relPath }),
+          }
+        ),
+      () => standaloneToolsApi.toolsAnalyzeApkPath(relPath)
+    ),
+
+  toolsAnalyzeApkUpload: (file: File) =>
+    withFallback(
+      () => {
+        const fd = new FormData();
+        fd.append('apk', file);
+        return request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
+          '/api/tools/apk/analyze-upload',
+          {
+            method: 'POST',
+            body: fd,
+          }
+        );
+      },
+      () => standaloneToolsApi.toolsAnalyzeApkUpload(file)
+    ),
 
   toolsCompareApks: (leftPath: string, rightPath: string) =>
-    request<{ report: import('../../server/lib/apkAnalyzerService').ApkComparisonReport }>(
-      '/api/tools/apk/compare',
-      {
-        method: 'POST',
-        body: JSON.stringify({ leftPath, rightPath }),
-      }
+    withFallback(
+      () =>
+        request<{ report: import('../../server/lib/apkAnalyzerService').ApkComparisonReport }>(
+          '/api/tools/apk/compare',
+          {
+            method: 'POST',
+            body: JSON.stringify({ leftPath, rightPath }),
+          }
+        ),
+      () => standaloneToolsApi.toolsCompareApks(leftPath, rightPath)
     ),
 
   toolsEncryptFile: (payload: {
@@ -1785,16 +1983,20 @@ export const api = {
     outputPath?: string;
     confirmOverwrite?: boolean;
   }) =>
-    request<{
-      sourcePath: string;
-      outputPath: string;
-      algorithm: string;
-      originalBytes: number;
-      encryptedBytes: number;
-    }>('/api/tools/security/encrypt', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          sourcePath: string;
+          outputPath: string;
+          algorithm: string;
+          originalBytes: number;
+          encryptedBytes: number;
+        }>('/api/tools/security/encrypt', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsEncryptFile(payload)
+    ),
 
   toolsDecryptFile: (payload: {
     sourcePath: string;
@@ -1802,25 +2004,33 @@ export const api = {
     outputPath?: string;
     confirmOverwrite?: boolean;
   }) =>
-    request<{
-      sourcePath: string;
-      outputPath: string;
-      decryptedBytes: number;
-    }>('/api/tools/security/decrypt', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          sourcePath: string;
+          outputPath: string;
+          decryptedBytes: number;
+        }>('/api/tools/security/decrypt', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsDecryptFile(payload)
+    ),
 
   toolsListVault: () =>
-    request<{
-      items: Array<{
-        id: string;
-        label: string;
-        encryptedBytes: number;
-        createdAt: number;
-        algorithm: 'AES-256-GCM';
-      }>;
-    }>('/api/tools/security/vault'),
+    withFallback(
+      () =>
+        request<{
+          items: Array<{
+            id: string;
+            label: string;
+            encryptedBytes: number;
+            createdAt: number;
+            algorithm: 'AES-256-GCM';
+          }>;
+        }>('/api/tools/security/vault'),
+      () => standaloneToolsApi.toolsListVault()
+    ),
 
   toolsLockVault: (payload: {
     sourcePath: string;
@@ -1828,18 +2038,22 @@ export const api = {
     label?: string;
     removeOriginal?: boolean;
   }) =>
-    request<{
-      item: {
-        id: string;
-        label: string;
-        encryptedBytes: number;
-        createdAt: number;
-        algorithm: 'AES-256-GCM';
-      };
-    }>('/api/tools/security/vault/lock', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          item: {
+            id: string;
+            label: string;
+            encryptedBytes: number;
+            createdAt: number;
+            algorithm: 'AES-256-GCM';
+          };
+        }>('/api/tools/security/vault/lock', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsLockVault(payload)
+    ),
 
   toolsUnlockVault: (payload: {
     vaultId: string;
@@ -1847,117 +2061,149 @@ export const api = {
     destinationFolder?: string;
     confirmOverwrite?: boolean;
   }) =>
-    request<{ restoredPath: string; bytes: number; originalName: string }>(
-      '/api/tools/security/vault/unlock',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
+    withFallback(
+      () =>
+        request<{ restoredPath: string; bytes: number; originalName: string }>(
+          '/api/tools/security/vault/unlock',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        ),
+      () => standaloneToolsApi.toolsUnlockVault(payload)
     ),
 
   toolsDeleteVaultItem: (vaultId: string, confirmDelete: boolean) =>
-    request<{ ok: boolean; remaining: number }>(
-      `/api/tools/security/vault/${encodeURIComponent(vaultId)}?confirm=${confirmDelete ? 'true' : 'false'}`,
-      { method: 'DELETE' }
+    withFallback(
+      () =>
+        request<{ ok: boolean; remaining: number }>(
+          `/api/tools/security/vault/${encodeURIComponent(vaultId)}?confirm=${confirmDelete ? 'true' : 'false'}`,
+          { method: 'DELETE' }
+        ),
+      () => standaloneToolsApi.toolsDeleteVaultItem(vaultId, confirmDelete)
     ),
 
   toolsFindSensitiveFiles: (relPath = '') =>
-    request<{
-      rootPath: string;
-      findings: Array<{
-        path: string;
-        name: string;
-        size: number;
-        modifiedAt: number;
-        category: string;
-        advice: string;
-      }>;
-    }>(`/api/tools/security/sensitive-files?path=${encodeURIComponent(relPath)}`),
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          findings: Array<{
+            path: string;
+            name: string;
+            size: number;
+            modifiedAt: number;
+            category: string;
+            advice: string;
+          }>;
+        }>(`/api/tools/security/sensitive-files?path=${encodeURIComponent(relPath)}`),
+      () => standaloneToolsApi.toolsFindSensitiveFiles(relPath)
+    ),
 
   toolsListHiddenFiles: (relPath = '') =>
-    request<{
-      rootPath: string;
-      hidden: Array<{
-        path: string;
-        name: string;
-        isDirectory: boolean;
-        size: number;
-        modifiedAt: number;
-      }>;
-    }>(`/api/tools/security/hidden-files?path=${encodeURIComponent(relPath)}`),
+    withFallback(
+      () =>
+        request<{
+          rootPath: string;
+          hidden: Array<{
+            path: string;
+            name: string;
+            isDirectory: boolean;
+            size: number;
+            modifiedAt: number;
+          }>;
+        }>(`/api/tools/security/hidden-files?path=${encodeURIComponent(relPath)}`),
+      () => standaloneToolsApi.toolsListHiddenFiles(relPath)
+    ),
 
   toolsInspectCertificate: (relPath: string) =>
-    request<{
-      certificate: {
-        path: string;
-        name: string;
-        subject: string;
-        issuer: string;
-        subjectAltName: string | null;
-        serialNumber: string;
-        validFrom: string;
-        validTo: string;
-        isCurrentlyValid: boolean;
-        isSelfSigned: boolean;
-        fingerprint: string;
-        fingerprint256: string;
-        fingerprint512: string;
-        publicKeyType: string;
-        ca: boolean;
-      };
-    }>('/api/tools/security/inspect-cert', {
-      method: 'POST',
-      body: JSON.stringify({ path: relPath }),
-    }),
+    withFallback(
+      () =>
+        request<{
+          certificate: {
+            path: string;
+            name: string;
+            subject: string;
+            issuer: string;
+            subjectAltName: string | null;
+            serialNumber: string;
+            validFrom: string;
+            validTo: string;
+            isCurrentlyValid: boolean;
+            isSelfSigned: boolean;
+            fingerprint: string;
+            fingerprint256: string;
+            fingerprint512: string;
+            publicKeyType: string;
+            ca: boolean;
+          };
+        }>('/api/tools/security/inspect-cert', {
+          method: 'POST',
+          body: JSON.stringify({ path: relPath }),
+        }),
+      () => standaloneToolsApi.toolsInspectCertificate(relPath)
+    ),
 
   toolsLanShareStatus: () =>
-    request<{
-      status: {
-        active: boolean;
-        folderPath: string | null;
-        port: number | null;
-        token: string | null;
-        urls: string[];
-        primaryUrl: string | null;
-        startedAt: number | null;
-        expiresAt: number | null;
-        downloadsCount: number;
-        requestsCount: number;
-      };
-    }>('/api/tools/lan-share/status'),
+    withFallback(
+      () =>
+        request<{
+          status: {
+            active: boolean;
+            folderPath: string | null;
+            port: number | null;
+            token: string | null;
+            urls: string[];
+            primaryUrl: string | null;
+            startedAt: number | null;
+            expiresAt: number | null;
+            downloadsCount: number;
+            requestsCount: number;
+          };
+        }>('/api/tools/lan-share/status'),
+      () => standaloneToolsApi.toolsLanShareStatus()
+    ),
 
   toolsLanShareStart: (payload: { folderPath: string; port?: number; ttlMinutes?: number }) =>
-    request<{
-      status: {
-        active: boolean;
-        folderPath: string | null;
-        port: number | null;
-        token: string | null;
-        urls: string[];
-        primaryUrl: string | null;
-        startedAt: number | null;
-        expiresAt: number | null;
-        downloadsCount: number;
-        requestsCount: number;
-      };
-    }>('/api/tools/lan-share/start', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withFallback(
+      () =>
+        request<{
+          status: {
+            active: boolean;
+            folderPath: string | null;
+            port: number | null;
+            token: string | null;
+            urls: string[];
+            primaryUrl: string | null;
+            startedAt: number | null;
+            expiresAt: number | null;
+            downloadsCount: number;
+            requestsCount: number;
+          };
+        }>('/api/tools/lan-share/start', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () => standaloneToolsApi.toolsLanShareStart(payload)
+    ),
 
   toolsLanShareStop: () =>
-    request<{
-      status: {
-        active: boolean;
-        folderPath: string | null;
-        port: number | null;
-        token: string | null;
-        urls: string[];
-        primaryUrl: string | null;
-        startedAt: number | null;
-        expiresAt: number | null;
-        downloadsCount: number;
-        requestsCount: number;
-      };
-    }>('/api/tools/lan-share/stop', { method: 'POST' }),
+    withFallback(
+      () =>
+        request<{
+          status: {
+            active: boolean;
+            folderPath: string | null;
+            port: number | null;
+            token: string | null;
+            urls: string[];
+            primaryUrl: string | null;
+            startedAt: number | null;
+            expiresAt: number | null;
+            downloadsCount: number;
+            requestsCount: number;
+          };
+        }>('/api/tools/lan-share/stop', { method: 'POST' }),
+      () => standaloneToolsApi.toolsLanShareStop()
+    ),
 };

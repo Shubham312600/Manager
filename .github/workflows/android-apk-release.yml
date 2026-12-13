@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'GitHub Release tag (e.g. v2.0.0). Must match package.json version.'
+        description: 'GitHub Release tag (e.g. v2.1.0). Must match package.json version.'
         required: false
         default: ''
       prerelease:

@@ -3,11 +3,11 @@ apply plugin: 'com.android.application'
 def envVersionCode = System.getenv("ANDROID_VERSION_CODE")
 def resolvedVersionCode = (envVersionCode != null && envVersionCode.trim().isInteger())
     ? envVersionCode.trim().toInteger()
-    : 14
+    : 15
 def envVersionName = System.getenv("ANDROID_VERSION_NAME")
 def resolvedVersionName = (envVersionName != null && !envVersionName.trim().isEmpty())
     ? envVersionName.trim()
-    : "2.0.0"
+    : "2.1.0"
 def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 def hasReleaseKeystore = envKeystorePath != null && !envKeystorePath.trim().isEmpty() && file(envKeystorePath.trim()).exists()
 

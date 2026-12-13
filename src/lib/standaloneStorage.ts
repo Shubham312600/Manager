@@ -5,6 +5,7 @@ import { computeLineDiff } from './diffEngine';
 import {
   changeNativeFileOwner,
   changeNativeFilePermissions,
+  checkNativeRootAvailability,
   getNativeDetailedProperties,
   getNativeStorageStats,
   modifyNativeFileTime,
@@ -828,10 +829,472 @@ const STANDALONE_CLOUD_CATALOG: CloudProviderCatalogItem[] = [
     name: 'WebDAV',
     authType: 'webdav',
     encryptedByDefault: true,
-    runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Requires a hosted Nexus backend server (VITE_API_BASE_URL) for WebDAV proxying.',
+    runtimeSupport: 'live_http',
+    description: 'Connect directly to any Nextcloud, ownCloud, NAS, or standard WebDAV server over HTTPS/HTTP.',
   },
 ];
+
+/* ==================== Exported Low-Level Storage Primitives ==================== */
+
+export interface StandaloneStatInfo {
+  path: string;
+  name: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  createdAt: number;
+}
+
+export function standaloneNormalizePath(p: string): string {
+  return normalizePath(p);
+}
+
+export function standaloneJoinPath(parent: string, name: string): string {
+  return joinPath(parent, name);
+}
+
+export function standaloneGetParentPath(p: string): string {
+  return getParentPath(p);
+}
+
+export function standaloneGetBaseName(p: string): string {
+  return getBaseName(p);
+}
+
+export function standaloneGetExtension(name: string): string {
+  return getExtension(name);
+}
+
+export function standaloneValidateItemName(name: string): string {
+  return validateItemName(name);
+}
+
+export function standaloneBytesToBase64(bytes: Uint8Array): string {
+  return bytesToBase64Chunked(bytes);
+}
+
+export function standaloneBase64ToBytes(base64: string): Uint8Array {
+  return base64ToBytesSafe(base64);
+}
+
+export function standaloneSha256Hex(textOrBytes: string | Uint8Array): Promise<string> {
+  return sha256Hex(textOrBytes);
+}
+
+export function standaloneInferMimeType(name: string, isDirectory: boolean): string {
+  return inferMimeType(name, isDirectory);
+}
+
+export function standaloneIsNativeFs(): boolean {
+  return isNativeFilesystemAvailable();
+}
+
+export async function standaloneStatPath(relPath: string): Promise<StandaloneStatInfo | null> {
+  const clean = normalizePath(relPath);
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    if (!clean) {
+      return {
+        path: '',
+        name: 'Internal Storage',
+        isDirectory: true,
+        size: 0,
+        modifiedAt: Date.now(),
+        createdAt: Date.now(),
+      };
+    }
+    try {
+      const st = await Filesystem.stat({ path: clean, directory });
+      const mtime = typeof st.mtime === 'number' ? st.mtime : Date.now();
+      const ctime = typeof st.ctime === 'number' ? st.ctime : mtime;
+      return {
+        path: clean,
+        name: getBaseName(clean),
+        isDirectory: st.type === 'directory',
+        size: typeof st.size === 'number' ? st.size : 0,
+        modifiedAt: mtime,
+        createdAt: ctime,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (!clean) {
+    return {
+      path: '',
+      name: 'Internal Storage',
+      isDirectory: true,
+      size: 0,
+      modifiedAt: Date.now(),
+      createdAt: Date.now(),
+    };
+  }
+  const state = loadState();
+  const node = state.virtualFiles[clean];
+  if (!node) return null;
+  return {
+    path: clean,
+    name: getBaseName(clean),
+    isDirectory: node.isDirectory,
+    size: node.size,
+    modifiedAt: node.modifiedAt,
+    createdAt: node.createdAt,
+  };
+}
+
+export async function standalonePathExists(relPath: string): Promise<boolean> {
+  return (await standaloneStatPath(relPath)) !== null;
+}
+
+export async function standaloneReadBytes(relPath: string): Promise<Uint8Array> {
+  const clean = normalizePath(relPath);
+  if (!clean) {
+    throw new Error('File path is required.');
+  }
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    const res = await Filesystem.readFile({ path: clean, directory });
+    if (typeof res.data === 'string') {
+      return base64ToBytesSafe(res.data);
+    }
+    if (res.data instanceof Blob) {
+      return new Uint8Array(await res.data.arrayBuffer());
+    }
+    throw new Error(`Unable to read bytes from "${clean}".`);
+  }
+  const state = loadState();
+  const node = state.virtualFiles[clean];
+  if (!node || node.isDirectory) {
+    throw new Error(`File not found: ${clean}`);
+  }
+  return node.isBase64 ? base64ToBytesSafe(node.content) : new TextEncoder().encode(node.content);
+}
+
+export async function standaloneWriteBytes(
+  relPath: string,
+  bytes: Uint8Array,
+  options?: { asUtf8Text?: boolean }
+): Promise<{ path: string; size: number; modifiedAt: number }> {
+  const clean = normalizePath(relPath);
+  if (!clean) {
+    throw new Error('Target file path is required.');
+  }
+  const now = Date.now();
+  const base64 = bytesToBase64Chunked(bytes);
+
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    const parent = getParentPath(clean);
+    if (parent) {
+      await Filesystem.mkdir({ path: parent, directory, recursive: true }).catch(() => {});
+    }
+    if (options?.asUtf8Text) {
+      await Filesystem.writeFile({
+        path: clean,
+        data: new TextDecoder('utf-8', { fatal: false }).decode(bytes),
+        directory,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+    } else {
+      await Filesystem.writeFile({
+        path: clean,
+        data: base64,
+        directory,
+        recursive: true,
+      });
+    }
+    return { path: clean, size: bytes.byteLength, modifiedAt: now };
+  }
+
+  const state = loadState();
+  // Ensure virtual parent directories exist
+  const parts = clean.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const dirPath = parts.slice(0, i).join('/');
+    if (!state.virtualFiles[dirPath]) {
+      state.virtualFiles[dirPath] = {
+        path: dirPath,
+        isDirectory: true,
+        content: '',
+        size: 0,
+        createdAt: now,
+        modifiedAt: now,
+      };
+    }
+  }
+  const existing = state.virtualFiles[clean];
+  if (existing?.isDirectory) {
+    throw new Error(`Cannot write file over directory "${clean}".`);
+  }
+  if (options?.asUtf8Text) {
+    state.virtualFiles[clean] = {
+      path: clean,
+      isDirectory: false,
+      content: new TextDecoder('utf-8', { fatal: false }).decode(bytes),
+      isBase64: false,
+      size: bytes.byteLength,
+      createdAt: existing?.createdAt ?? now,
+      modifiedAt: now,
+    };
+  } else {
+    state.virtualFiles[clean] = {
+      path: clean,
+      isDirectory: false,
+      content: base64,
+      isBase64: true,
+      size: bytes.byteLength,
+      createdAt: existing?.createdAt ?? now,
+      modifiedAt: now,
+    };
+  }
+  saveState(state);
+  return { path: clean, size: bytes.byteLength, modifiedAt: now };
+}
+
+export async function standaloneMkdir(relPath: string): Promise<void> {
+  const clean = normalizePath(relPath);
+  if (!clean) return;
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    await Filesystem.mkdir({ path: clean, directory, recursive: true }).catch(() => {});
+    return;
+  }
+  const state = loadState();
+  const now = Date.now();
+  const parts = clean.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const dirPath = parts.slice(0, i).join('/');
+    if (!state.virtualFiles[dirPath]) {
+      state.virtualFiles[dirPath] = {
+        path: dirPath,
+        isDirectory: true,
+        content: '',
+        size: 0,
+        createdAt: now,
+        modifiedAt: now,
+      };
+    }
+  }
+  saveState(state);
+}
+
+export async function standaloneDeletePath(relPath: string, recursive = true): Promise<void> {
+  const clean = normalizePath(relPath);
+  if (!clean) {
+    throw new Error('Cannot delete storage root.');
+  }
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    const st = await Filesystem.stat({ path: clean, directory }).catch(() => null);
+    if (!st) return;
+    if (st.type === 'directory') {
+      await Filesystem.rmdir({ path: clean, directory, recursive });
+    } else {
+      await Filesystem.deleteFile({ path: clean, directory });
+    }
+    return;
+  }
+  const state = loadState();
+  delete state.virtualFiles[clean];
+  if (recursive) {
+    for (const key of Object.keys(state.virtualFiles)) {
+      if (key.startsWith(`${clean}/`)) {
+        delete state.virtualFiles[key];
+      }
+    }
+  }
+  saveState(state);
+}
+
+export async function standaloneRenamePath(fromRel: string, toRel: string): Promise<void> {
+  const from = normalizePath(fromRel);
+  const to = normalizePath(toRel);
+  if (!from || !to) {
+    throw new Error('Both source and target paths are required.');
+  }
+  if (from === to) return;
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    const parent = getParentPath(to);
+    if (parent) {
+      await Filesystem.mkdir({ path: parent, directory, recursive: true }).catch(() => {});
+    }
+    await Filesystem.rename({ from, to, directory, toDirectory: directory });
+    return;
+  }
+  const state = loadState();
+  const existing = state.virtualFiles[from];
+  if (!existing) {
+    throw new Error(`Source not found: ${from}`);
+  }
+  const toParent = getParentPath(to);
+  if (toParent) {
+    const now = Date.now();
+    const parts = toParent.split('/');
+    for (let i = 1; i <= parts.length; i++) {
+      const dirPath = parts.slice(0, i).join('/');
+      if (!state.virtualFiles[dirPath]) {
+        state.virtualFiles[dirPath] = {
+          path: dirPath,
+          isDirectory: true,
+          content: '',
+          size: 0,
+          createdAt: now,
+          modifiedAt: now,
+        };
+      }
+    }
+  }
+  const nextFiles: Record<string, VirtualFileNode> = {};
+  for (const [k, node] of Object.entries(state.virtualFiles)) {
+    if (k === from) {
+      nextFiles[to] = { ...node, path: to, modifiedAt: Date.now() };
+    } else if (k.startsWith(`${from}/`)) {
+      const moved = `${to}${k.slice(from.length)}`;
+      nextFiles[moved] = { ...node, path: moved };
+    } else {
+      nextFiles[k] = node;
+    }
+  }
+  state.virtualFiles = nextFiles;
+  saveState(state);
+}
+
+export async function standaloneListDirEntries(
+  dirPath: string,
+  includeHidden = true
+): Promise<StandaloneStatInfo[]> {
+  const cleanDir = normalizePath(dirPath);
+  if (isNativeFilesystemAvailable()) {
+    const directory = await getNativeBaseDirectory();
+    try {
+      const res = await Filesystem.readdir({ path: cleanDir, directory });
+      const out: StandaloneStatInfo[] = [];
+      for (const file of res.files) {
+        if (!includeHidden && file.name.startsWith('.')) continue;
+        const rel = joinPath(cleanDir, file.name);
+        const mtime = typeof file.mtime === 'number' ? file.mtime : Date.now();
+        const ctime = typeof file.ctime === 'number' ? file.ctime : mtime;
+        out.push({
+          path: rel,
+          name: file.name,
+          isDirectory: file.type === 'directory',
+          size: typeof file.size === 'number' ? file.size : 0,
+          modifiedAt: mtime,
+          createdAt: ctime,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+  const state = loadState();
+  const out: StandaloneStatInfo[] = [];
+  for (const node of Object.values(state.virtualFiles)) {
+    const p = normalizePath(node.path);
+    if (!p || getParentPath(p) !== cleanDir) continue;
+    const name = getBaseName(p);
+    if (!includeHidden && name.startsWith('.')) continue;
+    out.push({
+      path: p,
+      name,
+      isDirectory: node.isDirectory,
+      size: node.size,
+      modifiedAt: node.modifiedAt,
+      createdAt: node.createdAt,
+    });
+  }
+  return out;
+}
+
+export async function standaloneWalkTree(
+  rootRelPath: string,
+  options?: { includeHidden?: boolean; maxDepth?: number; maxEntries?: number; skipSystemDirs?: boolean }
+): Promise<StandaloneStatInfo[]> {
+  const includeHidden = options?.includeHidden ?? true;
+  const maxDepth = options?.maxDepth ?? 16;
+  const maxEntries = options?.maxEntries ?? 12000;
+  const skipSystemDirs = options?.skipSystemDirs ?? false;
+  const collected: StandaloneStatInfo[] = [];
+
+  const walk = async (curPath: string, depth: number): Promise<void> => {
+    if (depth > maxDepth || collected.length >= maxEntries) return;
+    const entries = await standaloneListDirEntries(curPath, includeHidden);
+    for (const entry of entries) {
+      if (collected.length >= maxEntries) break;
+      if (
+        skipSystemDirs &&
+        entry.isDirectory &&
+        (entry.name === NATIVE_TRASH_DIR ||
+          entry.name === NATIVE_TEMP_DIR ||
+          entry.name === NATIVE_RECOVERY_DIR ||
+          entry.name === '.zmanager_vault' ||
+          entry.name === '.zmanager_offline_cache')
+      ) {
+        continue;
+      }
+      collected.push(entry);
+      if (entry.isDirectory && depth < maxDepth) {
+        await walk(entry.path, depth + 1);
+      }
+    }
+  };
+
+  await walk(normalizePath(rootRelPath), 0);
+  return collected;
+}
+
+export function standaloneRecordOperation(
+  type: OperationRecord['type'],
+  title: string,
+  sourcePath: string,
+  destinationPath?: string,
+  totalBytes = 0
+): void {
+  const state = loadState();
+  addOp(state, type, title, sourcePath, destinationPath, totalBytes);
+  saveState(state);
+}
+
+export function standaloneUpdateMetadataOnRename(oldPathRaw: string, newPathRaw: string): void {
+  const state = loadState();
+  const oldPath = normalizePath(oldPathRaw);
+  const newPath = normalizePath(newPathRaw);
+  const parent = getParentPath(oldPath);
+  const newName = getBaseName(newPath);
+  const key = scopeKey('local_internal', null, parent);
+  if (state.manualOrders[key]) {
+    state.manualOrders[key] = state.manualOrders[key].map((row) =>
+      row.childItemId === oldPath ? { ...row, childItemId: newPath, updatedAt: Date.now() } : row
+    );
+  }
+  state.favorites = state.favorites.map((fav) => {
+    if (fav.storageProviderId !== 'local_internal') return fav;
+    if (fav.itemPath === oldPath) return { ...fav, itemPath: newPath, itemName: newName };
+    if (fav.itemPath.startsWith(`${oldPath}/`)) {
+      return { ...fav, itemPath: `${newPath}${fav.itemPath.slice(oldPath.length)}` };
+    }
+    return fav;
+  });
+  state.bookmarks = state.bookmarks.map((bm) => {
+    if (bm.storageProviderId !== 'local_internal') return bm;
+    const cleanBm = normalizePath(bm.targetPath);
+    if (cleanBm === oldPath) return { ...bm, targetPath: newPath };
+    if (cleanBm.startsWith(`${oldPath}/`)) {
+      return { ...bm, targetPath: `${newPath}${cleanBm.slice(oldPath.length)}` };
+    }
+    return bm;
+  });
+  saveState(state);
+}
+
+export function standaloneResetVirtualStateForTests(): void {
+  const initial = createInitialState();
+  saveState(initial);
+}
 
 /* ==================== Public Standalone API Implementation ==================== */
 
@@ -3183,10 +3646,22 @@ export const standaloneApi = {
 
   async getRootStatus(): Promise<{ available: boolean; enabledByUser: boolean; reason: string }> {
     const state = loadState();
+    const nativeCheck = checkNativeRootAvailability();
+    if (nativeCheck) {
+      return {
+        available: nativeCheck.available,
+        enabledByUser: state.preferences.rootModeEnabled,
+        reason:
+          nativeCheck.reason ||
+          (nativeCheck.available
+            ? 'Root binary detected on device.'
+            : 'Device is not rooted (no executable su binary found).'),
+      };
+    }
     return {
       available: false,
       enabledByUser: state.preferences.rootModeEnabled,
-      reason: 'Root access is disabled in standard Android APK sandbox mode.',
+      reason: 'Root access is not detected on this device; standard scoped storage mode is active.',
     };
   },
 

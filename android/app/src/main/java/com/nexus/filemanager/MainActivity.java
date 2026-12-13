@@ -62,6 +62,7 @@ public class MainActivity extends BridgeActivity {
     ));
 
     private static final long MAX_STAGED_BYTES = 50L * 1024L * 1024L;
+    private final LanShareServer lanShareServer = new LanShareServer();
     private ActivityResultLauncher<Intent> safTreeLauncher;
     private ActivityResultLauncher<String[]> mediaPermissionLauncher;
 
@@ -150,6 +151,12 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         dispatchWebEvent("nexus-native-resume", null);
+    }
+
+    @Override
+    public void onDestroy() {
+        lanShareServer.stop();
+        super.onDestroy();
     }
 
     private void dispatchWebEvent(String eventName, String detail) {
@@ -1388,6 +1395,42 @@ public class MainActivity extends BridgeActivity {
         public String shareInstalledAppApk(String packageName) {
             if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
             return InstalledAppsManager.shareInstalledApk(getApplicationContext(), packageName).toString();
+        }
+
+        /* ==================== Native Local Wi-Fi LAN HTTP Share Server ==================== */
+
+        @JavascriptInterface
+        public String startLanShare(String folderPath, int port, int ttlMinutes) {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            File target;
+            String clean = folderPath != null ? folderPath.trim() : "";
+            if (clean.isEmpty() || "/".equals(clean)) {
+                List<File> roots = getApprovedStorageRoots();
+                target = hasAllFilesAccessInternal()
+                    ? Environment.getExternalStorageDirectory()
+                    : (roots.isEmpty() ? getExternalFilesDir(null) : roots.get(roots.size() - 1));
+                if (target != null && !isWithinApprovedRoots(target)) {
+                    target = getExternalFilesDir(null);
+                }
+            } else {
+                target = resolveApprovedLocalFile(clean);
+            }
+            if (target == null || !target.exists() || !target.isDirectory()) {
+                return errorJson("Selected folder not found or outside approved storage roots.");
+            }
+            return lanShareServer.start(target, clean.isEmpty() ? "/" : clean, port, ttlMinutes).toString();
+        }
+
+        @JavascriptInterface
+        public String stopLanShare() {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return lanShareServer.stop().toString();
+        }
+
+        @JavascriptInterface
+        public String getLanShareStatus() {
+            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            return lanShareServer.getStatus().toString();
         }
     }
 }
