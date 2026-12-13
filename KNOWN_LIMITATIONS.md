@@ -1,4 +1,4 @@
-# Known Limitations — ZManager v2.2.0 (`versionCode 16`)
+# Known Limitations — ZManager v2.2.1 (`versionCode 17`)
 
 1. **Android APK Build Deferred & No Android SDK / JDK / Gradle in Workspace Container**
    - Per explicit user instruction, Android APK compilation (`./gradlew assembleDebug` / `assembleRelease` / `npm run android:apk:*`) was **intentionally not executed** because additional specification files will be applied before building the APK.
@@ -13,8 +13,8 @@
      - Configure all 4 persistent signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) in **Settings → Secrets and variables → Actions** (`.github/workflows/android-apk-release.yml` intentionally fails closed if any secret is missing).
 
 3. **No `.git` Repository in Workspace Container**
-   - Canonical version `2.2.0` (`versionCode 16`) is synchronized across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/components/tools/CodeToolsWorkspace.tsx`, `BackgroundSyncWorker.java`, `.github/workflows/android-apk-release.yml`, automated version tests, and all 14 documentation files.
-   - Because `.git` is not initialized in `/app/applet`, no Git commit SHA exists in this container; creating the Git commit and annotated `v2.2.0` tag must be performed from a cloned Git repository.
+   - Canonical version `2.2.1` (`versionCode 17`) is synchronized across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/components/tools/CodeToolsWorkspace.tsx`, `BackgroundSyncWorker.java`, `.github/workflows/android-apk-release.yml`, automated version tests, and documentation files.
+   - Because `.git` is not initialized in `/app/applet`, no Git commit SHA exists in this container; creating the Git commit and annotated `v2.2.1` tag must be performed from a cloned Git repository.
 
 4. **LAN HTTP Share Transport & Container Network Constraints**
    - LAN HTTP Share uses unencrypted HTTP over the local Wi-Fi/LAN network by design (requiring explicit user confirmation, subfolder scoping, 192-bit rotated tokens, read-only `GET`/`HEAD`, per-IP auth throttling, and a persistent top Stop banner). Do not use on untrusted public Wi-Fi.

@@ -1,6 +1,6 @@
-# Test & Verification Report — ZManager v2.2.0 (`versionCode 16`)
+# Test & Verification Report — ZManager v2.2.1 (`versionCode 17`)
 
-> All results below reflect exact commands and headless Chromium checks directly executed in this workspace after all `v2.2.0` (Master File 1) edits were completed. No results are fabricated or inferred.
+> All results below reflect exact commands directly executed in this workspace after all `v2.2.1` Android CI compilation fix and dependency updates were completed. No results are fabricated or inferred.
 
 ---
 
@@ -14,7 +14,7 @@
 | **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
 | **Firestore Rules Deployment** | Firebase `DeployRules` RPC | `0` | **PASS** — Deployed updated `firestore.rules` (obsolete `cloud_sandbox` removed) |
 | **Dependency Security Audit** | `npm audit --omit=dev` | `0` | **PASS** — `found 0 vulnerabilities` |
-| **Lockfile Synchronization** | `npm install --package-lock-only` | `0` | **PASS** — Synchronized `package-lock.json` (`2.2.0`) |
+| **Lockfile Synchronization** | `npm install --package-lock-only` | `0` | **PASS** — Synchronized `package-lock.json` (`2.2.1`) |
 
 ### New & Expanded Master File 1 Automated Test Suites (`npm test` — 151 Tests)
 
@@ -28,10 +28,10 @@
   - Verifies `normalizeCloudBookmarkRecord` accepts supported providers (`local_internal`, `cloud_gdrive`, `cloud_webdav`) and flags legacy `cloud_sandbox` records as `legacy_unsupported` without crashing or silently remapping.
 - **`src/lib/storagePermissionManager.test.ts` (New — 3 tests)**:
   - Verifies honest root labels (`App-Private Storage (Scoped)` vs `Shared Internal Storage`), initial denial + 10-minute cooldown (no nagging), grant after denial, revocation in Android Settings with cache invalidation and no automatic file migration, revoked SAF grant detection, and removable SD Card disconnect recovery.
-- **`src/lib/nativeSecurityHardening.test.ts` (New — 5 tests)**:
-  - Static contract checks verifying `OriginValidator.java`, `OriginGuardingWebViewClient`, `MIXED_CONTENT_NEVER_ALLOW`, origin checks on every `@JavascriptInterface` method in `MainActivity.java`, `SecureCredentialStore.java` AES-256-GCM + AAD + `KeyPermanentlyInvalidatedException`, SAF write-grant checks, `MAX_SAF_ITEMS = 5000`, `LanShareServer.java` bounded `ThreadPoolExecutor` / `414` / `431` / `429` / `405` / `503` / `413`, and absence of `cloud_sandbox` in `firestore.rules` & `firebase-blueprint.json`.
+- **`src/lib/nativeSecurityHardening.test.ts` (Updated — 5 tests)**:
+  - Static contract checks verifying `OriginValidator.java`, `OriginGuardingWebViewClient`, `MIXED_CONTENT_NEVER_ALLOW`, origin checks on every `@JavascriptInterface` method in `MainActivity.java`, `SecureCredentialStore.java` AES-256-GCM + AAD + separate `KeyPermanentlyInvalidatedException` catch blocks (preventing Java multi-catch subclass errors), `android/app/build.gradle` `buildFeatures { buildConfig true }`, SAF write-grant checks, `MAX_SAF_ITEMS = 5000`, `LanShareServer.java` bounded `ThreadPoolExecutor` / `414` / `431` / `429` / `405` / `503` / `413`, and absence of `cloud_sandbox` in `firestore.rules` & `firebase-blueprint.json`.
 - **`src/lib/apkReleaseConfig.test.ts` & `firestore.rules.test.ts` (Updated)**:
-  - Enforces canonical version `2.2.0` (`versionCode 16`), `package-lock.json` parity, strict `.github/workflows/ci.yml` vs `.github/workflows/android-apk-release.yml` separation (no `publish-branch-release`, no debug APK published as release, fail-closed signing secrets, `apksigner verify`), zero cleartext exceptions in release `network_security_config.xml`, and Firestore rules rejection of `cloud_sandbox`.
+  - Enforces canonical version `2.2.1` (`versionCode 17`), `package-lock.json` parity, AGP 8 `buildConfig true`, `unitTests.returnDefaultValues = true`, explicit AndroidX dependencies (`activity`, `annotation`, `core`, `webkit`, `work-runtime`, `work-testing`), strict `.github/workflows/ci.yml` vs `.github/workflows/android-apk-release.yml` separation (no `publish-branch-release`, no debug APK published as release, fail-closed signing secrets, `apksigner verify`), zero cleartext exceptions in release `network_security_config.xml`, and Firestore rules rejection of `cloud_sandbox`.
 - **New Android JUnit Suites (Added, Pending Gradle/JDK Execution)**:
   - `android/app/src/test/java/com/nexus/filemanager/OriginValidatorTest.java`
   - `android/app/src/test/java/com/nexus/filemanager/LanShareServerSecurityTest.java`
@@ -40,7 +40,7 @@
 
 ## 2. Live Runtime & Headless Chromium Browser Verification (`http://localhost:3000`)
 
-- `GET http://localhost:3000/api/health` → `200 OK` (`{"ok":true,"version":"2.2.0"}`).
+- `GET http://localhost:3000/api/health` → `200 OK` (`{"ok":true,"version":"2.2.1"}`).
 - **Headless Chromium (`playwright-cli`) Verification at `1440×900`**:
   - **Settings → Storage Access**: Verified `Storage Access` tab renders active storage root (`Local Managed Workspace`), Read & Write capability, permission status, Refresh Permissions button, and Persisted SAF Folder Grants panel.
   - **Cloud Storage → Manage All → Add WebDAV**: Verified entering `http://nas.local/dav` immediately displays the amber **Unencrypted HTTP Warning** banner and mandatory opt-in checkbox while disabling **Connect & Test** until checked.

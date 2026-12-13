@@ -2,6 +2,18 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.2.1] — 2026-12-13 (Android `versionCode 17`)
+
+### Android CI Java Compilation Fixes & Explicit Gradle Dependencies
+- **Fixed Java Multi-Catch Subclassing Errors (`android/app/src/main/java/com/nexus/filemanager/SecureCredentialStore.java`)**:
+  - Separated `catch (KeyPermanentlyInvalidatedException e)` into its own catch block ahead of `InvalidKeyException` in both `saveCredential` and `getCredential` (`KeyPermanentlyInvalidatedException` extends `InvalidKeyException`, which Java prohibits combining in a single multi-catch clause).
+- **Enabled AGP 8+ `BuildConfig` Generation & Explicit AndroidX Build Dependencies (`android/app/build.gradle`)**:
+  - Added `buildFeatures { buildConfig true }` so `BuildConfig.DEBUG` resolves cleanly under Android Gradle Plugin `8.7.2` in `MainActivity.java`.
+  - Added `testOptions { unitTests.returnDefaultValues = true }` for reliable Android JVM unit test execution.
+  - Explicitly declared all AndroidX dependencies imported by native Java sources (`androidx.activity:activity`, `androidx.annotation:annotation:1.9.1`, `androidx.core:core`, `androidx.webkit:webkit`) alongside `appcompat`, `coordinatorlayout`, `core-splashscreen`, `work-runtime`, `work-testing`, and `junit`.
+- **Regression Guards & Version Synchronization**:
+  - Added automated regression checks in `src/lib/apkReleaseConfig.test.ts` and `src/lib/nativeSecurityHardening.test.ts` preventing future AGP `BuildConfig` or Java multi-catch subclassing regressions, and bumped canonical version to `2.2.1` (`versionCode 17`).
+
 ## [2.2.0] — 2026-12-13 (Android `versionCode 16`)
 
 ### Security, Native Android Hardening, Reliability, Documentation & Release Engineering (Master File 1)

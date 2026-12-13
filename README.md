@@ -1,4 +1,4 @@
-# ZManager (Manager Android File Manager) — v2.2.0 (`versionCode 16`)
+# ZManager (Manager Android File Manager) — v2.2.1 (`versionCode 17`)
 
 A Material 3 full-stack file manager built against the Manager Master Specifications, featuring persistent user-controlled manual ordering, a streaming ZIP/TAR/TAR.GZ/GZIP archive engine with decompression-bomb and ZIP Slip protection, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, 70-tool Tools & Utilities hub, SHA-256 duplicate finder, selective App Associations ("Open With"), hardware-backed Android Keystore WebDAV & Google Drive integration, hardened LAN HTTP sharing, Storage Access lifecycle controls, and authenticated Express + SQLite local development.
 
@@ -71,7 +71,7 @@ ZManager strictly separates CI verification from signed production releases:
    - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, and `./gradlew testDebugUnitTest assembleDebug`.
    - Uploads a clearly labeled debug APK workflow artifact only — **never** publishes a GitHub Release.
 2. **Release Signed Android APK (`.github/workflows/android-apk-release.yml`)**:
-   - Triggered **only** by semantic version tags (`v*`, e.g., `v2.2.0`) or manual `workflow_dispatch`.
+   - Triggered **only** by semantic version tags (`v*`, e.g., `v2.2.1`) or manual `workflow_dispatch`.
    - Verifies canonical version consistency across the tag, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
    - **Fails closed** if any of the 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are missing — never falls back to debug signing or ephemeral keystores.
    - Runs `apksigner verify --verbose --print-certs`, generates `SHA256SUMS.txt`, extracts release notes from `CHANGELOG.md`, and publishes the verified signed release APK to GitHub Releases.
@@ -86,8 +86,8 @@ Because repository settings live outside Git, configure the following manually i
 
 ---
 
-## Documentation (`v2.2.0` / `versionCode 16`)
-- `CHANGELOG.md` — Full release history up to `v2.2.0` (`versionCode 16`).
+## Documentation (`v2.2.1` / `versionCode 17`)
+- `CHANGELOG.md` — Full release history up to `v2.2.1` (`versionCode 17`).
 - `IMPLEMENTATION_STATUS.md` — Master File 1 implementation matrix and verified feature status.
 - `IMPLEMENTATION_AUDIT.md` — Feature-by-feature specification audit.
 - `BUG_AND_SECURITY_AUDIT.md` — Security vulnerability remediations, hardening controls, and `npm audit` findings.

@@ -3,11 +3,11 @@ apply plugin: 'com.android.application'
 def envVersionCode = System.getenv("ANDROID_VERSION_CODE")
 def resolvedVersionCode = (envVersionCode != null && envVersionCode.trim().isInteger())
     ? envVersionCode.trim().toInteger()
-    : 16
+    : 17
 def envVersionName = System.getenv("ANDROID_VERSION_NAME")
 def resolvedVersionName = (envVersionName != null && !envVersionName.trim().isEmpty())
     ? envVersionName.trim()
-    : "2.2.0"
+    : "2.2.1"
 def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 def hasReleaseKeystore = envKeystorePath != null && !envKeystorePath.trim().isEmpty() && file(envKeystorePath.trim()).exists()
 
@@ -37,6 +37,12 @@ android {
             }
         }
     }
+    buildFeatures {
+        buildConfig true
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
     buildTypes {
         release {
             if (hasReleaseKeystore) {
@@ -56,9 +62,13 @@ repositories {
 
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.activity:activity:$androidxActivityVersion"
+    implementation "androidx.annotation:annotation:1.9.1"
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core:$androidxCoreVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation "androidx.work:work-runtime:$androidxWorkVersion"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"

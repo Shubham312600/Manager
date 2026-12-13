@@ -117,7 +117,12 @@ public final class SecureCredentialStore {
             ok.put("storage", "android_keystore_aes256_gcm");
             ok.put("requireDeviceAuth", requireDeviceAuth);
             return ok;
-        } catch (KeyPermanentlyInvalidatedException | InvalidKeyException | UnrecoverableKeyException e) {
+        } catch (KeyPermanentlyInvalidatedException e) {
+            return errorResult(
+                ERR_REAUTH_REQUIRED,
+                "Android Keystore key was permanently invalidated. Re-authenticate the account to re-encrypt credentials."
+            );
+        } catch (InvalidKeyException | UnrecoverableKeyException e) {
             return errorResult(
                 ERR_REAUTH_REQUIRED,
                 "Android Keystore key was invalidated. Re-authenticate the account to re-encrypt credentials."
@@ -184,7 +189,12 @@ public final class SecureCredentialStore {
             ok.put("storage", "android_keystore_aes256_gcm");
             ok.put("updatedAt", record.optLong("updatedAt", 0L));
             return ok;
-        } catch (KeyPermanentlyInvalidatedException | AEADBadTagException | InvalidKeyException | UnrecoverableKeyException e) {
+        } catch (KeyPermanentlyInvalidatedException e) {
+            return errorResult(
+                ERR_REAUTH_REQUIRED,
+                "Stored credentials could not be decrypted because the Android Keystore key was permanently invalidated. Please re-authenticate."
+            );
+        } catch (AEADBadTagException | InvalidKeyException | UnrecoverableKeyException e) {
             return errorResult(
                 ERR_REAUTH_REQUIRED,
                 "Stored credentials could not be decrypted (Keystore invalidated or device credentials changed). Please re-authenticate."

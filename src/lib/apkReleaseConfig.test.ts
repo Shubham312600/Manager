@@ -242,12 +242,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 2.2.0 (versionCode 16) and hardened Android bridge, Keystore vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, LanShareServer, Cloud Storage, and Tools are configured', () => {
+test('Version bumped to 2.2.1 (versionCode 17) and hardened Android bridge, Keystore vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, LanShareServer, Cloud Storage, and Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.2.0');
+  assert.equal(pkg.version, '2.2.1');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -255,8 +255,14 @@ test('Version bumped to 2.2.0 (versionCode 16) and hardened Android bridge, Keys
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.2\.0"/);
-  assert.match(buildGradle, /:\s*16\b/);
+  assert.match(buildGradle, /:\s*"2\.2\.1"/);
+  assert.match(buildGradle, /:\s*17\b/);
+  assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
+  assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
+  assert.match(buildGradle, /androidx\.activity:activity/);
+  assert.match(buildGradle, /androidx\.annotation:annotation/);
+  assert.match(buildGradle, /androidx\.core:core:/);
+  assert.match(buildGradle, /androidx\.webkit:webkit/);
   assert.match(buildGradle, /androidx\.work:work-runtime/);
   assert.match(buildGradle, /androidx\.work:work-testing/);
   assert.doesNotMatch(

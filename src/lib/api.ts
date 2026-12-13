@@ -356,7 +356,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.2.0' };
+      return { ok: true, version: '2.2.1' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {

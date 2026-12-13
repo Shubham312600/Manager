@@ -57,6 +57,23 @@ test('Native Android SecureCredentialStore uses AndroidKeyStore AES-256-GCM with
   assert.match(store, /ERR_REAUTH_REQUIRED/);
   assert.match(store, /"cloud_sandbox"/);
   assert.match(store, /Context\.MODE_PRIVATE/);
+  assert.doesNotMatch(
+    store,
+    /catch\s*\([^)]*KeyPermanentlyInvalidatedException[^)]*\|[^)]*InvalidKeyException[^)]*\)/,
+    'KeyPermanentlyInvalidatedException subclasses InvalidKeyException and must not share a Java multi-catch clause'
+  );
+  assert.doesNotMatch(
+    store,
+    /catch\s*\([^)]*InvalidKeyException[^)]*\|[^)]*KeyPermanentlyInvalidatedException[^)]*\)/,
+    'KeyPermanentlyInvalidatedException subclasses InvalidKeyException and must not share a Java multi-catch clause'
+  );
+
+  const buildGradle = readFile('android/app/build.gradle');
+  assert.match(
+    buildGradle,
+    /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/,
+    'AGP 8+ requires buildFeatures { buildConfig true } for BuildConfig.DEBUG'
+  );
 });
 
 test('Native Android MainActivity hardens SAF write checks, package/activity validation, non-overwriting FileProvider staging, and root LAN share blocking', () => {
