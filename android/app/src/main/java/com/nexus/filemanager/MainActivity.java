@@ -31,15 +31,17 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Respect Android 15+ edge-to-edge system bars and display cutouts so top header
-        // and bottom navigation bar never overlap system status or navigation controls.
+        // Respect Android 15+ edge-to-edge system bars, display cutouts, and IME keyboard insets
+        // so headers, bottom bars, and focused text inputs stay unobstructed.
         View contentView = findViewById(android.R.id.content);
         if (contentView != null) {
             ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
-                Insets bars = windowInsets.getInsets(
-                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                Insets insets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars()
+                        | WindowInsetsCompat.Type.displayCutout()
+                        | WindowInsetsCompat.Type.ime()
                 );
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
                 return WindowInsetsCompat.CONSUMED;
             });
             ViewCompat.requestApplyInsets(contentView);

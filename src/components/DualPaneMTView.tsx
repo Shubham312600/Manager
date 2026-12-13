@@ -16,6 +16,7 @@ import {
   Folder,
   FolderPlus,
   GitCompare,
+  GripVertical,
   Home,
   Info,
   Menu,
@@ -35,14 +36,17 @@ import {
 import { api, type DirectoryResponse, type OverviewResponse } from '../lib/api';
 import { shareItemExternally } from '../lib/fileMediaLoader';
 import { formatBytes } from '../lib/format';
+import { applyManualOrder, reorderItemIds } from '../lib/manualOrdering';
 import type {
+  FolderViewConfig,
+  ManualOrderRecord,
   StorageItem,
   StorageProviderId,
 } from '../types/fileManager';
 import { FileIcon } from './FileIcon';
 import { MtContextMenuModal } from './MtContextMenuModal';
 
-type SortField = 'name' | 'modified' | 'size' | 'type';
+type SortField = 'manual' | 'name' | 'modified' | 'size' | 'type';
 
 interface DualPaneMTViewProps {
   initialPath?: string;
@@ -155,6 +159,14 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const [showHidden, setShowHidden] = useState(defaultShowHidden);
   const [sortBy, setSortBy] = useState<SortField>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [reorderMode, setReorderMode] = useState(false);
+
+  // Unified touch + mouse pointer drag-and-drop state for rearranging files & folders
+  const [dragState, setDragState] = useState<{
+    side: PaneSide;
+    draggedId: string;
+    overId: string | null;
+  } | null>(null);
 
   const [filterBarOpen, setFilterBarOpen] = useState(Boolean(initialCategoryFilter));
   const [filterCategory, setFilterCategory] = useState(initialCategoryFilter || 'all');
@@ -200,7 +212,14 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
+  const touchStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTouchLongPressAtRef = useRef<number>(0);
   const lastInitialPathRef = useRef<string | undefined>(initialPath);
+  const leftListRef = useRef<HTMLDivElement | null>(null);
+  const rightListRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{ side: PaneSide; draggedId: string; overId: string | null } | null>(
+    null
+  );
 
   useEffect(() => {
     return () => {
@@ -313,10 +332,26 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const oppositeSide: PaneSide = activeSide === 'left' ? 'right' : 'left';
   const oppositePane = panes[oppositeSide];
 
-  const sortItems = useCallback(
-    (items: StorageItem[]) => {
+  const orderItemsForPane = useCallback(
+    (items: StorageItem[], listing: DirectoryResponse | null) => {
+      const savedManualOrder = listing?.manualOrder || [];
+      const savedMode = listing?.viewConfig?.orderingMode;
+      const shouldUseManual =
+        sortBy === 'manual' ||
+        (savedMode === 'manual' && savedManualOrder.length > 0);
+
+      if (shouldUseManual) {
+        if (savedManualOrder.length > 0) {
+          return applyManualOrder(items, savedManualOrder);
+        }
+        return [...items].sort((a, b) => {
+          if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        });
+      }
+
       const sorted = [...items].sort((a, b) => {
-        // Keep folders grouped before files (MT Manager style)
+        // Keep folders grouped before files in Auto Sort
         if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
         let cmp = 0;
         if (sortBy === 'name') {
@@ -338,14 +373,202 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const leftItems = useMemo(() => {
     const raw = panes.left.listing?.items || [];
     const filtered = raw.filter((item) => matchesQuickFilter(item, filterCategory, filterQuery));
-    return sortItems(filtered);
-  }, [panes.left.listing, filterCategory, filterQuery, sortItems]);
+    return orderItemsForPane(filtered, panes.left.listing);
+  }, [panes.left.listing, filterCategory, filterQuery, orderItemsForPane]);
 
   const rightItems = useMemo(() => {
     const raw = panes.right.listing?.items || [];
     const filtered = raw.filter((item) => matchesQuickFilter(item, filterCategory, filterQuery));
-    return sortItems(filtered);
-  }, [panes.right.listing, filterCategory, filterQuery, sortItems]);
+    return orderItemsForPane(filtered, panes.right.listing);
+  }, [panes.right.listing, filterCategory, filterQuery, orderItemsForPane]);
+
+  const commitManualReorder = useCallback(
+    async (side: PaneSide, draggedId: string, targetId: string) => {
+      if (!draggedId || !targetId || draggedId === targetId) return;
+      const pane = panes[side];
+      const listing = pane.listing;
+      if (!listing) return;
+
+      const currentFullOrdered = orderItemsForPane(listing.items, listing);
+      const currentIds = currentFullOrdered.map((i) => i.id);
+      const fromIndex = currentIds.indexOf(draggedId);
+      const toIndex = currentIds.indexOf(targetId);
+      if (fromIndex === -1 || toIndex === -1 || fromIndex === toIndex) return;
+
+      const reordered = reorderItemIds(currentIds, fromIndex, toIndex);
+      const existingGroupMap = new Map(
+        (listing.manualOrder || []).map((r) => [r.childItemId, r.groupId ?? null])
+      );
+      const now = Date.now();
+      const nextOrder: ManualOrderRecord[] = reordered.map((entry) => ({
+        id: `local_internal:${pane.path}:${entry.childItemId}`,
+        storageProviderId: 'local_internal',
+        accountId: null,
+        parentFolderId: pane.path,
+        childItemId: entry.childItemId,
+        orderIndex: entry.orderIndex,
+        groupId: existingGroupMap.get(entry.childItemId) ?? null,
+        createdAt: now,
+        updatedAt: now,
+      }));
+      const nextConfig: FolderViewConfig = {
+        ...(listing.viewConfig || {
+          orderingMode: 'manual',
+          autoSortField: 'name',
+          autoSortDirection: 'asc',
+          foldersFirstInAuto: true,
+          viewMode: 'list',
+          gridColumns: 4,
+        }),
+        orderingMode: 'manual',
+      };
+
+      setSortBy('manual');
+      setPanes((prev) => {
+        const updated = { ...prev };
+        for (const s of ['left', 'right'] as PaneSide[]) {
+          if (prev[s].path === pane.path && prev[s].listing) {
+            updated[s] = {
+              ...prev[s],
+              listing: {
+                ...prev[s].listing!,
+                manualOrder: nextOrder,
+                viewConfig: nextConfig,
+              },
+            };
+          }
+        }
+        return updated;
+      });
+
+      try {
+        await Promise.all([
+          api.saveManualOrder('local_internal', null, pane.path, nextOrder),
+          api.saveFolderConfig('local_internal', null, pane.path, nextConfig),
+        ]);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Unable to save custom order.', 'error');
+      }
+    },
+    [panes, orderItemsForPane, onNotify]
+  );
+
+  const handleApplySortOption = useCallback(
+    async (optId: SortField) => {
+      let nextDir = sortDir;
+      if (optId === 'manual') {
+        setSortBy('manual');
+        setReorderMode(true);
+      } else if (sortBy === optId) {
+        nextDir = sortDir === 'asc' ? 'desc' : 'asc';
+        setSortDir(nextDir);
+        setReorderMode(false);
+      } else {
+        nextDir = optId === 'modified' || optId === 'size' ? 'desc' : 'asc';
+        setSortBy(optId);
+        setSortDir(nextDir);
+        setReorderMode(false);
+      }
+
+      const pane = panes[activeSide];
+      const listing = pane.listing;
+      if (listing) {
+        const nextConfig: FolderViewConfig = {
+          ...(listing.viewConfig || {
+            orderingMode: 'auto',
+            autoSortField: 'name',
+            autoSortDirection: 'asc',
+            foldersFirstInAuto: true,
+            viewMode: 'list',
+            gridColumns: 4,
+          }),
+          orderingMode: optId === 'manual' ? 'manual' : 'auto',
+          autoSortField:
+            optId === 'manual'
+              ? listing.viewConfig?.autoSortField || 'name'
+              : optId === 'modified'
+                ? 'modifiedAt'
+                : optId,
+          autoSortDirection: nextDir,
+        };
+        setPanes((prev) => {
+          const updated = { ...prev };
+          for (const s of ['left', 'right'] as PaneSide[]) {
+            if (prev[s].path === pane.path && prev[s].listing) {
+              updated[s] = {
+                ...prev[s],
+                listing: { ...prev[s].listing!, viewConfig: nextConfig },
+              };
+            }
+          }
+          return updated;
+        });
+        void api.saveFolderConfig('local_internal', null, pane.path, nextConfig).catch(() => {});
+      }
+      setSortMenuOpen(false);
+    },
+    [sortBy, sortDir, panes, activeSide]
+  );
+
+  const startPointerDrag = useCallback(
+    (side: PaneSide, itemId: string, e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      setActiveSide(side);
+      const initial = { side, draggedId: itemId, overId: itemId };
+      dragStateRef.current = initial;
+      setDragState(initial);
+
+      const scrollEl = side === 'left' ? leftListRef.current : rightListRef.current;
+
+      const onMove = (moveEvt: PointerEvent) => {
+        if (!dragStateRef.current) return;
+        moveEvt.preventDefault();
+
+        if (scrollEl) {
+          const rect = scrollEl.getBoundingClientRect();
+          if (moveEvt.clientY < rect.top + 44) {
+            scrollEl.scrollTop -= 12;
+          } else if (moveEvt.clientY > rect.bottom - 44) {
+            scrollEl.scrollTop += 12;
+          }
+        }
+
+        const hit = document.elementFromPoint(moveEvt.clientX, moveEvt.clientY) as HTMLElement | null;
+        const rowEl = hit?.closest(`[data-pane-side="${side}"][data-item-id]`) as HTMLElement | null;
+        const overId = rowEl?.getAttribute('data-item-id') || null;
+        if (overId && overId !== dragStateRef.current.overId) {
+          const next = { ...dragStateRef.current, overId };
+          dragStateRef.current = next;
+          setDragState(next);
+        }
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        const finalState = dragStateRef.current;
+        dragStateRef.current = null;
+        setDragState(null);
+        if (commit && finalState && finalState.overId && finalState.overId !== finalState.draggedId) {
+          void commitManualReorder(finalState.side, finalState.draggedId, finalState.overId);
+        }
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    },
+    [commitManualReorder]
+  );
 
   const activeVisibleItems = activeSide === 'left' ? leftItems : rightItems;
   const activeFolderCount = activeVisibleItems.filter((i) => i.isDirectory).length;
@@ -673,7 +896,10 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
         </div>
 
         {/* Scrollable Directory Listing */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/50">
+        <div
+          ref={side === 'left' ? leftListRef : rightListRef}
+          className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/50"
+        >
           {/* Parent Directory Row (..) */}
           {hasParent && (
             <button
@@ -682,7 +908,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                 e.stopPropagation();
                 navigatePane(side, getParentPath(pane.path));
               }}
-              className="w-full px-2 py-2 flex items-center gap-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+              className="w-full px-2 py-2 flex items-center gap-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer select-none touch-no-callout"
             >
               <span className="w-8 h-8 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center justify-center shrink-0">
                 <Folder className="w-4 h-4" />
@@ -732,40 +958,87 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
           ) : (
             items.map((item) => {
               const isSelected = isActive && selectedIds.has(item.id);
+              const paneIsManual =
+                reorderMode ||
+                sortBy === 'manual' ||
+                (pane.listing?.viewConfig?.orderingMode === 'manual' &&
+                  (pane.listing?.manualOrder?.length || 0) > 0);
+              const isDraggingThis =
+                dragState?.side === side && dragState.draggedId === item.id;
+              const isDropTarget =
+                dragState?.side === side &&
+                dragState.overId === item.id &&
+                dragState.draggedId !== item.id;
+
               return (
                 <div
                   key={item.id}
+                  data-pane-side={side}
+                  data-item-id={item.id}
                   onContextMenu={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
+                    if (reorderMode || dragStateRef.current) return;
+                    // Ignore duplicate native contextmenu right after touch long-press already opened the menu
+                    if (Date.now() - lastTouchLongPressAtRef.current < 700) return;
+                    try {
+                      window.getSelection()?.removeAllRanges();
+                    } catch {
+                      // Ignore
+                    }
                     setActiveSide(side);
                     setContextItem({ item, side });
                   }}
-                  onTouchStart={() => {
+                  onTouchStart={(e) => {
+                    if (reorderMode || dragStateRef.current) return;
+                    const t = e.touches[0];
+                    touchStartPosRef.current = t ? { x: t.clientX, y: t.clientY } : null;
                     longPressTriggeredRef.current = false;
                     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
                     longPressTimerRef.current = window.setTimeout(() => {
                       longPressTriggeredRef.current = true;
+                      lastTouchLongPressAtRef.current = Date.now();
+                      try {
+                        window.getSelection()?.removeAllRanges();
+                      } catch {
+                        // Ignore
+                      }
                       setActiveSide(side);
                       setContextItem({ item, side });
-                    }, 460);
+                    }, 480);
                   }}
                   onTouchEnd={() => {
+                    touchStartPosRef.current = null;
                     if (longPressTimerRef.current) {
                       clearTimeout(longPressTimerRef.current);
                       longPressTimerRef.current = null;
                     }
                   }}
-                  onTouchMove={() => {
+                  onTouchCancel={() => {
+                    touchStartPosRef.current = null;
                     if (longPressTimerRef.current) {
                       clearTimeout(longPressTimerRef.current);
                       longPressTimerRef.current = null;
                     }
                   }}
-                  className={`group flex items-center gap-2 px-2 py-2 transition-colors select-none ${
-                    isSelected
-                      ? 'bg-blue-600/15 dark:bg-blue-500/20'
-                      : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/50'
-                  }`}
+                  onTouchMove={(e) => {
+                    if (!longPressTimerRef.current || !touchStartPosRef.current) return;
+                    const t = e.touches[0];
+                    if (!t) return;
+                    const dx = Math.abs(t.clientX - touchStartPosRef.current.x);
+                    const dy = Math.abs(t.clientY - touchStartPosRef.current.y);
+                    if (dx > 10 || dy > 10) {
+                      clearTimeout(longPressTimerRef.current);
+                      longPressTimerRef.current = null;
+                    }
+                  }}
+                  className={`group flex items-center gap-2 px-2 py-2 transition-colors select-none touch-no-callout ${
+                    isDraggingThis
+                      ? 'bg-indigo-600/20 dark:bg-indigo-500/25 opacity-80 ring-1 ring-indigo-500/50'
+                      : isSelected
+                        ? 'bg-blue-600/15 dark:bg-blue-500/20'
+                        : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/50'
+                  } ${isDropTarget ? 'border-t-2 border-t-blue-500 dark:border-t-sky-400' : ''}`}
                 >
                   {/* Tap icon to toggle multi-select */}
                   <button
@@ -779,7 +1052,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                       toggleItemSelection(side, item);
                     }}
                     aria-label={`Select ${item.name}`}
-                    className="shrink-0 relative cursor-pointer"
+                    className="shrink-0 relative cursor-pointer select-none touch-no-callout"
                   >
                     <FileIcon
                       isDirectory={item.isDirectory}
@@ -803,18 +1076,38 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                         longPressTriggeredRef.current = false;
                         return;
                       }
+                      if (reorderMode) return;
                       handleRowTap(side, item);
                     }}
-                    className="min-w-0 flex-1 text-left cursor-pointer"
+                    className="min-w-0 flex-1 text-left cursor-pointer select-none touch-no-callout"
                   >
-                    <div className="text-xs sm:text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate leading-tight">
+                    <div className="text-xs sm:text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate leading-tight select-none touch-no-callout">
                       {item.name}
                     </div>
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate mt-0.5">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate mt-0.5 select-none touch-no-callout">
                       {formatCompactDate(item.modifiedAt)}
                       {!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''}
                     </div>
                   </button>
+
+                  {/* Unified Touch + Mouse Drag Handle for Custom Rearrangement */}
+                  {paneIsManual && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => startPointerDrag(side, item.id, e)}
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label={`Drag to reorder ${item.name}`}
+                      title="Drag to rearrange"
+                      style={{ touchAction: 'none' }}
+                      className={`shrink-0 min-w-[32px] min-h-[34px] inline-flex items-center justify-center rounded-lg cursor-grab active:cursor-grabbing select-none touch-no-callout ${
+                        reorderMode
+                          ? 'text-blue-600 dark:text-sky-400 bg-blue-500/10 hover:bg-blue-500/20'
+                          : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70'
+                      }`}
+                    >
+                      <GripVertical className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               );
             })
@@ -867,6 +1160,27 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
           <div className="flex items-center gap-1 shrink-0 relative">
             <button
               type="button"
+              onClick={() => {
+                setReorderMode((v) => {
+                  const next = !v;
+                  if (next) {
+                    setSortBy('manual');
+                  }
+                  return next;
+                });
+              }}
+              aria-label={reorderMode ? 'Finish rearranging files and folders' : 'Rearrange files and folders'}
+              title="Drag & drop rearrange"
+              className={`min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-xl transition-colors cursor-pointer ${
+                reorderMode
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <GripVertical className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               onClick={refreshBoth}
               aria-label="Refresh both windows"
               title="Refresh"
@@ -900,6 +1214,17 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                   className="absolute right-0 top-12 z-40 w-56 rounded-2xl bg-white dark:bg-[#161d2e] border border-slate-200 dark:border-slate-700/80 shadow-2xl py-1.5 text-sm"
                 >
                   {[
+                    {
+                      label: reorderMode ? 'Finish Reordering' : 'Reorder (Drag & Drop)',
+                      icon: GripVertical,
+                      onClick: () => {
+                        setReorderMode((v) => {
+                          const next = !v;
+                          if (next) setSortBy('manual');
+                          return next;
+                        });
+                      },
+                    },
                     {
                       label: 'Refresh',
                       icon: RefreshCw,
@@ -981,6 +1306,23 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
             )}
           </div>
         </div>
+
+        {/* Reorder Mode Helper Banner */}
+        {reorderMode && (
+          <div className="px-3 py-2 border-t border-blue-200/70 dark:border-blue-500/25 bg-blue-50 dark:bg-blue-500/10 flex items-center justify-between gap-2 text-xs">
+            <span className="text-blue-800 dark:text-sky-200 font-medium flex items-center gap-1.5 min-w-0">
+              <GripVertical className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Drag handles to rearrange items</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setReorderMode(false)}
+              className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-semibold text-[11px] shrink-0 cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        )}
 
         {/* Optional Inline Filter Strip */}
         {filterBarOpen && (
@@ -1250,6 +1592,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
             <div className="space-y-1">
               {(
                 [
+                  { id: 'manual', label: 'Custom (Drag & Drop)' },
                   { id: 'name', label: 'Name' },
                   { id: 'modified', label: 'Date Modified' },
                   { id: 'size', label: 'File Size' },
@@ -1259,15 +1602,7 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => {
-                    if (sortBy === opt.id) {
-                      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-                    } else {
-                      setSortBy(opt.id);
-                      setSortDir(opt.id === 'modified' || opt.id === 'size' ? 'desc' : 'asc');
-                    }
-                    setSortMenuOpen(false);
-                  }}
+                  onClick={() => void handleApplySortOption(opt.id)}
                   className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between text-sm font-medium cursor-pointer ${
                     sortBy === opt.id
                       ? 'bg-blue-600/12 text-blue-600 dark:text-sky-400'
@@ -1276,7 +1611,9 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                 >
                   <span>{opt.label}</span>
                   {sortBy === opt.id && (
-                    <span className="text-xs font-mono uppercase">{sortDir}</span>
+                    <span className="text-xs font-mono uppercase">
+                      {opt.id === 'manual' ? 'Custom' : sortDir}
+                    </span>
                   )}
                 </button>
               ))}
@@ -1478,6 +1815,11 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
             const fullDisplay = `${baseRootPath}/${contextItem.item.path}`;
             void navigator.clipboard?.writeText(fullDisplay);
             onNotify(`Text has been copied to the clipboard: ${fullDisplay}`, 'info');
+          }}
+          onStartReorder={() => {
+            setSortBy('manual');
+            setReorderMode(true);
+            onNotify('Reorder mode active — drag handles to rearrange freely', 'info');
           }}
           onCompareWithOpposite={
             !contextItem.item.isDirectory

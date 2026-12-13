@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   GitCompare,
+  GripVertical,
   Pencil,
   Scissors,
   Share2,
@@ -36,6 +37,7 @@ interface MtContextMenuModalProps {
   onAddBookmark: () => void;
   onToggleFavorite: () => void;
   onCopyPath: () => void;
+  onStartReorder?: () => void;
   onCompareWithOpposite?: () => void;
 }
 
@@ -56,6 +58,7 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
   onAddBookmark,
   onToggleFavorite,
   onCopyPath,
+  onStartReorder,
   onCompareWithOpposite,
 }) => {
   const [tipDismissed, setTipDismissed] = useState<boolean>(() => {
@@ -69,14 +72,26 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
 
   const pressTimerRef = useRef<number | null>(null);
   const longPressFiredRef = useRef(false);
+  const openedAtRef = useRef<number>(Date.now());
+  const freshPointerStartedRef = useRef(false);
 
   useEffect(() => {
+    openedAtRef.current = Date.now();
+    freshPointerStartedRef.current = false;
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // Ignore selection clear failures
+    }
     return () => {
       if (pressTimerRef.current) {
         clearTimeout(pressTimerRef.current);
       }
     };
   }, []);
+
+  const isCarryoverGesture = () =>
+    !freshPointerStartedRef.current && Date.now() - openedAtRef.current < 450;
 
   const dismissTip = () => {
     setTipDismissed(true);
@@ -95,17 +110,19 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
     if (disabled) {
       return {
         onClick: (e: React.MouseEvent) => e.preventDefault(),
+        onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
       };
     }
 
     const startPress = () => {
+      freshPointerStartedRef.current = true;
       longPressFiredRef.current = false;
       if (pressTimerRef.current) clearTimeout(pressTimerRef.current);
       pressTimerRef.current = window.setTimeout(() => {
         longPressFiredRef.current = true;
         onClose();
         onLongPress();
-      }, 450);
+      }, 480);
     };
 
     const cancelPress = () => {
@@ -122,12 +139,17 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
       onPointerCancel: cancelPress,
       onContextMenu: (e: React.MouseEvent) => {
         e.preventDefault();
+        e.stopPropagation();
         cancelPress();
+        // Ignore the native contextmenu event carrying over from the long-press that opened this modal
+        if (isCarryoverGesture()) return;
         longPressFiredRef.current = true;
         onClose();
         onLongPress();
       },
-      onClick: () => {
+      onClick: (e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (isCarryoverGesture()) return;
         if (longPressFiredRef.current) {
           longPressFiredRef.current = false;
           return;
@@ -147,15 +169,29 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Actions for ${item.name}`}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onPointerDown={() => {
+        freshPointerStartedRef.current = true;
+      }}
       onClick={(e) => {
+        if (isCarryoverGesture()) return;
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 select-none touch-no-callout"
     >
-      <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#2a2b2f] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
+      <div
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#2a2b2f] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden select-none touch-no-callout"
+      >
         {/* Item title header for clarity */}
-        <div className="px-4 py-2.5 border-b border-slate-100 dark:border-white/10 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-white/[0.03]">
-          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+        <div className="px-4 py-2.5 border-b border-slate-100 dark:border-white/10 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-white/[0.03] select-none touch-no-callout">
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate select-none touch-no-callout">
             {item.name}
           </span>
           <button
@@ -381,6 +417,19 @@ export const MtContextMenuModal: React.FC<MtContextMenuModalProps> = ({
               <Copy className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <span className="truncate">Duplicate Here</span>
             </button>
+            {onStartReorder && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onStartReorder();
+                }}
+                className="px-3 py-2 rounded-xl bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 flex items-center gap-2 font-medium cursor-pointer"
+              >
+                <GripVertical className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <span className="truncate">Reorder Items</span>
+              </button>
+            )}
             {onCompareWithOpposite && !isFolder && (
               <button
                 type="button"

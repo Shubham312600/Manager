@@ -579,6 +579,9 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
                       readOnly={readOnly}
                       onChange={(e) => handleEditorChange(e.target.value)}
                       spellCheck={false}
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      autoComplete="off"
                       style={{ fontSize: `${fontSize}px` }}
                       className={`flex-1 w-full min-h-[420px] p-4 bg-[#0a0819] text-slate-100 font-mono focus:outline-none resize-none leading-6 ${
                         wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
