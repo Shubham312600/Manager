@@ -181,7 +181,8 @@ test('RBAC enforces admin role, ADMIN_PASSCODE verification, token revocation, a
       capabilities: Array<{ format: string; extractSupported: boolean; createSupported: boolean }>;
     };
     assert.ok(capsJson.capabilities.some((c) => c.format === 'GZIP' && c.extractSupported && c.createSupported));
-    assert.ok(capsJson.capabilities.some((c) => c.format.includes('7Z') && !c.extractSupported));
+    assert.ok(capsJson.capabilities.some((c) => c.format === '7Z' && c.extractSupported && c.createSupported));
+    assert.ok(capsJson.capabilities.some((c) => c.format.includes('RAR') && !c.extractSupported));
 
     // 5. Logout revokes the token immediately
     const logoutRes = await fetch(`${srv.baseUrl}/api/auth/logout`, {
@@ -649,12 +650,12 @@ test('v1.5.0 Cloud Storage endpoints enforce auth/RBAC, SSRF validation, honest 
 
   const srv = await startTestServer();
   try {
-    // 1. Health reports v2.2.1
+    // 1. Health reports v2.4.0
     const healthRes = await fetch(`${srv.baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthData = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(healthData.ok, true);
-    assert.equal(healthData.version, '2.2.1');
+    assert.equal(healthData.version, '2.4.0');
 
     // 2. All new Cloud Storage endpoints reject unauthenticated requests (401)
     const unauthChecks: Array<{ method: string; url: string; body?: unknown }> = [

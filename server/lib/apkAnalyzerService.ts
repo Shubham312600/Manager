@@ -45,13 +45,20 @@ async function readZipEntryBounded(entry: JSZip.JSZipObject, maxBytes: number): 
   });
 }
 
-export type PermissionSeverity = 'normal' | 'dangerous' | 'special';
+export type PermissionSeverity =
+  | 'normal'
+  | 'dangerous'
+  | 'signature'
+  | 'special'
+  | 'custom'
+  | 'unknown';
 
 export interface ApkPermissionInfo {
   name: string;
   shortName: string;
   severity: PermissionSeverity;
   description: string;
+  grantStatusNote: string;
 }
 
 export interface ApkComponentInfo {
@@ -73,6 +80,18 @@ export interface ApkDexHeaderInfo {
   fieldIdsCount: number;
   methodIdsCount: number;
   classDefsCount: number;
+  sampleClasses?: string[];
+  sampleStrings?: string[];
+}
+
+export interface ApkElfHeaderInfo {
+  isValidElf: boolean;
+  bits: 'ELF32' | 'ELF64' | 'Unknown';
+  endianness: 'Little-Endian' | 'Big-Endian' | 'Unknown';
+  elfType: string;
+  machine: string;
+  programHeaderCount: number;
+  sectionHeaderCount: number;
 }
 
 export interface ApkNativeLibGroup {
@@ -82,6 +101,7 @@ export interface ApkNativeLibGroup {
     path: string;
     uncompressedSize: number;
     compressedSize: number;
+    elf?: ApkElfHeaderInfo | null;
   }>;
   totalBytes: number;
 }
@@ -143,6 +163,10 @@ export interface ApkAnalysisReport {
   signatureSchemesDetected: {
     v1JarSignature: boolean;
     apkSigningBlockV2V3Present: boolean;
+    certificateParsed: boolean;
+    cryptographicallyVerified: boolean;
+    signerCount: number;
+    signerTrustState: 'unsigned' | 'parsed_unverified_offline';
     verificationNote: string;
   };
   bundleSplits: Array<{ name: string; size: number; type: 'split_apk' | 'obb' | 'metadata' }>;
@@ -165,6 +189,7 @@ export interface ApkComparisonReport {
     dexMethodCount: number;
     abis: string[];
     permissionCount: number;
+    certFingerprints: string[];
   };
   right: {
     fileName: string;
@@ -176,8 +201,10 @@ export interface ApkComparisonReport {
     dexMethodCount: number;
     abis: string[];
     permissionCount: number;
+    certFingerprints: string[];
   };
   samePackage: boolean;
+  signingCertChanged: boolean;
   sizeDeltaBytes: number;
   methodCountDelta: number;
   addedPermissions: string[];
@@ -246,6 +273,19 @@ const NORMAL_PERMISSIONS: Record<string, string> = {
   'android.permission.USE_BIOMETRIC': 'Authenticate using device biometrics',
 };
 
+const SIGNATURE_PERMISSIONS: Record<string, string> = {
+  'android.permission.INSTALL_PACKAGES': 'Signature/privileged permission to install packages without user prompt',
+  'android.permission.DELETE_PACKAGES': 'Signature/privileged permission to remove packages',
+  'android.permission.READ_LOGS': 'Signature/privileged permission to read low-level system log buffers',
+  'android.permission.DUMP': 'Signature/privileged permission to retrieve state dump info from system services',
+  'android.permission.WRITE_SECURE_SETTINGS': 'Signature/privileged permission to modify secure system settings',
+  'android.permission.MOUNT_UNMOUNT_FILESYSTEMS': 'Signature/privileged permission to mount/unmount filesystems',
+  'android.permission.INTERACT_ACROSS_USERS': 'Signature/privileged permission to interact across Android user profiles',
+};
+
+const GRANT_STATUS_STATIC_NOTE =
+  'Manifest declaration only — runtime grant status is unknown unless queried on an installed app via Android PackageManager.';
+
 export function classifyAndroidPermission(permName: string): ApkPermissionInfo {
   const shortName = permName.includes('.') ? permName.slice(permName.lastIndexOf('.') + 1) : permName;
   if (SPECIAL_PERMISSIONS[permName]) {
@@ -254,6 +294,16 @@ export function classifyAndroidPermission(permName: string): ApkPermissionInfo {
       shortName,
       severity: 'special',
       description: SPECIAL_PERMISSIONS[permName],
+      grantStatusNote: GRANT_STATUS_STATIC_NOTE,
+    };
+  }
+  if (SIGNATURE_PERMISSIONS[permName]) {
+    return {
+      name: permName,
+      shortName,
+      severity: 'signature',
+      description: SIGNATURE_PERMISSIONS[permName],
+      grantStatusNote: GRANT_STATUS_STATIC_NOTE,
     };
   }
   if (DANGEROUS_PERMISSIONS[permName]) {
@@ -262,13 +312,33 @@ export function classifyAndroidPermission(permName: string): ApkPermissionInfo {
       shortName,
       severity: 'dangerous',
       description: DANGEROUS_PERMISSIONS[permName],
+      grantStatusNote: GRANT_STATUS_STATIC_NOTE,
+    };
+  }
+  if (NORMAL_PERMISSIONS[permName]) {
+    return {
+      name: permName,
+      shortName,
+      severity: 'normal',
+      description: NORMAL_PERMISSIONS[permName],
+      grantStatusNote: GRANT_STATUS_STATIC_NOTE,
+    };
+  }
+  if (!permName.startsWith('android.permission.')) {
+    return {
+      name: permName,
+      shortName,
+      severity: 'custom',
+      description: 'App-defined or third-party vendor permission (protection level defined by declaring package)',
+      grantStatusNote: GRANT_STATUS_STATIC_NOTE,
     };
   }
   return {
     name: permName,
     shortName,
-    severity: 'normal',
-    description: NORMAL_PERMISSIONS[permName] || 'Declared manifest permission',
+    severity: 'unknown',
+    description: 'Android platform permission not in built-in classification table',
+    grantStatusNote: GRANT_STATUS_STATIC_NOTE,
   };
 }
 
@@ -533,6 +603,77 @@ export function parseBinaryAndroidManifest(buf: Buffer): ParsedAxmlResult {
   return result;
 }
 
+function readUleb128(buf: Buffer, startOffset: number): { value: number; nextOffset: number } {
+  let result = 0;
+  let shift = 0;
+  let pos = startOffset;
+  for (let i = 0; i < 5 && pos < buf.length; i++) {
+    const byte = buf[pos++];
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) break;
+    shift += 7;
+  }
+  return { value: result >>> 0, nextOffset: pos };
+}
+
+function readDexStringAt(buf: Buffer, stringDataOff: number): string | null {
+  if (stringDataOff <= 0 || stringDataOff >= buf.length) return null;
+  const { nextOffset } = readUleb128(buf, stringDataOff);
+  let end = nextOffset;
+  const cap = Math.min(buf.length, nextOffset + 256);
+  while (end < cap && buf[end] !== 0) {
+    end++;
+  }
+  if (end <= nextOffset) return '';
+  return buf.subarray(nextOffset, end).toString('utf8');
+}
+
+export function parseElfHeader(buf: Buffer): ApkElfHeaderInfo | null {
+  if (buf.length < 52) return null;
+  if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    return null;
+  }
+  const eiClass = buf[4];
+  const eiData = buf[5];
+  const is64 = eiClass === 2;
+  const is32 = eiClass === 1;
+  if (!is64 && !is32) return null;
+  if (is64 && buf.length < 64) return null;
+
+  const littleEndian = eiData !== 2;
+  const read16 = (off: number) => (littleEndian ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+
+  const eType = read16(16);
+  const eMachine = read16(18);
+  const phNum = is64 ? read16(56) : read16(44);
+  const shNum = is64 ? read16(60) : read16(48);
+
+  const typeMap: Record<number, string> = {
+    1: 'ET_REL (Relocatable)',
+    2: 'ET_EXEC (Executable)',
+    3: 'ET_DYN (Shared Object)',
+    4: 'ET_CORE (Core)',
+  };
+  const machineMap: Record<number, string> = {
+    3: 'x86 (IA-32)',
+    8: 'MIPS',
+    40: 'ARM (32-bit)',
+    62: 'x86-64 (AMD64)',
+    183: 'AArch64 (ARM64)',
+    243: 'RISC-V',
+  };
+
+  return {
+    isValidElf: true,
+    bits: is64 ? 'ELF64' : 'ELF32',
+    endianness: littleEndian ? 'Little-Endian' : 'Big-Endian',
+    elfType: typeMap[eType] || `0x${eType.toString(16)}`,
+    machine: machineMap[eMachine] || `Machine 0x${eMachine.toString(16)}`,
+    programHeaderCount: phNum,
+    sectionHeaderCount: shNum,
+  };
+}
+
 export function parseDexHeader(entryName: string, buf: Buffer): ApkDexHeaderInfo | null {
   if (buf.length < 112) return null;
   if (buf[0] !== 0x64 || buf[1] !== 0x65 || buf[2] !== 0x78 || buf[3] !== 0x0a) {
@@ -543,11 +684,57 @@ export function parseDexHeader(entryName: string, buf: Buffer): ApkDexHeaderInfo
   const sha1Hex = buf.subarray(12, 32).toString('hex');
   const fileSize = buf.readUInt32LE(32);
   const stringIdsCount = buf.readUInt32LE(56);
+  const stringIdsOff = buf.readUInt32LE(60);
   const typeIdsCount = buf.readUInt32LE(64);
+  const typeIdsOff = buf.readUInt32LE(68);
   const protoIdsCount = buf.readUInt32LE(72);
   const fieldIdsCount = buf.readUInt32LE(80);
   const methodIdsCount = buf.readUInt32LE(88);
   const classDefsCount = buf.readUInt32LE(96);
+  const classDefsOff = buf.readUInt32LE(100);
+
+  // Extract bounded DEX string & class descriptor index samples safely
+  const sampleStrings: string[] = [];
+  const sampleClasses: string[] = [];
+
+  const getStringByIndex = (idx: number): string | null => {
+    if (idx < 0 || idx >= stringIdsCount) return null;
+    const pos = stringIdsOff + idx * 4;
+    if (pos < 0 || pos + 4 > buf.length) return null;
+    const dataOff = buf.readUInt32LE(pos);
+    return readDexStringAt(buf, dataOff);
+  };
+
+  if (stringIdsOff >= 112 && stringIdsOff < buf.length) {
+    const scanMax = Math.min(stringIdsCount, 240);
+    for (let i = 0; i < scanMax && sampleStrings.length < 60; i++) {
+      const s = getStringByIndex(i);
+      if (s && s.length >= 2 && /^[\x20-\x7e]+$/.test(s)) {
+        sampleStrings.push(s);
+      }
+    }
+  }
+
+  if (classDefsOff >= 112 && classDefsOff < buf.length && typeIdsOff >= 112 && typeIdsOff < buf.length) {
+    const classMax = Math.min(classDefsCount, 80);
+    for (let i = 0; i < classMax; i++) {
+      const defPos = classDefsOff + i * 32;
+      if (defPos + 4 > buf.length) break;
+      const classTypeIdx = buf.readUInt32LE(defPos);
+      if (classTypeIdx >= typeIdsCount) continue;
+      const typePos = typeIdsOff + classTypeIdx * 4;
+      if (typePos + 4 > buf.length) continue;
+      const descStringIdx = buf.readUInt32LE(typePos);
+      const desc = getStringByIndex(descStringIdx);
+      if (desc) {
+        const readable =
+          desc.startsWith('L') && desc.endsWith(';')
+            ? desc.slice(1, -1).replace(/\//g, '.')
+            : desc;
+        sampleClasses.push(readable);
+      }
+    }
+  }
 
   return {
     entryName,
@@ -561,6 +748,8 @@ export function parseDexHeader(entryName: string, buf: Buffer): ApkDexHeaderInfo
     fieldIdsCount,
     methodIdsCount,
     classDefsCount,
+    sampleClasses,
+    sampleStrings,
   };
 }
 
@@ -702,12 +891,21 @@ export async function analyzeApkBuffer(
       const parts = entryName.split('/');
       const abi = parts[1] || 'unknown';
       const libName = parts[parts.length - 1] || entryName;
+      let elf: ApkElfHeaderInfo | null = null;
+      try {
+        // Read only up to first 64 bytes (or bounded small buffer) for ELF header inspection
+        const elfSample = await readZipEntryBounded(entry, Math.min(MAX_CERT_BYTES, 1024 * 1024 * 4));
+        elf = parseElfHeader(elfSample);
+      } catch {
+        elf = null;
+      }
       const existing = nativeLibMap.get(abi) || { abi, libraries: [], totalBytes: 0 };
       existing.libraries.push({
         name: libName,
         path: entryName,
         uncompressedSize,
         compressedSize,
+        elf,
       });
       existing.totalBytes += uncompressedSize;
       nativeLibMap.set(abi, existing);
@@ -835,10 +1033,17 @@ export async function analyzeApkBuffer(
     signatureSchemesDetected: {
       v1JarSignature,
       apkSigningBlockV2V3Present,
+      certificateParsed: certificates.length > 0,
+      cryptographicallyVerified: false,
+      signerCount: certificates.length,
+      signerTrustState:
+        certificates.length > 0 || v1JarSignature || apkSigningBlockV2V3Present
+          ? 'parsed_unverified_offline'
+          : 'unsigned',
       verificationNote: apkSigningBlockV2V3Present
-        ? 'APK Signing Block (v2/v3) marker detected. Cryptographic digest verification requires Android PackageManager or apksigner.'
+        ? 'Certificate parsed / APK Signing Block (v2/v3) marker detected. NOT cryptographically verified offline — full verification requires Android PackageManager or apksigner.'
         : v1JarSignature
-        ? 'JAR v1 signature entries present in META-INF/. Cryptographic verification requires jarsigner/apksigner.'
+        ? 'Certificate parsed from JAR v1 META-INF entries. NOT cryptographically verified offline — full verification requires jarsigner/apksigner.'
         : 'No APK signing structure detected in this archive.',
     },
     bundleSplits,
@@ -908,6 +1113,11 @@ export async function compareApkFiles(
   const leftMethods = leftReport.dexFiles.reduce((s, d) => s + d.methodIdsCount, 0);
   const rightMethods = rightReport.dexFiles.reduce((s, d) => s + d.methodIdsCount, 0);
 
+  const leftCertFingerprints = leftReport.certificates.map((c) => c.fingerprint256).sort();
+  const rightCertFingerprints = rightReport.certificates.map((c) => c.fingerprint256).sort();
+  const signingCertChanged =
+    leftCertFingerprints.join('|') !== rightCertFingerprints.join('|');
+
   return {
     left: {
       fileName: leftReport.fileName,
@@ -919,6 +1129,7 @@ export async function compareApkFiles(
       dexMethodCount: leftMethods,
       abis: leftAbis,
       permissionCount: leftReport.permissions.length,
+      certFingerprints: leftCertFingerprints,
     },
     right: {
       fileName: rightReport.fileName,
@@ -930,12 +1141,14 @@ export async function compareApkFiles(
       dexMethodCount: rightMethods,
       abis: rightAbis,
       permissionCount: rightReport.permissions.length,
+      certFingerprints: rightCertFingerprints,
     },
     samePackage: Boolean(
       leftReport.packageName &&
         rightReport.packageName &&
         leftReport.packageName === rightReport.packageName
     ),
+    signingCertChanged,
     sizeDeltaBytes: rightReport.fileSize - leftReport.fileSize,
     methodCountDelta: rightMethods - leftMethods,
     addedPermissions,

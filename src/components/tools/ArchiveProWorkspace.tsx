@@ -134,7 +134,7 @@ export function ArchiveProWorkspace({
           <WorkspaceFilePicker
             mode="multi_file"
             selectedPaths={extractArchives}
-            extensionsFilter={['.zip', '.tar', '.gz', '.tgz']}
+            extensionsFilter={['.zip', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.tbz2', '.xz', '.txz']}
             label={`Pick Archives (${extractArchives.length} selected)`}
             onSelect={setExtractArchives}
           />
@@ -194,7 +194,7 @@ export function ArchiveProWorkspace({
           <WorkspaceFilePicker
             mode="file"
             value={integrityPath}
-            extensionsFilter={['.zip', '.tar', '.gz', '.tgz', '.apk']}
+            extensionsFilter={['.zip', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.tbz2', '.xz', '.txz', '.apk']}
             label="Select Archive to Verify"
             onSelect={async (p) => {
               if (!p[0]) return;
@@ -313,8 +313,8 @@ export function ArchiveProWorkspace({
       {tab === 'compare' && (
         <div className="space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <WorkspaceFilePicker mode="file" value={cmpLeft} extensionsFilter={['.zip', '.tar', '.gz', '.tgz', '.apk']} label="Left Archive" onSelect={(p) => setCmpLeft(p[0] || '')} />
-            <WorkspaceFilePicker mode="file" value={cmpRight} extensionsFilter={['.zip', '.tar', '.gz', '.tgz', '.apk']} label="Right Archive" onSelect={(p) => setCmpRight(p[0] || '')} />
+            <WorkspaceFilePicker mode="file" value={cmpLeft} extensionsFilter={['.zip', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.tbz2', '.xz', '.txz', '.apk']} label="Left Archive" onSelect={(p) => setCmpLeft(p[0] || '')} />
+            <WorkspaceFilePicker mode="file" value={cmpRight} extensionsFilter={['.zip', '.7z', '.tar', '.gz', '.tgz', '.bz2', '.tbz2', '.xz', '.txz', '.apk']} label="Right Archive" onSelect={(p) => setCmpRight(p[0] || '')} />
           </div>
           <button
             type="button"

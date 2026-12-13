@@ -33,6 +33,7 @@ import {
   toggleToolFavoriteInPrefs,
   TOOL_CATEGORIES,
   TOOL_REGISTRY,
+  type ToolAvailabilityState,
   type ToolDefinition,
 } from '../lib/toolsRegistry';
 import { isNativeAndroid } from '../lib/capacitorNative';
@@ -46,6 +47,7 @@ import { NetworkToolsWorkspace } from './tools/NetworkToolsWorkspace';
 import { SecurityToolsWorkspace } from './tools/SecurityToolsWorkspace';
 import { CodeToolsWorkspace } from './tools/CodeToolsWorkspace';
 import { StorageToolsWorkspace } from './tools/StorageToolsWorkspace';
+import { PdfStudioWorkspace } from './tools/PdfStudioWorkspace';
 
 interface ToolsHubViewProps {
   overview: OverviewResponse | null;
@@ -88,6 +90,7 @@ export function ToolsHubView({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<ToolCategoryId | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | ToolAvailabilityState>('all');
   const [onlyAvailable, setOnlyAvailable] = useState(false);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [expandedCategory, setExpandedCategory] = useState<ToolCategoryId | null>(null);
@@ -121,12 +124,13 @@ export function ToolsHubView({
       searchAndFilterTools({
         query: searchQuery,
         category: selectedCategoryFilter,
+        statusFilter,
         onlyAvailable,
         onlyFavorites,
         prefs: toolboxPrefs,
         env: runtimeEnv,
       }),
-    [searchQuery, selectedCategoryFilter, onlyAvailable, onlyFavorites, toolboxPrefs, runtimeEnv]
+    [searchQuery, selectedCategoryFilter, statusFilter, onlyAvailable, onlyFavorites, toolboxPrefs, runtimeEnv]
   );
 
   const groupedByCategory = useMemo(
@@ -137,6 +141,7 @@ export function ToolsHubView({
   const isFiltering =
     searchQuery.trim().length > 0 ||
     selectedCategoryFilter !== 'all' ||
+    statusFilter !== 'all' ||
     onlyAvailable ||
     onlyFavorites;
 
@@ -259,9 +264,18 @@ export function ToolsHubView({
               'folder_size',
               'content_search',
               'batch_organizer',
+              'file_version_history',
             ].includes(workspaceId) && (
               <FileToolsWorkspace
                 workspaceId={workspaceId}
+                onNotify={notify}
+                onStorageChanged={refreshStorage}
+              />
+            )}
+
+            {workspaceId === 'pdf_studio' && (
+              <PdfStudioWorkspace
+                initialTab={initialTab}
                 onNotify={notify}
                 onStorageChanged={refreshStorage}
               />
@@ -367,10 +381,16 @@ export function ToolsHubView({
             className={`pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded-md text-[9px] font-bold ${
               availability.state === 'android_only'
                 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
-                : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                : availability.state === 'limited_support'
+                  ? 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
+                  : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
             }`}
           >
-            {availability.state === 'android_only' ? 'APK' : 'Setup'}
+            {availability.state === 'android_only'
+              ? 'APK'
+              : availability.state === 'limited_support'
+                ? 'Limited'
+                : 'Setup'}
           </span>
         )}
       </div>
@@ -514,7 +534,11 @@ export function ToolsHubView({
                 onClick={() => setFilterOpen((f) => !f)}
                 aria-label="Toggle search filters"
                 className={`p-1.5 rounded-xl transition-colors ${
-                  filterOpen || onlyAvailable || onlyFavorites || selectedCategoryFilter !== 'all'
+                  filterOpen ||
+                  onlyAvailable ||
+                  onlyFavorites ||
+                  selectedCategoryFilter !== 'all' ||
+                  statusFilter !== 'all'
                     ? 'bg-blue-600 text-white'
                     : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
@@ -546,6 +570,7 @@ export function ToolsHubView({
                 <select
                   value={selectedCategoryFilter}
                   onChange={(e) => setSelectedCategoryFilter(e.target.value as ToolCategoryId | 'all')}
+                  aria-label="Filter by category"
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium"
                 >
                   <option value="all">All Categories</option>
@@ -555,12 +580,25 @@ export function ToolsHubView({
                     </option>
                   ))}
                 </select>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as 'all' | ToolAvailabilityState)}
+                  aria-label="Filter by availability status"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="available">Fully Ready</option>
+                  <option value="limited_support">Limited Support</option>
+                  <option value="android_only">Android APK Only</option>
+                  <option value="requires_configuration">Requires Setup</option>
+                </select>
                 {isFiltering && (
                   <button
                     type="button"
                     onClick={() => {
                       setSearchQuery('');
                       setSelectedCategoryFilter('all');
+                      setStatusFilter('all');
                       setOnlyAvailable(false);
                       setOnlyFavorites(false);
                     }}
@@ -634,6 +672,7 @@ export function ToolsHubView({
               onClick={() => {
                 setSearchQuery('');
                 setSelectedCategoryFilter('all');
+                setStatusFilter('all');
                 setOnlyAvailable(false);
                 setOnlyFavorites(false);
               }}

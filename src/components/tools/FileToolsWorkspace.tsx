@@ -4,9 +4,11 @@ import {
   ArrowRight,
   CheckCircle2,
   Copy,
+  History,
   Loader2,
   RotateCcw,
   Search,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import {
@@ -85,6 +87,25 @@ export function FileToolsWorkspace({
   const [orgFolder, setOrgFolder] = useState('');
   const [orgMode, setOrgMode] = useState<'by_category' | 'by_extension' | 'by_year_month'>('by_category');
   const [orgPlan, setOrgPlan] = useState<Awaited<ReturnType<typeof api.toolsOrganizeFolder>> | null>(null);
+
+  // File Version History (local app-managed files)
+  const [verTargetPath, setVerTargetPath] = useState('');
+  const [verNote, setVerNote] = useState('');
+  const [verData, setVerData] = useState<Awaited<ReturnType<typeof api.versionsList>> | null>(null);
+
+  useEffect(() => {
+    if (workspaceId !== 'file_version_history') return;
+    let cancelled = false;
+    void api
+      .versionsList(verTargetPath || undefined)
+      .then((res) => {
+        if (!cancelled) setVerData(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, verTargetPath]);
 
   useEffect(() => {
     let cancelled = false;
@@ -395,6 +416,14 @@ export function FileToolsWorkspace({
                 {(['md5', 'sha1', 'sha256', 'sha512'] as const).map((alg) => (
                   <div key={alg} className="flex items-center gap-2 text-[11px] font-mono">
                     <span className="w-16 uppercase font-bold text-slate-500 shrink-0">{alg}</span>
+                    {(alg === 'md5' || alg === 'sha1') && (
+                      <span
+                        title="Cryptographically broken for collision resistance; use SHA-256 or SHA-512 for security verification."
+                        className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-sans text-[9px] font-bold shrink-0"
+                      >
+                        Legacy
+                      </span>
+                    )}
                     <span className="truncate flex-1 text-slate-800 dark:text-slate-200 select-all">
                       {r.hashes[alg]}
                     </span>
@@ -412,6 +441,9 @@ export function FileToolsWorkspace({
                     </button>
                   </div>
                 ))}
+                <p className="text-[10px] text-slate-500 font-sans pt-1">
+                  Note: MD5 and SHA-1 are provided for legacy compatibility only and are unsuitable for modern cryptographic security verification. Prefer SHA-256 or SHA-512.
+                </p>
               </div>
             </div>
           );
@@ -962,6 +994,172 @@ export function FileToolsWorkspace({
             </div>
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (workspaceId === 'file_version_history') {
+    const refreshVersions = async (filterPath?: string) => {
+      try {
+        const res = await api.versionsList(filterPath || undefined);
+        setVerData(res);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Unable to load file versions', 'error');
+      }
+    };
+
+    return (
+      <div className="space-y-4 text-xs">
+        <div className="rounded-2xl border border-blue-200 dark:border-blue-800/60 bg-blue-50/40 dark:bg-blue-950/20 p-3.5 text-slate-700 dark:text-slate-200">
+          <div className="font-bold flex items-center gap-1.5 text-blue-800 dark:text-sky-300">
+            <History className="w-4 h-4" /> Local App-Managed File Version History
+          </div>
+          <p className="mt-1 text-[11px]">
+            {verData?.scopeNote ||
+              'Create point-in-time snapshots of local files (up to 15 per file, 25 MB/file cap). Restoring automatically snapshots the current file first so no work is lost. Remote cloud providers manage their own revisions.'}
+          </p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3">
+          <WorkspaceFilePicker
+            mode="file"
+            value={verTargetPath}
+            label="Pick Local File to Snapshot or Filter History"
+            onSelect={(p) => setVerTargetPath(p[0] || '')}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={verNote}
+              onChange={(e) => setVerNote(e.target.value)}
+              placeholder="Optional snapshot note (e.g. Before refactor)"
+              className="flex-1 min-w-[200px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2"
+            />
+            <button
+              type="button"
+              disabled={!verTargetPath || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await api.versionsSnapshot(verTargetPath, verNote || 'Manual snapshot');
+                  setVerNote('');
+                  onNotify(
+                    res.deduplicated
+                      ? 'Latest snapshot already matches current file SHA-256.'
+                      : `Created version snapshot for ${res.version.fileName}`,
+                    'success'
+                  );
+                  await refreshVersions(verTargetPath);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Snapshot failed', 'error');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold disabled:opacity-40"
+            >
+              Create Snapshot
+            </button>
+            {verTargetPath && (
+              <button
+                type="button"
+                onClick={() => setVerTargetPath('')}
+                className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold"
+              >
+                Show All Files
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between font-bold">
+            <span>
+              Saved Snapshots ({verData?.versions.length || 0})
+            </span>
+            <span className="text-[11px] font-normal text-slate-500">
+              Total footprint: {formatBytes(verData?.totalBytes || 0)}
+            </span>
+          </div>
+          <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
+            {!verData || verData.versions.length === 0 ? (
+              <div className="p-5 text-center text-slate-500">
+                No file snapshots saved yet. Pick a local file above and click Create Snapshot.
+              </div>
+            ) : (
+              verData.versions.map((v) => (
+                <div key={v.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="font-mono font-bold truncate">{v.relPath}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {formatDateTime(v.createdAt)} · {formatBytes(v.size)} · {v.note} · SHA-256: {v.sha256.slice(0, 12)}…
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await api.versionsRestore(v.id, false);
+                          onNotify(`Restored "${res.restoredPath}" (previous copy snapshotted)`, 'success');
+                          onStorageChanged();
+                          await refreshVersions(verTargetPath);
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : 'Restore failed', 'error');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-blue-600 text-white font-semibold disabled:opacity-40"
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const res = await api.versionsRestore(v.id, true);
+                          onNotify(`Restored as copy -> ${res.restoredPath}`, 'success');
+                          onStorageChanged();
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : 'Restore copy failed', 'error');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold disabled:opacity-40"
+                    >
+                      Restore Copy
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await api.versionsDelete(v.id);
+                          onNotify('Deleted version snapshot', 'info');
+                          await refreshVersions(verTargetPath);
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : 'Delete failed', 'error');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="p-1.5 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40"
+                      title="Delete snapshot"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
       </div>
     );
   }

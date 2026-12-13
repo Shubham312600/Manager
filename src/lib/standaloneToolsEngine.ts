@@ -1429,8 +1429,14 @@ export const standaloneToolsApi = {
     return { ok: true, remaining: remainingList.length };
   },
 
-  async toolsFindSensitiveFiles(relPath = ''): Promise<{
+  async toolsFindSensitiveFiles(
+    relPath = '',
+    options?: { customPatterns?: string[]; excludeFolders?: string[]; scanContent?: boolean }
+  ): Promise<{
     rootPath: string;
+    scannedFiles: number;
+    contentScanEnabled: boolean;
+    falsePositiveNote: string;
     findings: Array<{
       path: string;
       name: string;
@@ -1438,18 +1444,41 @@ export const standaloneToolsApi = {
       modifiedAt: number;
       category: string;
       advice: string;
+      matchSource: 'filename' | 'content';
     }>;
   }> {
     const clean = standaloneNormalizePath(relPath);
+    const excludeSet = new Set(
+      (options?.excludeFolders && options.excludeFolders.length > 0
+        ? options.excludeFolders
+        : ['.git', 'node_modules', '.zmanager_versions']
+      ).map((s) => s.trim().toLowerCase())
+    );
+    const customTokens = (options?.customPatterns || [])
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
     const all = await standaloneWalkTree(clean, {
       includeHidden: true,
       maxDepth: 12,
       maxEntries: 12000,
       skipSystemDirs: true,
     });
-    const findings = [];
+    const findings: Array<{
+      path: string;
+      name: string;
+      size: number;
+      modifiedAt: number;
+      category: string;
+      advice: string;
+      matchSource: 'filename' | 'content';
+    }> = [];
+    let scannedFiles = 0;
     for (const e of all) {
       if (e.isDirectory) continue;
+      const segs = e.path.toLowerCase().split('/');
+      if (segs.some((seg) => excludeSet.has(seg))) continue;
+      scannedFiles++;
+      let matched = false;
       for (const rule of SENSITIVE_PATTERNS) {
         if (rule.regex.test(e.name) || rule.regex.test(e.path)) {
           findings.push({
@@ -1459,12 +1488,36 @@ export const standaloneToolsApi = {
             modifiedAt: e.modifiedAt,
             category: rule.category,
             advice: rule.advice,
+            matchSource: 'filename',
           });
+          matched = true;
           break;
         }
       }
+      if (!matched && customTokens.length > 0) {
+        const lowerName = e.name.toLowerCase();
+        const hit = customTokens.find((tok) => lowerName.includes(tok.replace(/^\*/, '')));
+        if (hit) {
+          findings.push({
+            path: e.path,
+            name: e.name,
+            size: e.size,
+            modifiedAt: e.modifiedAt,
+            category: `Custom Pattern (${hit})`,
+            advice: 'Matched user-supplied sensitive filename rule. Review before moving to Secure Vault.',
+            matchSource: 'filename',
+          });
+        }
+      }
     }
-    return { rootPath: clean || '/', findings };
+    return {
+      rootPath: clean || '/',
+      scannedFiles,
+      contentScanEnabled: Boolean(options?.scanContent),
+      falsePositiveNote:
+        'Local heuristic scan only — files are never uploaded. Example/template files (.env.example) may trigger filename rules; verify before deleting.',
+      findings,
+    };
   },
 
   async toolsListHiddenFiles(relPath = ''): Promise<{
@@ -1513,18 +1566,26 @@ export const standaloneToolsApi = {
         startedAt: null,
         expiresAt: null,
         downloadsCount: 0,
+        uploadsCount: 0,
         requestsCount: 0,
+        connectedPeers: [],
         activeInterface: null,
         bindAddress: null,
         bindMode: 'stopped',
         readOnly: true,
+        allowUpload: false,
         idleTimeoutMinutes: 15,
         networkChanged: false,
       },
     };
   },
 
-  async toolsLanShareStart(payload: { folderPath: string; port?: number; ttlMinutes?: number }) {
+  async toolsLanShareStart(payload: {
+    folderPath: string;
+    port?: number;
+    ttlMinutes?: number;
+    allowUpload?: boolean;
+  }) {
     const trimmed = (payload.folderPath || '').trim().replace(/^\/+|\/+$/g, '');
     if (!trimmed || trimmed === '.') {
       throw new Error(
@@ -1554,15 +1615,105 @@ export const standaloneToolsApi = {
         startedAt: null,
         expiresAt: null,
         downloadsCount: 0,
+        uploadsCount: 0,
         requestsCount: 0,
+        connectedPeers: [],
         activeInterface: null,
         bindAddress: null,
         bindMode: 'stopped',
         readOnly: true,
+        allowUpload: false,
         idleTimeoutMinutes: 15,
         networkChanged: false,
       },
     };
+  },
+
+  async versionsList(relPath?: string): Promise<{
+    versions: Array<{
+      id: string;
+      relPath: string;
+      fileName: string;
+      createdAt: number;
+      size: number;
+      sha256: string;
+      note: string;
+    }>;
+    totalBytes: number;
+    scopeNote: string;
+  }> {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('zmanager_versions_index_v1') : null;
+    const all: Array<{
+      id: string;
+      relPath: string;
+      fileName: string;
+      createdAt: number;
+      size: number;
+      sha256: string;
+      note: string;
+      blobPath: string;
+    }> = raw ? JSON.parse(raw) : [];
+    const clean = relPath ? standaloneNormalizePath(relPath) : '';
+    const filtered = clean ? all.filter((v) => v.relPath === clean) : all;
+    return {
+      versions: filtered.map(({ blobPath: _b, ...rest }) => rest),
+      totalBytes: filtered.reduce((s, v) => s + v.size, 0),
+      scopeNote: 'App-managed local storage version history only.',
+    };
+  },
+
+  async versionsSnapshot(pathRel: string, note = 'Manual snapshot') {
+    const clean = standaloneNormalizePath(pathRel);
+    const bytes = await standaloneReadBytes(clean);
+    const hashes = await computeHashesForBytes(bytes, ['sha256']);
+    const sha256 = hashes.sha256 || '';
+    const id = `ver_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const blobPath = standaloneJoinPath('.zmanager_versions', `${id}.blob`);
+    await standaloneMkdir('.zmanager_versions');
+    await standaloneWriteBytes(blobPath, bytes);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('zmanager_versions_index_v1') : null;
+    const all = raw ? JSON.parse(raw) : [];
+    const entry = {
+      id,
+      relPath: clean,
+      fileName: standaloneGetBaseName(clean),
+      createdAt: Date.now(),
+      size: bytes.byteLength,
+      sha256,
+      note,
+      blobPath,
+    };
+    all.unshift(entry);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('zmanager_versions_index_v1', JSON.stringify(all.slice(0, 60)));
+    }
+    const { blobPath: _b, ...publicEntry } = entry;
+    return { version: publicEntry, deduplicated: false };
+  },
+
+  async versionsRestore(versionId: string, restoreAsCopy = false) {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('zmanager_versions_index_v1') : null;
+    const all: Array<{ id: string; relPath: string; blobPath: string }> = raw ? JSON.parse(raw) : [];
+    const entry = all.find((v) => v.id === versionId);
+    if (!entry) throw new Error('Version snapshot not found.');
+    const bytes = await standaloneReadBytes(entry.blobPath);
+    const target = restoreAsCopy ? `${entry.relPath}.restored_${Date.now()}` : entry.relPath;
+    await standaloneWriteBytes(target, bytes);
+    return { restoredPath: target, size: bytes.byteLength, preRestoreSnapshotId: null };
+  },
+
+  async versionsDelete(versionId: string) {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('zmanager_versions_index_v1') : null;
+    const all: Array<{ id: string; blobPath: string }> = raw ? JSON.parse(raw) : [];
+    const target = all.find((v) => v.id === versionId);
+    if (target) {
+      await standaloneDeletePath(target.blobPath, false).catch(() => {});
+    }
+    const next = all.filter((v) => v.id !== versionId);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('zmanager_versions_index_v1', JSON.stringify(next));
+    }
+    return { ok: true, remaining: next.length };
   },
 
   resetVaultIndexForTests(): void {

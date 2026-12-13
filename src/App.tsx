@@ -42,9 +42,8 @@ import {
   isNativeAppAvailable,
   onNativeResume,
   onNativeSafTreeGranted,
+  onNativeStorageVolumesChanged,
   registerAndroidBackButton,
-  releaseNativeSafTree,
-  requestNativeSafTree,
   syncNativeStatusBar,
   type NativeSafTree,
 } from './lib/capacitorNative';
@@ -88,9 +87,9 @@ import {
   RecentFilesView,
   RecycleBinView,
   StorageAnalyzerView,
-  TransfersHistoryView,
-  UnavailableRemovableStorageView,
 } from './components/AdvancedToolsViews';
+import { OperationsCenterView } from './components/OperationsCenterView';
+import { RemovableStorageView } from './components/RemovableStorageView';
 import { OpenWithModal } from './components/OpenWithModal';
 import { PropertiesModal } from './components/PropertiesModal';
 import { CloudStorageView } from './components/CloudStorageView';
@@ -335,9 +334,20 @@ export const App: React.FC = () => {
       notify('Folder access granted via Android Storage Access Framework', 'success');
       void refreshOverview();
     });
+    const offVolumes = onNativeStorageVolumesChanged((action) => {
+      invalidateNativeStorageCache();
+      void storagePermissionManager.refresh('volume_disconnect').then((snap) => {
+        setSafTrees(snap.safTrees);
+      });
+      if (action.includes('REMOVED') || action.includes('UNMOUNTED') || action.includes('EJECT')) {
+        notify('Removable storage disconnected. Active SAF handles refreshed safely.', 'info');
+      }
+      void refreshOverview();
+    });
     return () => {
       offResume();
       offSaf();
+      offVolumes();
     };
   }, [notify, refreshOverview]);
 
@@ -1112,28 +1122,17 @@ export const App: React.FC = () => {
                 />
               </div>
             ) : (
-              <UnavailableRemovableStorageView
+              <RemovableStorageView
+                kind="sdcard"
                 title="SD Card"
                 reason={
                   sdcardLoc?.availabilityReason ||
                   'No removable SD card is mounted in this runtime.'
                 }
-                onBrowseInternal={() => navigateTo('internal', '')}
-                onRequestSafAccess={
-                  isNativeAndroid()
-                    ? () => {
-                        if (!requestNativeSafTree()) {
-                          notify('Unable to launch Android folder picker.', 'error');
-                        }
-                      }
-                    : undefined
-                }
                 safTrees={safTrees}
-                onReleaseSafTree={(uri) => {
-                  releaseNativeSafTree(uri);
-                  setSafTrees(getNativeSafTrees());
-                  notify('Revoked SAF folder permission', 'info');
-                }}
+                onRefreshSafTrees={() => setSafTrees(getNativeSafTrees())}
+                onBrowseInternal={() => navigateTo('internal', '')}
+                onNotify={notify}
               />
             ))}
 
@@ -1161,28 +1160,17 @@ export const App: React.FC = () => {
                 />
               </div>
             ) : (
-              <UnavailableRemovableStorageView
+              <RemovableStorageView
+                kind="usb"
                 title="USB OTG"
                 reason={
                   usbLoc?.availabilityReason ||
                   'No USB OTG mass-storage drive is connected to this runtime.'
                 }
-                onBrowseInternal={() => navigateTo('internal', '')}
-                onRequestSafAccess={
-                  isNativeAndroid()
-                    ? () => {
-                        if (!requestNativeSafTree()) {
-                          notify('Unable to launch Android folder picker.', 'error');
-                        }
-                      }
-                    : undefined
-                }
                 safTrees={safTrees}
-                onReleaseSafTree={(uri) => {
-                  releaseNativeSafTree(uri);
-                  setSafTrees(getNativeSafTrees());
-                  notify('Revoked SAF folder permission', 'info');
-                }}
+                onRefreshSafTrees={() => setSafTrees(getNativeSafTrees())}
+                onBrowseInternal={() => navigateTo('internal', '')}
+                onNotify={notify}
               />
             ))}
 
@@ -1265,7 +1253,15 @@ export const App: React.FC = () => {
             />
           )}
 
-          {section === 'transfers' && <TransfersHistoryView />}
+          {section === 'transfers' && (
+            <OperationsCenterView
+              onNotify={notify}
+              onStorageChanged={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
+            />
+          )}
 
           {section === 'recycle_bin' && (
             <RecycleBinView onNotify={notify} onChanged={refreshOverview} />
@@ -1286,6 +1282,11 @@ export const App: React.FC = () => {
           {section === 'storage_analyzer' && (
             <StorageAnalyzerView
               onNavigateFolder={(folderPath) => navigateTo('internal', folderPath)}
+              onNotify={notify}
+              onChanged={() => {
+                setBrowserRefreshTick((t) => t + 1);
+                void refreshOverview();
+              }}
             />
           )}
 

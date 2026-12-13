@@ -2,8 +2,11 @@ package com.nexus.filemanager;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.UriPermission;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -68,6 +71,8 @@ public class MainActivity extends BridgeActivity {
 
     private final LanShareServer lanShareServer = new LanShareServer();
     private SecureCredentialStore secureCredentialStore;
+    private SafStorageManager safStorageManager;
+    private BroadcastReceiver mediaVolumeReceiver;
     private final AtomicBoolean navigationOriginTrusted = new AtomicBoolean(false);
     private ActivityResultLauncher<Intent> safTreeLauncher;
     private ActivityResultLauncher<String[]> mediaPermissionLauncher;
@@ -76,6 +81,26 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         secureCredentialStore = new SecureCredentialStore(getApplicationContext());
+        safStorageManager = new SafStorageManager(getApplicationContext());
+
+        // Monitor removable SD card & USB OTG mount/unmount/removal events to refresh roots cleanly
+        mediaVolumeReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent != null ? intent.getAction() : "";
+                dispatchWebEvent("nexus-storage-volumes-changed", action != null ? action : "");
+            }
+        };
+        try {
+            IntentFilter mediaFilter = new IntentFilter();
+            mediaFilter.addAction(Intent.ACTION_MEDIA_MOUNTED);
+            mediaFilter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+            mediaFilter.addAction(Intent.ACTION_MEDIA_REMOVED);
+            mediaFilter.addAction(Intent.ACTION_MEDIA_BAD_REMOVAL);
+            mediaFilter.addAction(Intent.ACTION_MEDIA_EJECT);
+            mediaFilter.addDataScheme("file");
+            ContextCompat.registerReceiver(this, mediaVolumeReceiver, mediaFilter, ContextCompat.RECEIVER_EXPORTED);
+        } catch (Exception ignored) {}
 
         // Register Storage Access Framework (SAF) directory tree picker launcher
         safTreeLauncher = registerForActivityResult(
@@ -210,6 +235,12 @@ public class MainActivity extends BridgeActivity {
         // Explicit lifecycle guarantee: LAN HTTP share server stops with Activity destruction
         // so no invisible background HTTP server ever remains active.
         lanShareServer.stop();
+        if (mediaVolumeReceiver != null) {
+            try {
+                unregisterReceiver(mediaVolumeReceiver);
+            } catch (Exception ignored) {}
+            mediaVolumeReceiver = null;
+        }
         super.onDestroy();
     }
 
@@ -741,6 +772,14 @@ public class MainActivity extends BridgeActivity {
             return secureCredentialStore.clearAllCredentials().toString();
         }
 
+        @JavascriptInterface
+        public String getVaultDeviceSecurityStatus() {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return BiometricVaultManager.getDeviceSecurityStatus(getApplicationContext()).toString();
+        }
+
         /* ==================== Real Android App Associations ==================== */
 
         @JavascriptInterface
@@ -1225,6 +1264,146 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 return errorJson("SAF_DELETE_FAILED", "Failed to delete SAF item.");
             }
+        }
+
+        @JavascriptInterface
+        public String getStorageVolumeDetails() {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager.getStorageVolumeDetails().toString();
+        }
+
+        @JavascriptInterface
+        public String getSafMetadata(String treeUriStr, String documentId) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager.getSafMetadata(treeUriStr, documentId).toString();
+        }
+
+        @JavascriptInterface
+        public String listSafDirectoryPaged(String treeUriStr, String parentDocumentId, int limit, int offset) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager.listSafDirectoryPaged(treeUriStr, parentDocumentId, limit, offset).toString();
+        }
+
+        @JavascriptInterface
+        public String readSafFileChunk(String treeUriStr, String documentId, long offsetBytes, int maxBytes) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager.readSafFileChunk(treeUriStr, documentId, offsetBytes, maxBytes).toString();
+        }
+
+        @JavascriptInterface
+        public String writeSafFileChunk(
+            String treeUriStr,
+            String parentDocumentId,
+            String fileName,
+            String mimeType,
+            String base64Chunk,
+            boolean append,
+            String existingDocumentId
+        ) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager
+                .writeSafFileChunk(treeUriStr, parentDocumentId, fileName, mimeType, base64Chunk, append, existingDocumentId)
+                .toString();
+        }
+
+        @JavascriptInterface
+        public String copySafToInternal(
+            String transferId,
+            String srcTreeUriStr,
+            String srcDocumentId,
+            String destLocalPath,
+            boolean verifyChecksum
+        ) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            try {
+                File destFile = resolveApprovedLocalFile(destLocalPath);
+                if (destFile == null) {
+                    return errorJson("PERMISSION_DENIED", "Destination local path is outside approved storage roots.");
+                }
+                return safStorageManager
+                    .copySafToInternal(transferId, srcTreeUriStr, srcDocumentId, destFile, verifyChecksum)
+                    .toString();
+            } catch (Exception e) {
+                return errorJson("COPY_FAILED", "Failed to copy SAF item to internal storage.");
+            }
+        }
+
+        @JavascriptInterface
+        public String copyInternalToSaf(
+            String transferId,
+            String sourceLocalPath,
+            String destTreeUriStr,
+            String destParentDocId,
+            String destFileName,
+            String mimeType,
+            boolean verifyChecksum
+        ) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            try {
+                File srcFile = resolveApprovedLocalFile(sourceLocalPath);
+                if (srcFile == null || !srcFile.exists() || !srcFile.isFile()) {
+                    return errorJson("NOT_FOUND", "Source local file is missing or outside approved storage roots.");
+                }
+                return safStorageManager
+                    .copyInternalToSaf(transferId, srcFile, destTreeUriStr, destParentDocId, destFileName, mimeType, verifyChecksum)
+                    .toString();
+            } catch (Exception e) {
+                return errorJson("COPY_FAILED", "Failed to copy local file to SAF storage.");
+            }
+        }
+
+        @JavascriptInterface
+        public String copyBetweenSaf(
+            String transferId,
+            String srcTreeUriStr,
+            String srcDocumentId,
+            String dstTreeUriStr,
+            String dstParentDocId,
+            String dstFileName,
+            boolean verifyChecksum
+        ) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager
+                .copyBetweenSaf(transferId, srcTreeUriStr, srcDocumentId, dstTreeUriStr, dstParentDocId, dstFileName, verifyChecksum)
+                .toString();
+        }
+
+        @JavascriptInterface
+        public String moveSafItem(
+            String transferId,
+            String srcTreeUriStr,
+            String srcParentDocId,
+            String srcDocumentId,
+            String dstTreeUriStr,
+            String dstParentDocId,
+            String dstFileName,
+            boolean verifyChecksum
+        ) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return safStorageManager
+                .moveSafItem(
+                    transferId,
+                    srcTreeUriStr,
+                    srcParentDocId,
+                    srcDocumentId,
+                    dstTreeUriStr,
+                    dstParentDocId,
+                    dstFileName,
+                    verifyChecksum
+                )
+                .toString();
+        }
+
+        @JavascriptInterface
+        public String cancelSafTransfer(String transferId) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            safStorageManager.cancelTransfer(transferId);
+            JSONObject res = new JSONObject();
+            try {
+                res.put("ok", true);
+                res.put("cancelled", true);
+            } catch (Exception ignored) {}
+            return res.toString();
         }
 
         /* ==================== Root Availability (Non-Prompting) ==================== */

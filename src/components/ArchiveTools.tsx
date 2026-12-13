@@ -36,20 +36,26 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
     sourcePaths.length === 1
       ? sourcePaths[0].split('/').pop()?.replace(/\.[^.]+$/, '') || 'Archive'
       : 'Archive';
-  const canUseSingleFileGzip = sourcePaths.length === 1;
-  const [format, setFormat] = useState<'zip' | 'tar' | 'tar.gz' | 'gz'>('zip');
+  const canUseSingleFile = sourcePaths.length === 1;
+  type CreateFmt = 'zip' | '7z' | 'tar' | 'tar.gz' | 'tar.bz2' | 'tar.xz' | 'gz' | 'bz2' | 'xz';
+  const [format, setFormat] = useState<CreateFmt>('zip');
   const [name, setName] = useState(`${defaultStem}.zip`);
   const [targetDir, setTargetDir] = useState(destDir);
+  const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const handleFormatChange = (nextFmt: 'zip' | 'tar' | 'tar.gz' | 'gz') => {
+  const handleFormatChange = (nextFmt: CreateFmt) => {
     setFormat(nextFmt);
-    if (nextFmt === 'gz' && sourcePaths.length === 1) {
+    if ((nextFmt === 'gz' || nextFmt === 'bz2' || nextFmt === 'xz') && sourcePaths.length === 1) {
       const originalFileName = sourcePaths[0].split('/').pop() || defaultStem;
-      setName(originalFileName.endsWith('.gz') ? originalFileName : `${originalFileName}.gz`);
+      setName(
+        originalFileName.endsWith(`.${nextFmt}`)
+          ? originalFileName
+          : `${originalFileName}.${nextFmt}`
+      );
       return;
     }
-    const stripped = name.replace(/\.(zip|tar\.gz|tgz|tar|gz)$/i, '');
+    const stripped = name.replace(/\.(zip|7z|tar\.gz|tar\.bz2|tar\.xz|tgz|tbz2|txz|tar|gz|bz2|xz)$/i, '');
     setName(`${stripped}.${nextFmt}`);
   };
 
@@ -65,6 +71,7 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
         destDir: targetDir,
         archiveName: name.trim(),
         format,
+        password: format === '7z' && password ? password : undefined,
       });
       onNotify(
         `Created ${res.path} (${res.entryCount} entries · ${formatBytes(res.sizeBytes)})`,
@@ -124,29 +131,54 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
           <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
             Archive Format
           </span>
-          <div className={`grid gap-2 ${canUseSingleFileGzip ? 'grid-cols-4' : 'grid-cols-3'}`}>
-            {(['zip', 'tar', 'tar.gz', ...(canUseSingleFileGzip ? (['gz'] as const) : [])] as const).map(
-              (fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => handleFormatChange(fmt)}
-                  className={`py-2 px-3 rounded-xl border text-xs font-semibold uppercase transition-colors ${
-                    format === fmt
-                      ? 'border-blue-600 bg-blue-600/10 text-blue-600 dark:text-blue-400'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                  }`}
-                >
-                  {fmt}
-                </button>
-              )
-            )}
+          <div className="grid grid-cols-3 gap-2">
+            {([
+              'zip',
+              '7z',
+              'tar',
+              'tar.gz',
+              'tar.bz2',
+              'tar.xz',
+              ...(canUseSingleFile ? (['gz', 'bz2', 'xz'] as const) : []),
+            ] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => handleFormatChange(fmt)}
+                className={`py-2 px-3 rounded-xl border text-xs font-semibold uppercase transition-colors cursor-pointer ${
+                  format === fmt
+                    ? 'border-blue-600 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {fmt}
+              </button>
+            ))}
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-            ZIP, TAR, TAR.GZ, and single-file GZIP (.gz) run natively with streaming bomb
-            protection. 7Z, RAR, BZIP2, and XZ require external native codecs.
+            ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, GZ, BZ2, and XZ run with real codecs and
+            Zip-Slip/bomb protection. Proprietary RAR5 creation/extraction is unsupported.
           </p>
         </div>
+
+        {format === '7z' && (
+          <div>
+            <label
+              htmlFor="archive-password-input"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1"
+            >
+              7Z AES-256 Password (optional)
+            </label>
+            <input
+              id="archive-password-input"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Leave blank for unencrypted .7z"
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+            />
+          </div>
+        )}
 
         <div>
           <label
@@ -225,9 +257,10 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [destDir, setDestDir] = useState(() => {
     const parent = item.parentId ? `${item.parentId}/` : '';
-    const stem = item.name.replace(/\.(zip|tar\.gz|tgz|tar|gz)$/i, '');
+    const stem = item.name.replace(/\.(zip|7z|tar\.gz|tar\.bz2|tar\.xz|tgz|tbz2|txz|tar|gz|bz2|xz)$/i, '');
     return `${parent}${stem}_extracted`;
   });
+  const [archivePassword, setArchivePassword] = useState('');
   const [conflictPolicy, setConflictPolicy] = useState<'rename' | 'skip' | 'overwrite' | 'fail'>(
     'rename'
   );
@@ -241,12 +274,18 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
   const [busy, setBusy] = useState(false);
   const loadSeqRef = useRef(0);
 
-  const loadArchive = async () => {
+  const loadArchive = async (overridePassword?: string) => {
     const reqId = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
+    const pw = overridePassword !== undefined ? overridePassword : archivePassword;
     try {
-      const res = await api.listArchive(item.storageProviderId, item.accountId, item.path);
+      const res = await api.listArchive(
+        item.storageProviderId,
+        item.accountId,
+        item.path,
+        pw || undefined
+      );
       if (loadSeqRef.current !== reqId) return;
       setEntries(res.entries);
       setFormat(res.format);
@@ -299,6 +338,7 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
         destDir: cleanDest,
         selectedEntries: onlySelected ? Array.from(selected) : undefined,
         conflictPolicy,
+        password: archivePassword || undefined,
       });
       onNotify(
         `Extracted ${res.extractedCount} file(s) (${formatBytes(res.extractedBytes)}) to /${cleanDest}`,
@@ -315,7 +355,12 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
   const handleTestIntegrity = async () => {
     setBusy(true);
     try {
-      const rep = await api.testArchive(item.storageProviderId, item.accountId, item.path);
+      const rep = await api.testArchive(
+        item.storageProviderId,
+        item.accountId,
+        item.path,
+        archivePassword || undefined
+      );
       setIntegrityReport({ ok: rep.ok, entryCount: rep.entryCount, issues: rep.issues });
       onNotify(
         rep.ok
@@ -445,6 +490,25 @@ export const ArchiveExplorerModal: React.FC<ArchiveExplorerModalProps> = ({
             >
               Extract Selected ({selected.size})
             </button>
+          )}
+          {item.name.toLowerCase().endsWith('.7z') && (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="password"
+                aria-label="Archive password"
+                value={archivePassword}
+                onChange={(e) => setArchivePassword(e.target.value)}
+                placeholder="7Z password (if encrypted)"
+                className="w-40 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={() => void loadArchive(archivePassword)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Unlock
+              </button>
+            </div>
           )}
           <button
             type="button"

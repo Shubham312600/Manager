@@ -356,7 +356,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.2.1' };
+      return { ok: true, version: '2.4.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -984,9 +984,15 @@ export const api = {
     ),
 
   // Archives
-  listArchive: (providerId: StorageProviderId, accountId: string | null, archivePath: string) => {
+  listArchive: (
+    providerId: StorageProviderId,
+    accountId: string | null,
+    archivePath: string,
+    password?: string
+  ) => {
     const params = new URLSearchParams({ providerId, path: archivePath });
     if (accountId) params.set('accountId', accountId);
+    if (password) params.set('password', password);
     return withFallback(
       () =>
         request<{
@@ -1005,7 +1011,8 @@ export const api = {
     sourcePaths: string[];
     destDir: string;
     archiveName: string;
-    format: 'zip' | 'tar' | 'tar.gz' | 'gz';
+    format: 'zip' | '7z' | 'tar' | 'tar.gz' | 'tar.bz2' | 'tar.xz' | 'gz' | 'bz2' | 'xz';
+    password?: string;
   }) =>
     withFallback(
       () =>
@@ -1013,11 +1020,25 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () =>
-        standaloneApi.createArchive({
+      () => {
+        if (
+          payload.format === '7z' ||
+          payload.format === 'bz2' ||
+          payload.format === 'xz' ||
+          payload.format === 'tar.bz2' ||
+          payload.format === 'tar.xz'
+        ) {
+          return Promise.reject(
+            new Error(
+              `Creating ${payload.format.toUpperCase()} archives requires the local Node/WASM runtime. Use ZIP, TAR, or TAR.GZ in offline standalone mode.`
+            )
+          );
+        }
+        return standaloneApi.createArchive({
           ...payload,
           format: payload.format === 'gz' ? 'zip' : payload.format,
-        })
+        });
+      }
     ),
 
   extractArchive: (payload: {
@@ -1027,6 +1048,7 @@ export const api = {
     destDir: string;
     selectedEntries?: string[];
     conflictPolicy?: 'rename' | 'skip' | 'overwrite' | 'fail';
+    password?: string;
   }) =>
     withFallback(
       () =>
@@ -1037,14 +1059,19 @@ export const api = {
       () => standaloneApi.extractArchive(payload)
     ),
 
-  testArchive: (providerId: StorageProviderId, accountId: string | null, archivePath: string) =>
+  testArchive: (
+    providerId: StorageProviderId,
+    accountId: string | null,
+    archivePath: string,
+    password?: string
+  ) =>
     withFallback(
       () =>
         request<{ ok: boolean; format: string; entryCount: number; totalBytes: number; issues: string[] }>(
           '/api/archives/test',
           {
             method: 'POST',
-            body: JSON.stringify({ providerId, accountId, archivePath }),
+            body: JSON.stringify({ providerId, accountId, archivePath, password }),
           }
         ),
       () => standaloneApi.testArchive(providerId, accountId, archivePath)
@@ -1267,6 +1294,8 @@ export const api = {
     endpointUrl?: string;
     username?: string;
     password?: string;
+    privateKey?: string;
+    passphrase?: string;
     hostKeyFingerprint?: string;
     acknowledgeInsecureFtp?: boolean;
     allowLocalNetwork?: boolean;
@@ -1288,6 +1317,9 @@ export const api = {
       endpointUrl?: string;
       username?: string;
       password?: string;
+      privateKey?: string;
+      passphrase?: string;
+      hostKeyFingerprint?: string;
       allowLocalNetwork?: boolean;
       allowInsecureHttp?: boolean;
     }
@@ -1299,6 +1331,25 @@ export const api = {
           body: JSON.stringify(patch),
         }),
       () => standaloneCloudApi.updateCloudAccount(id, patch)
+    ),
+  probeSftpHostKey: (endpointUrl: string, allowLocalNetwork = false) =>
+    withFallback(
+      () =>
+        request<{
+          host: string;
+          port: number;
+          fingerprint: string;
+          keyType: string;
+        }>('/api/cloud/sftp/probe-host-key', {
+          method: 'POST',
+          body: JSON.stringify({ endpointUrl, allowLocalNetwork }),
+        }),
+      () =>
+        Promise.reject(
+          new Error(
+            'SFTP SSH host-key probing requires the Node/Express runtime (raw TCP sockets are unavailable in browser-only standalone mode).'
+          )
+        )
     ),
   testCloudAccount: (id: string) =>
     withFallback(
@@ -1418,6 +1469,48 @@ export const api = {
     withFallback(
       () => request<{ ok: boolean }>(`/api/sync/pairs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
       () => standaloneCloudApi.deleteSyncPair(id)
+    ),
+  compareSyncFolders: (payload: {
+    localPath: string;
+    remoteProviderId: StorageProviderId;
+    remoteAccountId: string | null;
+    remotePath: string;
+    mode?: string;
+    excludePatterns?: string[];
+  }) =>
+    withFallback(
+      () =>
+        request<{
+          mode: string;
+          summary: {
+            total: number;
+            sourceOnly: number;
+            targetOnly: number;
+            sourceNewer: number;
+            targetNewer: number;
+            sizeMismatch: number;
+            contentVerifiedEqual: number;
+            conflicts: number;
+            errors: number;
+          };
+          entries: Array<{
+            relativePath: string;
+            diffState: string;
+            action: string;
+            reason: string;
+            sourceSize: number | null;
+            targetSize: number | null;
+            sourceModifiedAt: number | null;
+            targetModifiedAt: number | null;
+          }>;
+        }>('/api/sync/compare', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      () =>
+        Promise.reject(
+          new Error('Remote folder sync comparison requires the connected backend runtime.')
+        )
     ),
 
   getOfflineCache: () =>
@@ -2086,11 +2179,27 @@ export const api = {
       () => standaloneToolsApi.toolsDeleteVaultItem(vaultId, confirmDelete)
     ),
 
-  toolsFindSensitiveFiles: (relPath = '') =>
-    withFallback(
+  toolsFindSensitiveFiles: (
+    relPath = '',
+    options?: { customPatterns?: string[]; excludeFolders?: string[]; scanContent?: boolean }
+  ) => {
+    const sp = new URLSearchParams({ path: relPath });
+    if (options?.customPatterns && options.customPatterns.length > 0) {
+      sp.set('customPatterns', options.customPatterns.join(','));
+    }
+    if (options?.excludeFolders && options.excludeFolders.length > 0) {
+      sp.set('excludeFolders', options.excludeFolders.join(','));
+    }
+    if (options?.scanContent) {
+      sp.set('scanContent', 'true');
+    }
+    return withFallback(
       () =>
         request<{
           rootPath: string;
+          scannedFiles?: number;
+          contentScanEnabled?: boolean;
+          falsePositiveNote?: string;
           findings: Array<{
             path: string;
             name: string;
@@ -2098,10 +2207,12 @@ export const api = {
             modifiedAt: number;
             category: string;
             advice: string;
+            matchSource?: 'filename' | 'content';
           }>;
-        }>(`/api/tools/security/sensitive-files?path=${encodeURIComponent(relPath)}`),
-      () => standaloneToolsApi.toolsFindSensitiveFiles(relPath)
-    ),
+        }>(`/api/tools/security/sensitive-files?${sp.toString()}`),
+      () => standaloneToolsApi.toolsFindSensitiveFiles(relPath, options)
+    );
+  },
 
   toolsListHiddenFiles: (relPath = '') =>
     withFallback(
@@ -2153,7 +2264,12 @@ export const api = {
       () => standaloneToolsApi.toolsLanShareStatus()
     ),
 
-  toolsLanShareStart: (payload: { folderPath: string; port?: number; ttlMinutes?: number }) =>
+  toolsLanShareStart: (payload: {
+    folderPath: string;
+    port?: number;
+    ttlMinutes?: number;
+    allowUpload?: boolean;
+  }) =>
     withFallback(
       () =>
         request<{ status: LanShareStatus }>('/api/tools/lan-share/start', {
@@ -2167,5 +2283,71 @@ export const api = {
     withFallback(
       () => request<{ status: LanShareStatus }>('/api/tools/lan-share/stop', { method: 'POST' }),
       () => standaloneToolsApi.toolsLanShareStop()
+    ),
+
+  versionsList: (relPath?: string) => {
+    const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+    return withFallback(
+      () =>
+        request<{
+          versions: Array<{
+            id: string;
+            relPath: string;
+            fileName: string;
+            createdAt: number;
+            size: number;
+            sha256: string;
+            note: string;
+          }>;
+          totalBytes: number;
+          scopeNote: string;
+        }>(`/api/versions/list${qs}`),
+      () => standaloneToolsApi.versionsList(relPath)
+    );
+  },
+
+  versionsSnapshot: (path: string, note?: string) =>
+    withFallback(
+      () =>
+        request<{
+          version: {
+            id: string;
+            relPath: string;
+            fileName: string;
+            createdAt: number;
+            size: number;
+            sha256: string;
+            note: string;
+          };
+          deduplicated: boolean;
+        }>('/api/versions/snapshot', {
+          method: 'POST',
+          body: JSON.stringify({ path, note }),
+        }),
+      () => standaloneToolsApi.versionsSnapshot(path, note)
+    ),
+
+  versionsRestore: (versionId: string, restoreAsCopy = false) =>
+    withFallback(
+      () =>
+        request<{
+          restoredPath: string;
+          size: number;
+          preRestoreSnapshotId: string | null;
+        }>('/api/versions/restore', {
+          method: 'POST',
+          body: JSON.stringify({ versionId, restoreAsCopy }),
+        }),
+      () => standaloneToolsApi.versionsRestore(versionId, restoreAsCopy)
+    ),
+
+  versionsDelete: (versionId: string) =>
+    withFallback(
+      () =>
+        request<{ ok: boolean; remaining: number }>(
+          `/api/versions/${encodeURIComponent(versionId)}`,
+          { method: 'DELETE' }
+        ),
+      () => standaloneToolsApi.versionsDelete(versionId)
     ),
 };

@@ -76,6 +76,21 @@ test('Tool search, filtering, favorites, recent tracking, and honest availabilit
   assert.equal(evaluateToolAvailability(appMgr, webEnv).state, 'android_only');
   assert.equal(evaluateToolAvailability(appMgr, androidEnv).state, 'available');
 
+  // Partially implemented tools report honest 'limited_support' state instead of 'available' or 'requires_configuration'
+  const apkSig = TOOL_REGISTRY.find((t) => t.id === 'apk_signature')!;
+  assert.equal(evaluateToolAvailability(apkSig, webEnv).state, 'limited_support');
+  const protocols = TOOL_REGISTRY.find((t) => t.id === 'ftp_sftp_smb')!;
+  assert.equal(evaluateToolAvailability(protocols, webEnv).state, 'limited_support');
+  const limitedMatches = searchAndFilterTools({ query: '', statusFilter: 'limited_support', prefs, env: webEnv });
+  assert.ok(limitedMatches.some((t) => t.id === 'apk_signature'));
+  assert.ok(limitedMatches.some((t) => t.id === 'archive_extended_codecs'));
+
+  // PDF Studio category and File Version History are registered and searchable
+  assert.ok(TOOL_CATEGORIES.pdf);
+  const pdfMatches = searchAndFilterTools({ query: 'PDF', category: 'pdf', prefs, env: webEnv });
+  assert.ok(pdfMatches.length >= 5);
+  assert.ok(TOOL_REGISTRY.some((t) => t.id === 'file_version_history'));
+
   // Favorites, recents, most-used, and recent search queries
   const favToggled = toggleToolFavoriteInPrefs(prefs, 'json_tools');
   assert.ok(favToggled.favorites.includes('json_tools'));

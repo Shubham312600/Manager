@@ -64,7 +64,7 @@ export function CodeToolsWorkspace({
   }, [initialTab]);
 
   // JSON
-  const [jsonInput, setJsonInput] = useState('{"app":"Manager","version":"2.2.1","features":["tools","apk","vault"]}');
+  const [jsonInput, setJsonInput] = useState('{"app":"Manager","version":"2.4.0","features":["tools","apk","vault","pdf","sftp","7z"]}');
   const [jsonMode, setJsonMode] = useState<'format' | 'minify'>('format');
   const jsonResult = useMemo(() => formatOrMinifyJson(jsonInput, jsonMode, 2), [jsonInput, jsonMode]);
 
@@ -124,7 +124,7 @@ export function CodeToolsWorkspace({
 
   // Diff
   const [diffLeft, setDiffLeft] = useState('version=1.6.0\nport=3000\nmode=local\n');
-  const [diffRight, setDiffRight] = useState('version=2.2.1\nport=3000\nmode=local\ntools=enabled\n');
+  const [diffRight, setDiffRight] = useState('version=2.4.0\nport=3000\nmode=local\ntools=enabled\n');
   const diffLines = useMemo(() => computeLineDiff(diffLeft, diffRight), [diffLeft, diffRight]);
 
   // Text Utilities

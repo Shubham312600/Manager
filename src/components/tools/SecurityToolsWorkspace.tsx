@@ -1,10 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  Clock,
   Eye,
+  Fingerprint,
+  KeyRound,
   Lock,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -22,6 +26,54 @@ const SEC_TABS = [
 ] as const;
 
 type SecTab = (typeof SEC_TABS)[number]['id'];
+
+interface VaultDeviceSecurityStatus {
+  platform: 'android' | 'web';
+  deviceScreenLockEnabled: boolean;
+  biometricHardwarePresent: boolean;
+  androidKeystoreAvailable: boolean;
+  summary: string;
+}
+
+function readNativeVaultSecurityStatus(): VaultDeviceSecurityStatus {
+  try {
+    const bridge = (
+      window as unknown as {
+        NexusNative?: { getVaultDeviceSecurityStatus?: () => string };
+      }
+    ).NexusNative;
+    if (bridge && typeof bridge.getVaultDeviceSecurityStatus === 'function') {
+      const parsed = JSON.parse(bridge.getVaultDeviceSecurityStatus()) as {
+        ok?: boolean;
+        deviceScreenLockEnabled?: boolean;
+        biometricHardwarePresent?: boolean;
+        androidKeystoreAvailable?: boolean;
+        summary?: string;
+      };
+      if (parsed && parsed.ok) {
+        return {
+          platform: 'android',
+          deviceScreenLockEnabled: Boolean(parsed.deviceScreenLockEnabled),
+          biometricHardwarePresent: Boolean(parsed.biometricHardwarePresent),
+          androidKeystoreAvailable: Boolean(parsed.androidKeystoreAvailable),
+          summary:
+            parsed.summary ||
+            'Android Keystore detected. Vault payloads remain independently encrypted with AES-256-GCM + passphrase.',
+        };
+      }
+    }
+  } catch {
+    // fall back to honest web status below
+  }
+  return {
+    platform: 'web',
+    deviceScreenLockEnabled: false,
+    biometricHardwarePresent: false,
+    androidKeystoreAvailable: false,
+    summary:
+      'Running in Web / Desktop browser runtime — native Android BiometricPrompt & AndroidKeyStore are unavailable here. Vault files remain encrypted with real AES-256-GCM + per-file passphrase.',
+  };
+}
 
 export function SecurityToolsWorkspace({
   initialTab = 'crypto',
@@ -49,7 +101,7 @@ export function SecurityToolsWorkspace({
   const [cryptoPassword, setCryptoPassword] = useState('');
   const [cryptoOverwrite, setCryptoOverwrite] = useState(false);
 
-  // Vault
+  // Vault + Auto-Lock + Device Security Status
   const [vaultItems, setVaultItems] = useState<
     Array<{ id: string; label: string; encryptedBytes: number; createdAt: number; algorithm: 'AES-256-GCM' }>
   >([]);
@@ -58,11 +110,60 @@ export function SecurityToolsWorkspace({
   const [vaultPassword, setVaultPassword] = useState('');
   const [vaultRemoveOriginal, setVaultRemoveOriginal] = useState(false);
   const [unlockPassById, setUnlockPassById] = useState<Record<string, string>>({});
+  const [autoLockMinutes, setAutoLockMinutes] = useState<number>(5);
+  const [lastVaultActivity, setLastVaultActivity] = useState<number>(() => Date.now());
+  const [deviceSecStatus, setDeviceSecStatus] = useState<VaultDeviceSecurityStatus>(() =>
+    typeof window !== 'undefined'
+      ? readNativeVaultSecurityStatus()
+      : {
+          platform: 'web',
+          deviceScreenLockEnabled: false,
+          biometricHardwarePresent: false,
+          androidKeystoreAvailable: false,
+          summary: 'AES-256-GCM passphrase encryption active.',
+        }
+  );
+
+  const lockVaultNow = useCallback(
+    (silent = false) => {
+      setVaultPassword('');
+      setUnlockPassById({});
+      if (!silent) {
+        onNotify('Vault locked — cleared all in-memory passphrases.', 'info');
+      }
+    },
+    [onNotify]
+  );
+
+  useEffect(() => {
+    if (tab !== 'vault' || autoLockMinutes <= 0) return;
+    const hasOpenPassphrase = Boolean(
+      vaultPassword || Object.values(unlockPassById).some((v) => v.length > 0)
+    );
+    if (!hasOpenPassphrase) return;
+    const remainingMs = Math.max(1000, autoLockMinutes * 60_000 - (Date.now() - lastVaultActivity));
+    const timer = window.setTimeout(() => {
+      lockVaultNow(false);
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [tab, autoLockMinutes, lastVaultActivity, vaultPassword, unlockPassById, lockVaultNow]);
 
   // Sensitive & Hidden files
   const [scanFolder, setScanFolder] = useState('');
+  const [customPatternsText, setCustomPatternsText] = useState('');
+  const [excludeFoldersText, setExcludeFoldersText] = useState('.git, node_modules, .zmanager_versions');
+  const [scanContentOptIn, setScanContentOptIn] = useState(false);
+  const [sensitiveNote, setSensitiveNote] = useState<string>('');
   const [sensitiveFindings, setSensitiveFindings] = useState<
-    Array<{ path: string; name: string; size: number; modifiedAt: number; category: string; advice: string }>
+    Array<{
+      path: string;
+      name: string;
+      size: number;
+      modifiedAt: number;
+      category: string;
+      advice: string;
+      matchSource?: 'filename' | 'content';
+    }>
   >([]);
   const [hiddenFiles, setHiddenFiles] = useState<
     Array<{ path: string; name: string; isDirectory: boolean; size: number; modifiedAt: number }>
@@ -78,23 +179,45 @@ export function SecurityToolsWorkspace({
     try {
       const res = await api.toolsListVault();
       setVaultItems(res.items);
+      setDeviceSecStatus(readNativeVaultSecurityStatus());
     } catch {
       // ignore
     }
   };
 
+  const runSensitiveScan = useCallback(async () => {
+    setBusy(true);
+    try {
+      const customPatterns = customPatternsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const excludeFolders = excludeFoldersText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const r = await api.toolsFindSensitiveFiles(scanFolder, {
+        customPatterns,
+        excludeFolders,
+        scanContent: scanContentOptIn,
+      });
+      setSensitiveFindings(r.findings);
+      setSensitiveNote(
+        r.falsePositiveNote ||
+          'Local heuristic scan only — review matches manually before moving or deleting files. Example/template files (.env.example) may trigger filename matches.'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Sensitive file scan failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }, [scanFolder, customPatternsText, excludeFoldersText, scanContentOptIn, onNotify]);
+
   useEffect(() => {
     let cancelled = false;
     if (tab === 'vault') void loadVault();
     if (tab === 'sensitive') {
-      void api
-        .toolsFindSensitiveFiles(scanFolder)
-        .then((r) => {
-          if (!cancelled) setSensitiveFindings(r.findings);
-        })
-        .catch((err) => {
-          if (!cancelled) onNotify(err instanceof Error ? err.message : 'Sensitive file scan failed', 'error');
-        });
+      void runSensitiveScan();
     }
     if (tab === 'hidden') {
       void api
@@ -109,7 +232,7 @@ export function SecurityToolsWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [tab, scanFolder, onNotify]);
+  }, [tab, scanFolder, onNotify, runSensitiveScan]);
 
   return (
     <div className="space-y-4">
@@ -167,7 +290,7 @@ export function SecurityToolsWorkspace({
           <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 p-3 flex items-start gap-2 text-amber-900 dark:text-amber-200">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              Files are encrypted with real <strong>AES-256-GCM</strong> and a per-file <strong>scrypt</strong> derived key. Passphrases are never stored or logged — if you lose your passphrase, the encrypted file cannot be recovered.
+              Files are encrypted with real <strong>AES-256-GCM</strong> and a per-file <strong>scrypt / PBKDF2-SHA256</strong> derived key. Passphrases are never stored or logged — if you lose your passphrase, the encrypted file cannot be recovered.
             </span>
           </div>
           <WorkspaceFilePicker
@@ -232,6 +355,82 @@ export function SecurityToolsWorkspace({
 
       {tab === 'vault' && (
         <div className="space-y-4 text-xs">
+          {/* Vault Hardening Controls: Auto-Lock, Lock Now, Biometric / Keystore Status */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-950 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
+                  <Clock className="w-4 h-4 text-teal-600" /> Session Auto-Lock Policy
+                </div>
+                <button
+                  type="button"
+                  onClick={() => lockVaultNow(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-semibold text-[11px]"
+                >
+                  <Lock className="w-3 h-3" /> Lock Vault Now
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Auto-clear passphrases after inactivity:</span>
+                <select
+                  aria-label="Vault auto-lock timeout"
+                  value={autoLockMinutes}
+                  onChange={(e) => {
+                    setAutoLockMinutes(Number(e.target.value));
+                    setLastVaultActivity(Date.now());
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-1 font-semibold"
+                >
+                  <option value={1}>1 min</option>
+                  <option value={5}>5 min</option>
+                  <option value={15}>15 min</option>
+                  <option value={0}>Manual only</option>
+                </select>
+              </div>
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 p-2.5 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <KeyRound className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  <strong>No Backdoor / Recovery Key Notice:</strong> ZManager never saves or uploads your vault passphrase. Keep an offline copy of your passphrase in a password manager — forgotten passphrases cannot be reset.
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-950 space-y-2">
+              <div className="font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
+                <Fingerprint className="w-4 h-4 text-teal-600" /> Biometric & AndroidKeyStore Status
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                <span className="px-2 py-0.5 rounded-md font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                  Runtime: {deviceSecStatus.platform === 'android' ? 'Android Native' : 'Web / Desktop'}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-semibold ${
+                    deviceSecStatus.androidKeystoreAvailable
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                  }`}
+                >
+                  Keystore: {deviceSecStatus.androidKeystoreAvailable ? 'Available' : 'Not Available Here'}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-semibold ${
+                    deviceSecStatus.biometricHardwarePresent && deviceSecStatus.deviceScreenLockEnabled
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  Biometrics:{' '}
+                  {deviceSecStatus.biometricHardwarePresent && deviceSecStatus.deviceScreenLockEnabled
+                    ? 'Hardware Ready'
+                    : 'Passphrase Mode'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                {deviceSecStatus.summary}
+              </p>
+            </div>
+          </div>
+
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3">
             <div className="font-bold text-sm">Lock File into Encrypted Secure Vault</div>
             <p className="text-slate-500">
@@ -248,7 +447,10 @@ export function SecurityToolsWorkspace({
               <input
                 type="password"
                 value={vaultPassword}
-                onChange={(e) => setVaultPassword(e.target.value)}
+                onChange={(e) => {
+                  setVaultPassword(e.target.value);
+                  setLastVaultActivity(Date.now());
+                }}
                 placeholder="Vault passphrase (min 6 chars)"
                 className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2"
               />
@@ -308,7 +510,10 @@ export function SecurityToolsWorkspace({
                     <input
                       type="password"
                       value={unlockPassById[item.id] || ''}
-                      onChange={(e) => setUnlockPassById((p) => ({ ...p, [item.id]: e.target.value }))}
+                      onChange={(e) => {
+                        setUnlockPassById((p) => ({ ...p, [item.id]: e.target.value }));
+                        setLastVaultActivity(Date.now());
+                      }}
                       placeholder="Passphrase"
                       className="w-36 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5"
                     />
@@ -375,18 +580,82 @@ export function SecurityToolsWorkspace({
 
       {tab === 'sensitive' && (
         <div className="space-y-3 text-xs">
-          <WorkspaceFilePicker mode="folder" value={scanFolder} label="Scan Folder" onSelect={(p) => setScanFolder(p[0] ?? '')} />
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3">
+            <WorkspaceFilePicker mode="folder" value={scanFolder} label="Scan Folder" onSelect={(p) => setScanFolder(p[0] ?? '')} />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  Custom Filename Patterns (comma-separated)
+                </span>
+                <input
+                  value={customPatternsText}
+                  onChange={(e) => setCustomPatternsText(e.target.value)}
+                  placeholder="e.g. secret, credentials, *.kdbx"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  Excluded Folders (comma-separated)
+                </span>
+                <input
+                  value={excludeFoldersText}
+                  onChange={(e) => setExcludeFoldersText(e.target.value)}
+                  placeholder=".git, node_modules, .zmanager_versions"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5"
+                />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={scanContentOptIn}
+                  onChange={(e) => setScanContentOptIn(e.target.checked)}
+                />
+                <span>
+                  Opt-in: Scan small text file contents locally (≤512 KB, never uploaded) for PEM private keys &amp; API tokens
+                </span>
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void runSensitiveScan()}
+                className="px-4 py-1.5 rounded-xl bg-teal-600 text-white font-semibold disabled:opacity-40"
+              >
+                {busy ? 'Scanning...' : 'Run Local Scan'}
+              </button>
+            </div>
+            {sensitiveNote && (
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
+                <span>{sensitiveNote}</span>
+              </div>
+            )}
+          </div>
+
           <div className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
             {sensitiveFindings.length === 0 ? (
               <div className="p-5 text-center text-slate-500">
-                No common sensitive key/secret files (.env, .pem, .key, .jks, id_rsa) detected in {scanFolder || 'Internal Storage'}.
+                No sensitive key/secret matches detected in {scanFolder || 'Internal Storage'}.
               </div>
             ) : (
               sensitiveFindings.map((f) => (
-                <div key={f.path} className="p-3.5 flex items-start gap-2.5">
+                <div key={`${f.path}-${f.matchSource || 'filename'}`} className="p-3.5 flex items-start gap-2.5">
                   <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <div className="font-mono font-bold truncate">{f.path}</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold truncate">{f.path}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          f.matchSource === 'content'
+                            ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                            : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                        }`}
+                      >
+                        {f.matchSource === 'content' ? 'Content Match' : 'Filename Match'}
+                      </span>
+                    </div>
                     <div className="text-amber-700 dark:text-amber-300 font-semibold">{f.category}</div>
                     <div className="text-slate-500">{f.advice}</div>
                   </div>
@@ -455,7 +724,7 @@ export function SecurityToolsWorkspace({
         <div className="space-y-3 text-xs">
           <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20 p-4 space-y-1.5">
             <div className="font-bold text-amber-900 dark:text-amber-200">
-              Honest Flash Storage & Secure Deletion Notice
+              Honest Flash Storage &amp; Secure Deletion Notice
             </div>
             <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
               Modern Android flash storage (UFS/eMMC) and SSDs use wear-leveling and copy-on-write layers, so multi-pass file overwriting cannot guarantee physical erasure of flash blocks. For confidential files, encrypt them before saving using AES-256-GCM or the Secure Vault.

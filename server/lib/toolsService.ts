@@ -1662,7 +1662,20 @@ const SENSITIVE_PATTERNS: Array<{ test: RegExp; category: string; advice: string
   { test: /(credentials|secrets|password|token).*\.(json|txt|yml|yaml|ini)$/i, category: 'Potential Credential File', advice: 'Filename suggests credentials; verify contents and encrypt if sensitive.' },
 ];
 
-export async function findSensitiveFiles(relPath = '') {
+const SENSITIVE_CONTENT_PATTERNS: Array<{ test: RegExp; category: string; advice: string }> = [
+  { test: /-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/, category: 'Embedded Private Key Block', advice: 'Contains PEM private key header; store encrypted in Secure Vault.' },
+  { test: /\bAKIA[0-9A-Z]{16}\b/, category: 'Potential AWS Access Key ID', advice: 'Matches AWS access key format; verify whether active and rotate if exposed.' },
+  { test: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/, category: 'Potential GitHub Token', advice: 'Matches GitHub personal/app token prefix; verify and keep out of shared folders.' },
+  { test: /\bAIza[0-9A-Za-z_-]{35}\b/, category: 'Potential Google API Key', advice: 'Matches Google API key format; restrict key scopes or move to server environment.' },
+];
+
+export interface SensitiveScanOptions {
+  customPatterns?: string[];
+  excludeFolders?: string[];
+  scanContent?: boolean;
+}
+
+export async function findSensitiveFiles(relPath = '', options: SensitiveScanOptions = {}) {
   const { normalized, fullPath } = resolveInternal(relPath);
   const findings: Array<{
     path: string;
@@ -1671,37 +1684,96 @@ export async function findSensitiveFiles(relPath = '') {
     modifiedAt: number;
     category: string;
     advice: string;
+    matchSource: 'filename' | 'content';
   }> = [];
+
+  const excludeSet = new Set(
+    (options.excludeFolders && options.excludeFolders.length > 0
+      ? options.excludeFolders
+      : ['.git', 'node_modules', '.zmanager_versions']
+    ).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const customMatchers = (options.customPatterns || [])
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.length <= 80)
+    .slice(0, 20)
+    .map((pattern) => {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      return {
+        raw: pattern,
+        test: new RegExp(escaped, 'i'),
+      };
+    });
+
+  const scanContent = Boolean(options.scanContent);
 
   let visited = 0;
   async function walk(dir: string, curRel: string, depth: number) {
-    if (depth > 15 || visited > 20000) return;
+    if (depth > 15 || visited > 20000 || findings.length >= 250) return;
     const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
-      if (visited > 20000) break;
+      if (visited > 20000 || findings.length >= 250) break;
       visited++;
+      if (ent.isDirectory() && excludeSet.has(ent.name.toLowerCase())) {
+        continue;
+      }
       const childFull = path.join(dir, ent.name);
       const childRel = curRel ? `${curRel}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
         await walk(childFull, childRel, depth + 1);
       } else if (ent.isFile()) {
         const matched = SENSITIVE_PATTERNS.find((p) => p.test.test(ent.name));
-        if (matched) {
+        const customMatched = !matched ? customMatchers.find((c) => c.test.test(ent.name)) : null;
+        if (matched || customMatched) {
           const st = await fsp.lstat(childFull).catch(() => null);
           findings.push({
             path: childRel,
             name: ent.name,
             size: st?.size || 0,
             modifiedAt: st?.mtimeMs || Date.now(),
-            category: matched.category,
-            advice: matched.advice,
+            category: matched ? matched.category : `Custom Pattern (${customMatched!.raw})`,
+            advice: matched
+              ? matched.advice
+              : 'Matched user-supplied filename pattern; review manually before taking action.',
+            matchSource: 'filename',
           });
+          continue;
+        }
+        if (scanContent) {
+          const st = await fsp.lstat(childFull).catch(() => null);
+          if (!st || st.size === 0 || st.size > 512 * 1024) continue;
+          const buf = await fsp.readFile(childFull).catch(() => null);
+          if (!buf) continue;
+          const sample = buf.subarray(0, Math.min(2048, buf.length));
+          if (sample.includes(0)) continue; // skip binary
+          const text = buf.toString('utf8');
+          const contentHit = SENSITIVE_CONTENT_PATTERNS.find((p) => p.test.test(text));
+          if (contentHit) {
+            findings.push({
+              path: childRel,
+              name: ent.name,
+              size: st.size,
+              modifiedAt: st.mtimeMs,
+              category: contentHit.category,
+              advice: contentHit.advice,
+              matchSource: 'content',
+            });
+          }
         }
       }
     }
   }
   await walk(fullPath, normalized, 0);
-  return { rootPath: normalized || '/', findings };
+  return {
+    rootPath: normalized || '/',
+    scannedLocallyOnly: true,
+    contentScanEnabled: scanContent,
+    excludedFolders: Array.from(excludeSet),
+    falsePositiveNote:
+      'Findings are heuristic filename/content matches scanned strictly locally and never uploaded. Test fixtures, documentation examples, or dummy keys may trigger false positives — always review before moving or deleting.',
+    findings,
+  };
 }
 
 export async function listHiddenFiles(relPath = '') {

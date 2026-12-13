@@ -636,25 +636,51 @@ const NORMAL_PERMISSIONS: Record<string, string> = {
   'android.permission.USE_BIOMETRIC': 'Authenticate using biometric hardware',
 };
 
+const SIGNATURE_PERMISSIONS: Record<string, string> = {
+  'android.permission.BIND_VPN_SERVICE': 'Bind to a VPN service (signature-level)',
+  'android.permission.BIND_JOB_SERVICE': 'Bind to a JobService (signature-level)',
+  'android.permission.BIND_NOTIFICATION_LISTENER_SERVICE': 'Bind to notification listener service',
+  'android.permission.CLEAR_APP_CACHE': 'Clear app caches (signature/privileged)',
+  'android.permission.INSTALL_PACKAGES': 'Install packages silently (system/privileged only)',
+  'android.permission.DELETE_PACKAGES': 'Delete packages silently (system/privileged only)',
+};
+
+const STATIC_GRANT_NOTE =
+  'Manifest declaration only — runtime grant status requires Android PackageManager on an installed app.';
+
 function classifyPermission(name: string): ApkPermissionInfo {
   const shortName = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
   if (SPECIAL_PERMISSIONS[name]) {
-    return { name, shortName, severity: 'special', description: SPECIAL_PERMISSIONS[name] };
+    return { name, shortName, severity: 'special', description: SPECIAL_PERMISSIONS[name], grantStatusNote: STATIC_GRANT_NOTE };
   }
   if (DANGEROUS_PERMISSIONS[name]) {
-    return { name, shortName, severity: 'dangerous', description: DANGEROUS_PERMISSIONS[name] };
+    return { name, shortName, severity: 'dangerous', description: DANGEROUS_PERMISSIONS[name], grantStatusNote: STATIC_GRANT_NOTE };
+  }
+  if (SIGNATURE_PERMISSIONS[name]) {
+    return { name, shortName, severity: 'signature', description: SIGNATURE_PERMISSIONS[name], grantStatusNote: STATIC_GRANT_NOTE };
   }
   if (NORMAL_PERMISSIONS[name]) {
-    return { name, shortName, severity: 'normal', description: NORMAL_PERMISSIONS[name] };
+    return { name, shortName, severity: 'normal', description: NORMAL_PERMISSIONS[name], grantStatusNote: STATIC_GRANT_NOTE };
   }
-  const severity: PermissionSeverity = name.startsWith('android.permission.') ? 'normal' : 'normal';
+  if (name.startsWith('android.permission.')) {
+    return {
+      name,
+      shortName,
+      severity: 'unknown',
+      description: 'Android platform permission (protection level not listed in static table)',
+      grantStatusNote: STATIC_GRANT_NOTE,
+    };
+  }
+  const severity: PermissionSeverity = name.includes('.') ? 'custom' : 'unknown';
   return {
     name,
     shortName,
     severity,
-    description: name.startsWith('android.permission.')
-      ? 'Standard Android platform permission'
-      : 'Custom app-defined permission',
+    description:
+      severity === 'custom'
+        ? 'Custom or vendor-defined permission declared by app or library'
+        : 'Unclassified permission identifier',
+    grantStatusNote: STATIC_GRANT_NOTE,
   };
 }
 
@@ -1101,7 +1127,14 @@ export async function analyzeApkBytes(
 
   const apkSigningBlockV2V3Present = hasApkSigningBlockV2V3(targetBytes);
   const permissions = manifest.permissions.map(classifyPermission).sort((a, b) => {
-    const rank = { special: 0, dangerous: 1, normal: 2 };
+    const rank: Record<PermissionSeverity, number> = {
+      special: 0,
+      dangerous: 1,
+      signature: 2,
+      custom: 3,
+      unknown: 4,
+      normal: 5,
+    };
     return rank[a.severity] - rank[b.severity] || a.name.localeCompare(b.name);
   });
 
@@ -1152,6 +1185,12 @@ export async function analyzeApkBytes(
     .sort((a, b) => b.uncompressedSize - a.uncompressedSize)
     .slice(0, 40);
 
+  const certificateParsed = certificates.length > 0;
+  const signerTrustState: 'unsigned' | 'parsed_unverified_offline' =
+    !v1JarSignature && !apkSigningBlockV2V3Present && !certificateParsed
+      ? 'unsigned'
+      : 'parsed_unverified_offline';
+
   return {
     fileName,
     fileSize: rawBytes.byteLength,
@@ -1174,11 +1213,14 @@ export async function analyzeApkBytes(
     signatureSchemesDetected: {
       v1JarSignature,
       apkSigningBlockV2V3Present,
-      verificationNote: apkSigningBlockV2V3Present
-        ? 'APK Signing Block v2/v3 marker detected.'
-        : v1JarSignature
-        ? 'v1 JAR META-INF signature files detected.'
-        : 'No v1 or v2/v3 signing block detected.',
+      certificateParsed,
+      cryptographicallyVerified: false,
+      signerCount: certificates.length,
+      signerTrustState,
+      verificationNote:
+        signerTrustState === 'unsigned'
+          ? 'No v1 JAR signature or APK Signing Block v2/v3 marker detected. Unsigned APKs cannot be installed on Android.'
+          : 'Certificate metadata parsed offline, NOT cryptographically verified. Full signature validation requires Android PackageManager or apksigner.',
     },
     bundleSplits,
     entriesCount: allEntries.length,
@@ -1215,6 +1257,12 @@ export async function compareApkBytes(
   const leftMethods = leftReport.dexFiles.reduce((s, d) => s + d.methodIdsCount, 0);
   const rightMethods = rightReport.dexFiles.reduce((s, d) => s + d.methodIdsCount, 0);
 
+  const leftCerts = leftReport.certificates.map((c) => c.fingerprint256).sort();
+  const rightCerts = rightReport.certificates.map((c) => c.fingerprint256).sort();
+  const signingCertChanged =
+    (leftCerts.length > 0 || rightCerts.length > 0) &&
+    (leftCerts.length !== rightCerts.length || leftCerts.some((fp, idx) => fp !== rightCerts[idx]));
+
   return {
     left: {
       fileName: leftReport.fileName,
@@ -1226,6 +1274,7 @@ export async function compareApkBytes(
       dexMethodCount: leftMethods,
       abis: Array.from(leftAbis),
       permissionCount: leftReport.permissions.length,
+      certFingerprints: leftCerts,
     },
     right: {
       fileName: rightReport.fileName,
@@ -1237,12 +1286,14 @@ export async function compareApkBytes(
       dexMethodCount: rightMethods,
       abis: Array.from(rightAbis),
       permissionCount: rightReport.permissions.length,
+      certFingerprints: rightCerts,
     },
     samePackage: Boolean(
       leftReport.packageName &&
         rightReport.packageName &&
         leftReport.packageName === rightReport.packageName
     ),
+    signingCertChanged,
     sizeDeltaBytes: rightReport.fileSize - leftReport.fileSize,
     methodCountDelta: rightMethods - leftMethods,
     addedPermissions: Array.from(rightPerms).filter((p) => !leftPerms.has(p)),

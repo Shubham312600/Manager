@@ -250,3 +250,110 @@ test('hardened LAN Share enforces auth, read-only methods, traversal/symlink def
     await fs.rm(outsideFile, { force: true });
   }
 });
+
+test('LAN Share opt-in Two-Way Receive (allowUpload: true) enforces token auth, safe non-overwriting uploads, traversal blocking, and peer tracking', async () => {
+  const folderRel = `__lan_upload_test_${Date.now()}`;
+  const folderAbs = path.join(INTERNAL_ROOT, folderRel);
+  await fs.mkdir(folderAbs, { recursive: true });
+  await fs.writeFile(path.join(folderAbs, 'existing.txt'), 'original-content', 'utf8');
+
+  const postUpload = (port: number, reqPath: string, body: string) =>
+    new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const buf = Buffer.from(body, 'utf8');
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: reqPath,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(buf.length),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode || 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      req.write(buf);
+      req.end();
+    });
+
+  try {
+    const status = await startLanShare({
+      folderRelPath: folderRel,
+      port: 0,
+      ttlMinutes: 10,
+      allowUpload: true,
+      bindHostOverride: '127.0.0.1',
+    });
+
+    assert.equal(status.active, true);
+    assert.equal(status.allowUpload, true);
+    assert.equal(status.readOnly, false);
+
+    const port = status.port!;
+    const token = status.token!;
+
+    // 1. HTML index exposes upload form when allowUpload is enabled
+    const page = await rawHttpRequest({ port, path: `/?token=${encodeURIComponent(token)}` });
+    assert.equal(page.statusCode, 200);
+    assert.match(page.body, /Send File to Device/i);
+
+    // 2. Unauthenticated upload rejected with 401
+    const unauthUp = await postUpload(port, '/upload?name=evil.txt', 'nope');
+    assert.equal(unauthUp.statusCode, 401);
+
+    // 3. Valid upload creates new file inside shared folder
+    const okUp = await postUpload(
+      port,
+      `/upload?token=${encodeURIComponent(token)}&name=${encodeURIComponent('peer_note.txt')}`,
+      'hello-from-peer'
+    );
+    assert.equal(okUp.statusCode, 201);
+    const saved = await fs.readFile(path.join(folderAbs, 'peer_note.txt'), 'utf8');
+    assert.equal(saved, 'hello-from-peer');
+
+    // 4. Colliding filename never overwrites existing.txt — saves renamed copy
+    const collideUp = await postUpload(
+      port,
+      `/upload?token=${encodeURIComponent(token)}&name=${encodeURIComponent('existing.txt')}`,
+      'new-version-from-peer'
+    );
+    assert.equal(collideUp.statusCode, 201);
+    const parsedCollide = JSON.parse(collideUp.body) as { savedName: string };
+    assert.notEqual(parsedCollide.savedName, 'existing.txt');
+    assert.equal(await fs.readFile(path.join(folderAbs, 'existing.txt'), 'utf8'), 'original-content');
+    assert.equal(await fs.readFile(path.join(folderAbs, parsedCollide.savedName), 'utf8'), 'new-version-from-peer');
+
+    // 5. Path traversal filename is strictly rejected with 400 Bad Request
+    const travUp = await postUpload(
+      port,
+      `/upload?token=${encodeURIComponent(token)}&name=${encodeURIComponent('../../escape.txt')}`,
+      'confined'
+    );
+    assert.equal(travUp.statusCode, 400);
+    const escapedExists = await fs
+      .stat(path.join(INTERNAL_ROOT, 'escape.txt'))
+      .then(() => true)
+      .catch(() => false);
+    assert.equal(escapedExists, false);
+
+    // 6. Status tracks uploadsCount and connectedPeers
+    const liveStatus = getLanShareStatus();
+    assert.equal(liveStatus.uploadsCount, 2);
+    assert.ok((liveStatus.connectedPeers || []).length >= 1);
+  } finally {
+    await stopLanShare();
+    await fs.rm(folderAbs, { recursive: true, force: true });
+  }
+});
+

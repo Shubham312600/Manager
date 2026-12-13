@@ -20,8 +20,10 @@ const HEADER_READ_TIMEOUT_MS = 5000;
 const TRANSFER_IDLE_TIMEOUT_MS = 30000;
 const IDLE_EXPIRY_MS = 15 * 60 * 1000;
 const MAX_DOWNLOAD_FILE_BYTES = 512 * 1024 * 1024; // 512 MB cap
+const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024; // 50 MB upload cap in opt-in two-way receive mode
 const DIRECTORY_PAGE_SIZE = 100;
 const MAX_DIRECTORY_SCAN = 2000;
+const MAX_TRACKED_PEERS = 32;
 
 const AUTH_FAIL_WINDOW_MS = 60 * 1000;
 const AUTH_FAIL_MAX_ATTEMPTS = 8;
@@ -50,8 +52,11 @@ const EXCLUDED_IFACE_PREFIXES = [
 
 const PREFERRED_LAN_IFACE_PREFIXES = ['wlan', 'swlan', 'wifi', 'ap', 'eth', 'en'];
 
-const UNENCRYPTED_WARNING =
+const UNENCRYPTED_WARNING_RO =
   'HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi/LAN network. Read-only mode; access token rotates on every start and is revoked immediately on stop.';
+
+const UNENCRYPTED_WARNING_RW =
+  'HTTP LAN Share is unencrypted with Two-Way Receive (browser upload) explicitly enabled. Uploads are restricted strictly to the selected subfolder with 50 MB per-file cap and non-overwriting collision renaming.';
 
 interface LanCandidateInterface {
   name: string;
@@ -69,11 +74,14 @@ interface ActiveShareState {
   bindMode: 'interface_bound' | 'loopback_only';
   port: number;
   token: string;
+  allowUpload: boolean;
   startedAt: number;
   expiresAt: number;
   lastActivityAt: number;
   downloadsCount: number;
+  uploadsCount: number;
   requestsCount: number;
+  connectedPeers: Map<string, { ip: string; userAgent: string; lastSeenAt: number }>;
   expiryTimer: NodeJS.Timeout;
   idleTimer: NodeJS.Timeout;
   authFailures: Map<string, { count: number; windowStart: number }>;
@@ -136,6 +144,41 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function sanitizeUploadFileName(rawName: string): string | null {
+  const trimmed = (rawName || '').trim();
+  if (!trimmed || trimmed.length > 200) return null;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0') || trimmed === '.' || trimmed === '..') {
+    return null;
+  }
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/^\.+/, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') return null;
+  return cleaned;
+}
+
+async function resolveNonOverwritingDest(dirFull: string, fileName: string): Promise<string> {
+  const ext = path.extname(fileName);
+  const stem = ext ? fileName.slice(0, -ext.length) : fileName;
+  for (let i = 0; i < 1000; i++) {
+    const candidateName = i === 0 ? fileName : `${stem} (${i})${ext}`;
+    const full = resolveSafeSubpath(dirFull, candidateName);
+    const exists = await fsp
+      .lstat(full)
+      .then(() => true)
+      .catch(() => false);
+    if (!exists) return full;
+  }
+  return resolveSafeSubpath(dirFull, `${stem}_${crypto.randomBytes(4).toString('hex')}${ext}`);
+}
+
+function recordPeer(state: ActiveShareState, clientIp: string, userAgent: string): void {
+  const ua = (userAgent || 'Browser').slice(0, 100);
+  state.connectedPeers.set(clientIp, { ip: clientIp, userAgent: ua, lastSeenAt: Date.now() });
+  if (state.connectedPeers.size > MAX_TRACKED_PEERS) {
+    const oldestKey = state.connectedPeers.keys().next().value;
+    if (oldestKey) state.connectedPeers.delete(oldestKey);
+  }
+}
+
 function checkAuthRateLimit(state: ActiveShareState, clientIp: string): boolean {
   const now = Date.now();
   const entry = state.authFailures.get(clientIp);
@@ -155,7 +198,6 @@ function recordAuthFailure(state: ActiveShareState, clientIp: string): void {
   } else {
     entry.count += 1;
   }
-  // Prevent unbounded map growth under rotating client IPs
   if (state.authFailures.size > 256) {
     for (const [k, v] of state.authFailures.entries()) {
       if (now - v.windowStart > AUTH_FAIL_WINDOW_MS) {
@@ -177,19 +219,21 @@ export function getLanShareStatus(): LanShareStatus {
       startedAt: null,
       expiresAt: null,
       downloadsCount: 0,
+      uploadsCount: 0,
       requestsCount: 0,
+      connectedPeers: [],
       activeInterface: null,
       bindAddress: null,
       bindMode: 'stopped',
       readOnly: true,
-      unencryptedWarning: UNENCRYPTED_WARNING,
+      allowUpload: false,
+      unencryptedWarning: UNENCRYPTED_WARNING_RO,
       idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
       networkChanged: false,
       activeConnections: 0,
     };
   }
 
-  // Detect if bound LAN interface disappeared (network changed/dropped)
   if (activeShare.bindMode === 'interface_bound') {
     const current = selectEligibleLanInterfaces();
     const stillPresent = current.some(
@@ -207,12 +251,15 @@ export function getLanShareStatus(): LanShareStatus {
         startedAt: null,
         expiresAt: null,
         downloadsCount: 0,
+        uploadsCount: 0,
         requestsCount: 0,
+        connectedPeers: [],
         activeInterface: null,
         bindAddress: null,
         bindMode: 'stopped',
         readOnly: true,
-        unencryptedWarning: UNENCRYPTED_WARNING,
+        allowUpload: false,
+        unencryptedWarning: UNENCRYPTED_WARNING_RO,
         idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
         networkChanged: true,
         activeConnections: 0,
@@ -233,12 +280,15 @@ export function getLanShareStatus(): LanShareStatus {
     startedAt: activeShare.startedAt,
     expiresAt: activeShare.expiresAt,
     downloadsCount: activeShare.downloadsCount,
+    uploadsCount: activeShare.uploadsCount,
     requestsCount: activeShare.requestsCount,
+    connectedPeers: Array.from(activeShare.connectedPeers.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt),
     activeInterface: activeShare.activeInterface,
     bindAddress: activeShare.bindAddress,
     bindMode: activeShare.bindMode,
-    readOnly: true,
-    unencryptedWarning: UNENCRYPTED_WARNING,
+    readOnly: !activeShare.allowUpload,
+    allowUpload: activeShare.allowUpload,
+    unencryptedWarning: activeShare.allowUpload ? UNENCRYPTED_WARNING_RW : UNENCRYPTED_WARNING_RO,
     lifecyclePolicy: 'foreground_session_with_ttl_and_idle_expiry',
     idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
     networkChanged: false,
@@ -252,7 +302,6 @@ export async function stopLanShare(): Promise<LanShareStatus> {
   if (current) {
     clearTimeout(current.expiryTimer);
     clearInterval(current.idleTimer);
-    // Immediately revoke token & destroy active sockets so no in-flight transfers linger
     current.token = '';
     for (const sock of current.sockets) {
       try {
@@ -279,9 +328,9 @@ export async function startLanShare(options: {
   folderRelPath: string;
   port?: number;
   ttlMinutes?: number;
+  allowUpload?: boolean;
   bindHostOverride?: '127.0.0.1';
 }): Promise<LanShareStatus> {
-  // Always stop any prior active share cleanly
   if (activeShare) {
     await stopLanShare();
   }
@@ -327,6 +376,7 @@ export async function startLanShare(options: {
   }
 
   const ttlMinutes = Math.max(1, Math.min(120, Math.floor(Number(options.ttlMinutes || 15))));
+  const allowUpload = Boolean(options.allowUpload);
   const token = crypto.randomBytes(24).toString('base64url');
   const startedAt = Date.now();
   const expiresAt = startedAt + ttlMinutes * 60 * 1000;
@@ -369,10 +419,11 @@ export async function startLanShare(options: {
       }
 
       const method = (req.method || 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD') {
+      const allowedMethods = state.allowUpload ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD'];
+      if (!allowedMethods.includes(method)) {
         res.writeHead(405, {
           'Content-Type': 'text/plain; charset=utf-8',
-          Allow: 'GET, HEAD',
+          Allow: allowedMethods.join(', '),
         });
         res.end('Method Not Allowed');
         return;
@@ -403,10 +454,91 @@ export async function startLanShare(options: {
 
       state.lastActivityAt = Date.now();
       state.requestsCount++;
+      recordPeer(state, clientIp, String(req.headers['user-agent'] || ''));
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('X-Frame-Options', 'DENY');
+
+      // Opt-in Two-Way Receive endpoint: POST /upload?token=...&name=...
+      if (method === 'POST') {
+        if (!state.allowUpload || urlObj.pathname !== '/upload') {
+          res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET, HEAD' });
+          res.end('Method Not Allowed');
+          return;
+        }
+        const safeName = sanitizeUploadFileName(urlObj.searchParams.get('name') || '');
+        if (!safeName) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Invalid or missing file name.' }));
+          return;
+        }
+
+        const declaredLength = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_FILE_BYTES) {
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Uploaded file exceeds 50 MB LAN receive cap.' }));
+          return;
+        }
+
+        const tmpPath = path.join(state.folderFull, `.zlan_upload_${crypto.randomUUID()}.tmp`);
+        let receivedBytes = 0;
+        let aborted = false;
+
+        await new Promise<void>((resolve, reject) => {
+          const ws = fs.createWriteStream(tmpPath, { flags: 'wx' });
+          req.on('data', (chunk: Buffer) => {
+            if (aborted) return;
+            receivedBytes += chunk.byteLength;
+            if (activeShare === state) {
+              state.lastActivityAt = Date.now();
+            }
+            if (receivedBytes > MAX_UPLOAD_FILE_BYTES) {
+              aborted = true;
+              ws.destroy();
+              req.pause();
+              reject(new Error('PAYLOAD_TOO_LARGE'));
+              return;
+            }
+            ws.write(chunk);
+          });
+          req.on('end', () => {
+            if (!aborted) ws.end();
+          });
+          req.on('error', (err) => {
+            aborted = true;
+            ws.destroy();
+            reject(err);
+          });
+          ws.on('finish', resolve);
+          ws.on('error', reject);
+        }).catch(async (err: Error) => {
+          await fsp.unlink(tmpPath).catch(() => {});
+          if (err.message === 'PAYLOAD_TOO_LARGE') {
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Uploaded file exceeds 50 MB LAN receive cap.' }));
+            return;
+          }
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Upload interrupted.' }));
+        });
+
+        if (res.headersSent) return;
+
+        const destFull = await resolveNonOverwritingDest(state.folderFull, safeName);
+        await assertRealPathWithinRoot(state.folderFull, path.dirname(destFull));
+        await fsp.rename(tmpPath, destFull);
+        state.uploadsCount++;
+        res.writeHead(201, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            savedName: path.basename(destFull),
+            bytes: receivedBytes,
+          })
+        );
+        return;
+      }
 
       if (urlObj.pathname === '/download') {
         const relFile = normalizeRelPath(urlObj.searchParams.get('file') || '');
@@ -459,7 +591,7 @@ export async function startLanShare(options: {
         return;
       }
 
-      // Directory index page (read-only, paginated)
+      // Directory index page (paginated; upload panel shown ONLY when allowUpload is explicitly enabled)
       const subRel = normalizeRelPath(urlObj.searchParams.get('dir') || '');
       const dirFull = resolveSafeSubpath(state.folderFull, subRel);
       const realDir = await assertRealPathWithinRoot(state.folderFull, dirFull);
@@ -526,6 +658,33 @@ export async function startLanShare(options: {
             }</nav>`
           : '';
 
+      const uploadSection = state.allowUpload
+        ? `<section style="background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:14px 16px;margin-bottom:16px">
+            <div style="font-weight:700;font-size:14px;margin-bottom:6px">Send File to Device (Max 50 MB)</div>
+            <input id="f" type="file" style="font-size:13px">
+            <button id="b" type="button" style="margin-left:8px;padding:6px 12px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:600;cursor:pointer">Upload</button>
+            <div id="st" style="font-size:12px;color:#475569;margin-top:6px"></div>
+            <script>
+              document.getElementById('b').onclick = async function() {
+                var fi = document.getElementById('f');
+                var st = document.getElementById('st');
+                if (!fi.files || !fi.files[0]) { st.textContent = 'Select a file first.'; return; }
+                var file = fi.files[0];
+                st.textContent = 'Uploading ' + file.name + '...';
+                try {
+                  var res = await fetch('/upload?token=' + encodeURIComponent(${JSON.stringify(
+                    state.token
+                  )}) + '&name=' + encodeURIComponent(file.name), { method: 'POST', body: file });
+                  var data = await res.json();
+                  if (!res.ok) { st.textContent = 'Error: ' + (data.error || res.status); return; }
+                  st.textContent = 'Saved as ' + data.savedName + ' (' + data.bytes + ' bytes). Reloading...';
+                  setTimeout(function(){ location.reload(); }, 600);
+                } catch (e) { st.textContent = 'Upload failed.'; }
+              };
+            </script>
+          </section>`
+        : '';
+
       const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZManager LAN Share</title>
@@ -534,8 +693,10 @@ h1{font-size:20px;margin-bottom:4px}p{color:#475569;font-size:13px}ul{list-style
 li{display:flex;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #f1f5f9}li:last-child{border-bottom:none}
 a{color:#2563eb;text-decoration:none;font-weight:600}span{color:#64748b;font-size:12px}</style></head>
 <body><h1>ZManager LAN File Share</h1>
-<p>Shared folder: ${escapeHtml(state.folderRel)}${subRel ? ` / ${escapeHtml(subRel)}` : ''} (read-only, token-protected, unencrypted HTTP on local LAN)</p>
-<ul>${parentRow}${rows.join('') || '<li><span>This folder is empty.</span></li>'}</ul>${paginationControls}</body></html>`;
+<p>Shared folder: ${escapeHtml(state.folderRel)}${subRel ? ` / ${escapeHtml(subRel)}` : ''} (${
+        state.allowUpload ? 'two-way receive enabled' : 'read-only'
+      }, token-protected, unencrypted HTTP on local LAN)</p>
+${uploadSection}<ul>${parentRow}${rows.join('') || '<li><span>This folder is empty.</span></li>'}</ul>${paginationControls}</body></html>`;
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(method === 'HEAD' ? undefined : html);
@@ -594,11 +755,14 @@ a{color:#2563eb;text-decoration:none;font-weight:600}span{color:#64748b;font-siz
     bindMode,
     port: actualPort,
     token,
+    allowUpload,
     startedAt,
     expiresAt,
     lastActivityAt: startedAt,
     downloadsCount: 0,
+    uploadsCount: 0,
     requestsCount: 0,
+    connectedPeers: new Map(),
     expiryTimer,
     idleTimer,
     authFailures: new Map(),

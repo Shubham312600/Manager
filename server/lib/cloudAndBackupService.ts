@@ -46,6 +46,17 @@ import {
   validateAndResolveOutboundUrl,
   validateSingleName,
 } from './security';
+import {
+  createSftpDirectory,
+  deleteSftpItem,
+  downloadSftpFile,
+  listSftpDirectory,
+  parseSftpEndpoint,
+  renameSftpItem,
+  SftpHostKeyError,
+  testSftpConnectionDirect,
+  uploadSftpFile,
+} from './sftpService';
 
 export interface CloudProviderCatalogItem {
   providerId: StorageProviderId;
@@ -108,9 +119,9 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     name: 'SFTP (SSH)',
     authType: 'server_credentials',
     encryptedByDefault: true,
-    runtimeSupport: 'requires_provider_oauth_credentials',
+    runtimeSupport: 'live_http',
     description:
-      'Encrypted SSH File Transfer Protocol with explicit host-key fingerprint verification (requires native SSH2 driver).',
+      'Live encrypted SSH File Transfer Protocol (ssh2) with strict SHA-256 host-key pinning, password or private-key auth in the encrypted vault, and verified atomic uploads.',
   },
   {
     providerId: 'cloud_smb',
@@ -488,25 +499,45 @@ export async function testCloudAccountConnection(accountId: string): Promise<Clo
   const db = getDb();
   const account = listCloudAccounts(db).find((a) => a.id === accountId);
   if (!account) throw new Error('Cloud account not found.');
-  if (account.providerId !== 'cloud_webdav') {
+  if (account.providerId !== 'cloud_webdav' && account.providerId !== 'cloud_sftp') {
     throw new Error(
       `Live connection testing is not provisioned for ${account.providerName}. Configure OAuth or native protocol credentials first.`
     );
   }
   let status: CloudAccount['status'] = 'error';
   let statusDetail = '';
+  let hostKeyErr: SftpHostKeyError | null = null;
   try {
-    await listWebDavDirectory(account, '');
-    status = 'connected';
-    statusDetail = `Verified WebDAV connection (${
-      account.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'
-    }${account.allowLocalNetwork ? ', LAN opt-in' : ''})`;
+    if (account.providerId === 'cloud_webdav') {
+      await listWebDavDirectory(account, '');
+      status = 'connected';
+      statusDetail = `Verified WebDAV connection (${
+        account.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'
+      }${account.allowLocalNetwork ? ', LAN opt-in' : ''})`;
+    } else {
+      await listSftpDirectory(account, '');
+      status = 'connected';
+      statusDetail = `Verified SFTP (SSH2) connection — host key ${account.hostKeyFingerprint || 'verified'}${
+        account.allowLocalNetwork ? ' (LAN opt-in)' : ''
+      }`;
+    }
   } catch (err) {
     status = 'error';
-    statusDetail = `Connection check failed: ${redactSensitiveForLogs((err as Error).message)}`;
+    if (err instanceof SftpHostKeyError) {
+      hostKeyErr = err;
+      statusDetail =
+        err.code === 'HOST_KEY_MISMATCH'
+          ? `SECURITY ALERT: SFTP host key changed (${err.receivedFingerprint}). Connection blocked.`
+          : `Host key verification required (${err.receivedFingerprint}).`;
+    } else {
+      statusDetail = `Connection check failed: ${redactSensitiveForLogs((err as Error).message)}`;
+    }
   }
   const updated: CloudAccount = { ...account, status, statusDetail, lastSyncedAt: Date.now() };
   saveCloudAccount(db, updated);
+  if (hostKeyErr) {
+    throw hostKeyErr;
+  }
   return updated;
 }
 
@@ -518,6 +549,9 @@ export async function updateCloudAccountConfig(
     endpointUrl?: string;
     username?: string;
     password?: string;
+    privateKey?: string;
+    passphrase?: string;
+    hostKeyFingerprint?: string;
     allowLocalNetwork?: boolean;
     allowInsecureHttp?: boolean;
   }
@@ -558,15 +592,28 @@ export async function updateCloudAccountConfig(
       );
     }
     await validateAndResolveOutboundUrl(nextEndpoint, { allowLocalNetwork });
+  } else if (existing.providerId === 'cloud_sftp') {
+    parseSftpEndpoint(nextEndpoint);
   }
 
-  const secretPayload =
-    patch.username !== undefined || patch.password !== undefined
-      ? {
-          username: patch.username ?? getAccountCredentials(db, accountId)?.username ?? '',
-          password: patch.password ?? getAccountCredentials(db, accountId)?.password ?? '',
-        }
-      : undefined;
+  const existingCreds = getAccountCredentials(db, accountId);
+  const hasSecretPatch =
+    patch.username !== undefined ||
+    patch.password !== undefined ||
+    patch.privateKey !== undefined ||
+    patch.passphrase !== undefined;
+  const secretPayload = hasSecretPatch
+    ? {
+        username: patch.username ?? existingCreds?.username ?? '',
+        password: patch.password ?? existingCreds?.password ?? '',
+        ...(patch.privateKey !== undefined || existingCreds?.privateKey
+          ? { privateKey: patch.privateKey ?? existingCreds?.privateKey ?? '' }
+          : {}),
+        ...(patch.passphrase !== undefined || existingCreds?.passphrase
+          ? { passphrase: patch.passphrase ?? existingCreds?.passphrase ?? '' }
+          : {}),
+      }
+    : undefined;
 
   const updatedBase: CloudAccount = {
     ...existing,
@@ -575,6 +622,10 @@ export async function updateCloudAccountConfig(
     endpointUrl: nextEndpoint || existing.endpointUrl,
     allowLocalNetwork,
     allowInsecureHttp: nextEndpoint.toLowerCase().startsWith('http://') ? allowInsecureHttp : false,
+    hostKeyFingerprint:
+      patch.hostKeyFingerprint !== undefined
+        ? patch.hostKeyFingerprint.trim() || null
+        : existing.hostKeyFingerprint,
     isEncryptedTransport:
       existing.providerId === 'cloud_webdav'
         ? nextEndpoint.toLowerCase().startsWith('https://')
@@ -583,7 +634,7 @@ export async function updateCloudAccountConfig(
 
   saveCloudAccount(db, updatedBase, secretPayload);
 
-  if (existing.providerId === 'cloud_webdav') {
+  if (existing.providerId === 'cloud_webdav' || existing.providerId === 'cloud_sftp') {
     return testCloudAccountConnection(accountId);
   }
   return updatedBase;
@@ -602,9 +653,9 @@ export async function searchConnectedWebDavAccounts(options: {
   errors: Array<{ accountId: string; displayName: string; error: string }>;
 }> {
   const db = getDb();
-  const allWebDav = listCloudAccounts(db).filter(
+  const allSearchable = listCloudAccounts(db).filter(
     (a) =>
-      a.providerId === 'cloud_webdav' &&
+      (a.providerId === 'cloud_webdav' || a.providerId === 'cloud_sftp') &&
       a.status === 'connected' &&
       (!options.accountId || a.id === options.accountId)
   );
@@ -621,7 +672,7 @@ export async function searchConnectedWebDavAccounts(options: {
   }> = [];
   const errors: Array<{ accountId: string; displayName: string; error: string }> = [];
 
-  for (const acc of allWebDav) {
+  for (const acc of allSearchable) {
     searchedAccounts.push({
       accountId: acc.id,
       displayName: acc.displayName,
@@ -633,7 +684,10 @@ export async function searchConnectedWebDavAccounts(options: {
     try {
       while (queue.length > 0 && visited < 300 && results.length < maxResults) {
         const current = queue.shift()!;
-        const items = await listWebDavDirectory(acc, current.rel);
+        const items =
+          acc.providerId === 'cloud_sftp'
+            ? await listSftpDirectory(acc, current.rel)
+            : await listWebDavDirectory(acc, current.rel);
         for (const item of items) {
           visited++;
           if (item.isDirectory && current.depth < 3) {
@@ -651,8 +705,8 @@ export async function searchConnectedWebDavAccounts(options: {
               name: item.name,
               path: item.path,
               parentPath: item.parentId,
-              providerId: 'cloud_webdav',
-              providerName: 'WebDAV',
+              providerId: acc.providerId,
+              providerName: acc.providerName,
               accountId: acc.id,
               accountLabel: acc.displayName,
               isDirectory: item.isDirectory,
@@ -703,36 +757,39 @@ export async function transferCloudFiles(
   const operationId = crypto.randomUUID();
   const startedAt = Date.now();
 
-  const resolveWebDav = (accountId: string | null, role: string): CloudAccount => {
+  const resolveRemote = (
+    providerId: StorageProviderId,
+    accountId: string | null,
+    role: string
+  ): CloudAccount => {
     const acc = accounts.find(
-      (a) => a.providerId === 'cloud_webdav' && a.id === accountId && a.status === 'connected'
+      (a) => a.providerId === providerId && a.id === accountId && a.status === 'connected'
     );
     if (!acc) {
-      throw new Error(`${role} WebDAV account is not connected.`);
+      throw new Error(`${role} ${providerId === 'cloud_sftp' ? 'SFTP' : 'WebDAV'} account is not connected.`);
     }
     return acc;
   };
 
-  if (
-    payload.sourceProviderId !== 'local_internal' &&
-    payload.sourceProviderId !== 'cloud_webdav'
-  ) {
+  const supportedTransferProviders: StorageProviderId[] = [
+    'local_internal',
+    'cloud_webdav',
+    'cloud_sftp',
+  ];
+  if (!supportedTransferProviders.includes(payload.sourceProviderId)) {
     throw new Error(`Unsupported transfer source provider: ${payload.sourceProviderId}`);
   }
-  if (
-    payload.destProviderId !== 'local_internal' &&
-    payload.destProviderId !== 'cloud_webdav'
-  ) {
+  if (!supportedTransferProviders.includes(payload.destProviderId)) {
     throw new Error(`Unsupported transfer destination provider: ${payload.destProviderId}`);
   }
 
-  const srcWebDav =
-    payload.sourceProviderId === 'cloud_webdav'
-      ? resolveWebDav(payload.sourceAccountId, 'Source')
+  const srcRemote =
+    payload.sourceProviderId !== 'local_internal'
+      ? resolveRemote(payload.sourceProviderId, payload.sourceAccountId, 'Source')
       : null;
-  const dstWebDav =
-    payload.destProviderId === 'cloud_webdav'
-      ? resolveWebDav(payload.destAccountId, 'Destination')
+  const dstRemote =
+    payload.destProviderId !== 'local_internal'
+      ? resolveRemote(payload.destProviderId, payload.destAccountId, 'Destination')
       : null;
 
   const transferred: Array<{ sourcePath: string; destPath: string; bytes: number }> = [];
@@ -742,8 +799,11 @@ export async function transferCloudFiles(
 
   // Fetch existing destination entries once for conflict resolution
   const existingDestNames = new Set<string>();
-  if (dstWebDav) {
-    const entries = await listWebDavDirectory(dstWebDav, destDir).catch(() => []);
+  if (dstRemote) {
+    const entries =
+      dstRemote.providerId === 'cloud_sftp'
+        ? await listSftpDirectory(dstRemote, destDir).catch(() => [])
+        : await listWebDavDirectory(dstRemote, destDir).catch(() => []);
     for (const e of entries) existingDestNames.add(e.name.toLowerCase());
   } else {
     const localDestDir = resolveSafeSubpath(INTERNAL_ROOT, destDir);
@@ -778,8 +838,11 @@ export async function transferCloudFiles(
       let fileName: string;
       let contentType = 'application/octet-stream';
 
-      if (srcWebDav) {
-        const dl = await downloadWebDavFile(srcWebDav, cleanSrc);
+      if (srcRemote) {
+        const dl =
+          srcRemote.providerId === 'cloud_sftp'
+            ? await downloadSftpFile(srcRemote, cleanSrc)
+            : await downloadWebDavFile(srcRemote, cleanSrc);
         data = dl.buffer;
         fileName = dl.filename;
         contentType = dl.contentType;
@@ -800,8 +863,13 @@ export async function transferCloudFiles(
       }
 
       let destRel: string;
-      if (dstWebDav) {
-        destRel = await uploadWebDavFile(dstWebDav, destDir, targetName, data, contentType);
+      if (dstRemote) {
+        if (dstRemote.providerId === 'cloud_sftp') {
+          destRel = destDir ? `${destDir}/${targetName}` : targetName;
+          await uploadSftpFile(dstRemote, destRel, data);
+        } else {
+          destRel = await uploadWebDavFile(dstRemote, destDir, targetName, data, contentType);
+        }
       } else {
         destRel = destDir ? `${destDir}/${targetName}` : targetName;
         const fullDest = resolveSafeSubpath(INTERNAL_ROOT, destRel);
@@ -816,8 +884,12 @@ export async function transferCloudFiles(
           (payload.sourceAccountId ?? null) === (payload.destAccountId ?? null) &&
           destRel === cleanSrc;
         if (!isSameLocation) {
-          if (srcWebDav) {
-            await deleteWebDavItem(srcWebDav, cleanSrc);
+          if (srcRemote) {
+            if (srcRemote.providerId === 'cloud_sftp') {
+              await deleteSftpItem(srcRemote, cleanSrc);
+            } else {
+              await deleteWebDavItem(srcRemote, cleanSrc);
+            }
           } else {
             const fullSrc = resolveSafeSubpath(INTERNAL_ROOT, cleanSrc);
             await fsp.unlink(fullSrc);
@@ -938,6 +1010,8 @@ export async function configureCloudAccount(input: {
   endpointUrl?: string;
   username?: string;
   password?: string;
+  privateKey?: string;
+  passphrase?: string;
   hostKeyFingerprint?: string;
   acknowledgeInsecureFtp?: boolean;
   allowLocalNetwork?: boolean;
@@ -945,7 +1019,7 @@ export async function configureCloudAccount(input: {
 }): Promise<CloudAccount> {
   if ((input.providerId as string) === 'cloud_sandbox') {
     throw new Error(
-      'Fake/sandbox cloud connections are disabled. Connect a real WebDAV server or Google Drive account instead.'
+      'Fake/sandbox cloud connections are disabled. Connect a real WebDAV, SFTP, or Google Drive account instead.'
     );
   }
 
@@ -1016,6 +1090,62 @@ export async function configureCloudAccount(input: {
     const updated: CloudAccount = { ...tempAccount, status, statusDetail };
     saveCloudAccount(db, updated);
     return updated;
+  } else if (input.providerId === 'cloud_sftp') {
+    const cleanEndpoint = (input.endpointUrl || '').trim();
+    const ep = parseSftpEndpoint(cleanEndpoint);
+    const username = (input.username || '').trim();
+    if (!username) {
+      throw new Error('SFTP username is required.');
+    }
+    if (!input.password && !input.privateKey?.trim()) {
+      throw new Error('Provide either an SFTP password or an SSH private key.');
+    }
+    const trustedFingerprint = (input.hostKeyFingerprint || '').trim();
+    const allowLocalNetwork = Boolean(input.allowLocalNetwork);
+    const canonicalEndpoint = `sftp://${ep.host}:${ep.port}${ep.basePath === '/' ? '' : ep.basePath}`;
+
+    // Verify live SFTP handshake & host-key fingerprint BEFORE saving account
+    const verified = await testSftpConnectionDirect({
+      endpointUrl: canonicalEndpoint,
+      credentials: {
+        username,
+        password: input.password || undefined,
+        privateKey: input.privateKey?.trim() || undefined,
+        passphrase: input.passphrase || undefined,
+      },
+      expectedHostKeyFingerprint: trustedFingerprint || null,
+      allowLocalNetwork,
+    });
+
+    const account: CloudAccount = {
+      id,
+      providerId: 'cloud_sftp',
+      providerName: catalogItem.name,
+      displayName: input.displayName.trim() || `${username}@${ep.host}`,
+      accountIdentity: `${username}@${ep.host}:${ep.port}`,
+      endpointUrl: canonicalEndpoint,
+      status: 'connected',
+      statusDetail: `Verified SFTP (SSH2) — ${verified.hostKeyFingerprint}${allowLocalNetwork ? ' (LAN opt-in)' : ''}`,
+      isDefaultUpload: false,
+      isEncryptedTransport: true,
+      allowLocalNetwork,
+      credentialStorage: 'server_vault',
+      hostKeyFingerprint: verified.hostKeyFingerprint,
+      lastSyncedAt: now,
+      createdAt: now,
+    };
+    const secretPayload: Record<string, string> = {
+      username,
+      password: input.password ?? '',
+    };
+    if (input.privateKey?.trim()) {
+      secretPayload.privateKey = input.privateKey.trim();
+    }
+    if (input.passphrase) {
+      secretPayload.passphrase = input.passphrase;
+    }
+    saveCloudAccount(db, account, secretPayload);
+    return account;
   } else {
     status = 'not_configured';
     statusDetail =
@@ -1099,11 +1229,13 @@ export async function runSyncPair(pairId: string): Promise<{
   let downloadedCount = 0;
   const conflicts: SyncConflictItem[] = [];
 
-  if (pair.remoteProviderId === 'cloud_webdav') {
-    // Real live WebDAV sync (SHA-256 content hash comparison)
+  if (pair.remoteProviderId === 'cloud_webdav' || pair.remoteProviderId === 'cloud_sftp') {
+    const isSftp = pair.remoteProviderId === 'cloud_sftp';
     const remoteBaseRel = normalizeRelPath(pair.remotePath || '');
     const localMap = await indexLocalFiles(localDir);
-    const remoteEntries = await listWebDavDirectory(account, remoteBaseRel);
+    const remoteEntries = isSftp
+      ? await listSftpDirectory(account, remoteBaseRel)
+      : await listWebDavDirectory(account, remoteBaseRel);
     const remoteFiles = new Map<string, StorageItem>();
     for (const item of remoteEntries) {
       if (!item.isDirectory) {
@@ -1116,7 +1248,6 @@ export async function runSyncPair(pairId: string): Promise<{
 
     const allKeys = new Set([...localMap.keys(), ...remoteFiles.keys()]);
     for (const rel of allKeys) {
-      // Only handle direct children in WebDAV root/target folder for predictable flat sync
       if (rel.includes('/')) continue;
       const loc = localMap.get(rel);
       const rem = remoteFiles.get(rel);
@@ -1124,7 +1255,11 @@ export async function runSyncPair(pairId: string): Promise<{
       if (loc && !rem) {
         if (pair.direction === 'upload' || pair.direction === 'two_way') {
           const buf = await fsp.readFile(loc.full);
-          await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+          if (isSftp) {
+            await uploadSftpFile(account, remoteBaseRel ? `${remoteBaseRel}/${rel}` : rel, buf);
+          } else {
+            await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+          }
           uploadedCount++;
         }
         continue;
@@ -1132,7 +1267,9 @@ export async function runSyncPair(pairId: string): Promise<{
 
       if (!loc && rem) {
         if (pair.direction === 'download' || pair.direction === 'two_way') {
-          const dl = await downloadWebDavFile(account, rem.path);
+          const dl = isSftp
+            ? await downloadSftpFile(account, rem.path)
+            : await downloadWebDavFile(account, rem.path);
           const dst = resolveSafeSubpath(localDir, rel);
           await fsp.mkdir(path.dirname(dst), { recursive: true });
           await fsp.writeFile(dst, dl.buffer);
@@ -1142,12 +1279,18 @@ export async function runSyncPair(pairId: string): Promise<{
       }
 
       if (loc && rem) {
-        const dl = await downloadWebDavFile(account, rem.path);
+        const dl = isSftp
+          ? await downloadSftpFile(account, rem.path)
+          : await downloadWebDavFile(account, rem.path);
         const remHash = crypto.createHash('sha256').update(dl.buffer).digest('hex');
         if (loc.sha256 !== remHash) {
           if (pair.conflictPolicy === 'keep_local') {
             const buf = await fsp.readFile(loc.full);
-            await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+            if (isSftp) {
+              await uploadSftpFile(account, remoteBaseRel ? `${remoteBaseRel}/${rel}` : rel, buf);
+            } else {
+              await uploadWebDavFile(account, remoteBaseRel, rel, buf);
+            }
             uploadedCount++;
           } else if (pair.conflictPolicy === 'keep_remote') {
             await fsp.writeFile(loc.full, dl.buffer);
@@ -1166,7 +1309,7 @@ export async function runSyncPair(pairId: string): Promise<{
               localModifiedAt: loc.mtime,
               remoteSize: dl.buffer.length,
               remoteModifiedAt: rem.modifiedAt,
-              reason: 'SHA-256 content hash differs between local and WebDAV copies.',
+              reason: `SHA-256 content hash differs between local and ${isSftp ? 'SFTP' : 'WebDAV'} copies.`,
             });
           }
         }

@@ -10,7 +10,10 @@ import {
   Radio,
   Server,
   ShieldAlert,
+  ShieldCheck,
   Square,
+  UploadCloud,
+  Users,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { generateQrMatrix } from '../../lib/exifAndMediaEngine';
@@ -22,7 +25,7 @@ export const LAN_SHARE_STATUS_EVENT = 'zmanager-lan-share-changed';
 const NET_TABS = [
   { id: 'lan_share', label: 'LAN HTTP Share & QR' },
   { id: 'diagnostics', label: 'Connection Diagnostics' },
-  { id: 'protocols', label: 'FTP / SFTP / WebDAV Status' },
+  { id: 'protocols', label: 'SFTP / WebDAV / SMB Status' },
 ] as const;
 
 type NetTab = (typeof NET_TABS)[number]['id'];
@@ -78,6 +81,7 @@ export function NetworkToolsWorkspace({
   }, [initialTab]);
   const [shareFolder, setShareFolder] = useState('');
   const [ttlMinutes, setTtlMinutes] = useState(15);
+  const [allowUpload, setAllowUpload] = useState(false);
   const [confirmUnencryptedHttp, setConfirmUnencryptedHttp] = useState(false);
   const [lanStatus, setLanStatus] = useState<LanShareStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -85,7 +89,6 @@ export function NetworkToolsWorkspace({
   const cleanShareFolder = shareFolder.trim().replace(/^\/+|\/+$/g, '');
   const isValidSubfolder = Boolean(cleanShareFolder && cleanShareFolder !== '.');
 
-  // Diagnostics
   const [diagResult, setDiagResult] = useState<{
     ok: boolean;
     latencyMs: number;
@@ -136,9 +139,18 @@ export function NetworkToolsWorkspace({
     }
     setBusy(true);
     try {
-      const res = await api.toolsLanShareStart({ folderPath: cleanShareFolder, ttlMinutes });
+      const res = await api.toolsLanShareStart({
+        folderPath: cleanShareFolder,
+        ttlMinutes,
+        allowUpload,
+      });
       broadcastLanStatus(res.status);
-      onNotify('Token-protected read-only LAN share server started.', 'success');
+      onNotify(
+        allowUpload
+          ? 'Token-protected LAN share started with Two-Way Receive enabled.'
+          : 'Token-protected read-only LAN share server started.',
+        'success'
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to start LAN share', 'error');
     } finally {
@@ -203,7 +215,7 @@ export function NetworkToolsWorkspace({
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2 text-sm font-bold">
                 <Radio className={`w-4 h-4 ${lanStatus?.active ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
-                Local HTTP LAN File Server (Read-Only)
+                Local HTTP LAN File Server ({lanStatus?.allowUpload ? 'Two-Way Receive' : 'Read-Only'})
               </div>
               <span
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
@@ -227,7 +239,7 @@ export function NetworkToolsWorkspace({
                 <span>Unencrypted Local HTTP Warning</span>
               </div>
               <p className="text-[11px] leading-relaxed">
-                LAN Share serves files over plain <code className="font-mono">http://</code> on your local Wi-Fi/LAN interface only (cellular and VPN interfaces are excluded). Traffic is <strong>not encrypted</strong> — use only on trusted networks. Sharing is strictly read-only, rotates its random token every session, and stops when you close ZManager, stop manually, or after 15 min idle.
+                LAN Share serves files over plain <code className="font-mono">http://</code> on your local Wi-Fi/LAN interface only (cellular and VPN interfaces are excluded). Traffic is <strong>not encrypted</strong> — use only on trusted networks. Access token rotates every session and stops when you close ZManager, stop manually, or after 15 min idle.
               </p>
             </div>
 
@@ -274,17 +286,32 @@ export function NetworkToolsWorkspace({
             </div>
 
             {!lanStatus?.active && (
-              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={confirmUnencryptedHttp}
-                  onChange={(e) => setConfirmUnencryptedHttp(e.target.checked)}
-                  className="w-4 h-4 mt-0.5 rounded accent-cyan-600"
-                />
-                <span>
-                  I confirm this is a trusted local Wi-Fi/LAN network and understand LAN Share uses unencrypted HTTP (read-only).
-                </span>
-              </label>
+              <div className="space-y-2">
+                <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowUpload}
+                    onChange={(e) => setAllowUpload(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 rounded accent-cyan-600"
+                  />
+                  <span className="inline-flex items-center gap-1.5 flex-wrap">
+                    <UploadCloud className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
+                    <strong>Enable Two-Way Receive (Opt-in):</strong> allow LAN browsers with the session token to upload files (≤50 MB, non-overwriting) into this subfolder.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnencryptedHttp}
+                    onChange={(e) => setConfirmUnencryptedHttp(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 rounded accent-cyan-600"
+                  />
+                  <span>
+                    I confirm this is a trusted local Wi-Fi/LAN network and understand LAN Share uses unencrypted HTTP.
+                  </span>
+                </label>
+              </div>
             )}
 
             <div className="flex flex-wrap items-center gap-3">
@@ -327,7 +354,7 @@ export function NetworkToolsWorkspace({
                     </span>
                   )}
                   <span>
-                    <strong>Mode:</strong> Read-Only
+                    <strong>Mode:</strong> {lanStatus.allowUpload ? 'Two-Way (Download + Upload)' : 'Read-Only'}
                   </span>
                 </div>
                 <div className="font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 break-all">
@@ -347,10 +374,23 @@ export function NetworkToolsWorkspace({
                     <Copy className="w-3.5 h-3.5" /> Copy URL
                   </button>
                   <span className="text-slate-500">
-                    Requests: {lanStatus.requestsCount} · Downloads: {lanStatus.downloadsCount} · Expires:{' '}
+                    Requests: {lanStatus.requestsCount} · Downloads: {lanStatus.downloadsCount}
+                    {lanStatus.allowUpload ? ` · Uploads: ${lanStatus.uploadsCount ?? 0}` : ''} · Expires:{' '}
                     {lanStatus.expiresAt ? new Date(lanStatus.expiresAt).toLocaleTimeString() : '—'}
                   </span>
                 </div>
+                {lanStatus.connectedPeers && lanStatus.connectedPeers.length > 0 && (
+                  <div className="rounded-xl bg-white/80 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1">
+                    <div className="font-bold flex items-center gap-1 text-[11px]">
+                      <Users className="w-3.5 h-3.5 text-cyan-600" /> Recent Authenticated Peers ({lanStatus.connectedPeers.length})
+                    </div>
+                    {lanStatus.connectedPeers.slice(0, 5).map((peer) => (
+                      <div key={peer.ip} className="text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                        {peer.ip} · {new Date(peer.lastSeenAt).toLocaleTimeString()}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -361,7 +401,7 @@ export function NetworkToolsWorkspace({
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3 text-xs">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 font-bold text-sm">
-              <Activity className="w-4 h-4 text-cyan-600" /> Local Backend & Network Diagnostics
+              <Activity className="w-4 h-4 text-cyan-600" /> Local Backend &amp; Network Diagnostics
             </div>
             <button
               type="button"
@@ -413,15 +453,32 @@ export function NetworkToolsWorkspace({
               onClick={() => onNavigate('cloud')}
               className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-semibold shrink-0"
             >
-              Open Cloud & WebDAV
+              Open Cloud &amp; WebDAV
+            </button>
+          </div>
+          <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="font-bold flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300">
+                <ShieldCheck className="w-4 h-4" /> SFTP / SSH2 (Fully Implemented with Host-Key Pinning)
+              </div>
+              <p className="text-slate-600 dark:text-slate-300 mt-0.5">
+                Real SSH2 SFTP client powered by <code className="font-mono">ssh2</code> with explicit SHA-256 host-key pinning, password or PEM key auth, SSRF guard, and full folder/file operations.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('cloud')}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white font-semibold shrink-0"
+            >
+              Configure SFTP
             </button>
           </div>
           <div className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50/40 dark:bg-amber-950/20 p-4 space-y-1.5">
             <div className="font-bold flex items-center gap-1.5 text-amber-800 dark:text-amber-300">
-              <Server className="w-4 h-4" /> FTP / FTPS / SFTP / SMB (Not Bundled)
+              <Server className="w-4 h-4" /> SMB / CIFS &amp; FTP / FTPS (Not Bundled)
             </div>
             <p className="text-slate-600 dark:text-slate-300">
-              Dedicated FTP, SFTP (SSH2), and SMB/CIFS protocol clients are not bundled in this local runtime and are never mocked. Use WebDAV for remote server browsing or LAN HTTP Share for local transfers.
+              Dedicated SMB/CIFS and legacy FTP/FTPS protocol clients are not bundled in this runtime and are never mocked. Use SFTP (SSH2), WebDAV, or Token-Protected LAN HTTP Share instead.
             </p>
           </div>
         </div>

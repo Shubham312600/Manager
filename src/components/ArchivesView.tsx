@@ -83,7 +83,7 @@ export const ArchivesView: React.FC<ArchivesViewProps> = ({
             Archive Manager
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Inspect, verify integrity, and extract ZIP, TAR, and GZ archives safely
+            Inspect, verify integrity, and extract ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, GZ, BZ2, and XZ archives safely
           </p>
         </div>
         <div className="flex items-center gap-2">

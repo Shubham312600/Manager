@@ -74,6 +74,15 @@ export const WebDavLogo: React.FC<{ className?: string }> = ({ className = 'w-7 
   </svg>
 );
 
+export const SftpLogo: React.FC<{ className?: string }> = ({ className = 'w-7 h-7' }) => (
+  <svg viewBox="0 0 48 48" className={className} aria-hidden="true" fill="none">
+    <rect x="6" y="8" width="36" height="32" rx="8" stroke="currentColor" strokeWidth="3" />
+    <path d="M14 20l5 4-5 4" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M23 28h10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+    <circle cx="34" cy="16" r="3" fill="currentColor" />
+  </svg>
+);
+
 export const ManagerFolderLogo: React.FC<{ className?: string }> = ({ className = 'w-9 h-9' }) => (
   <svg viewBox="0 0 48 48" className={className} aria-hidden="true">
     <defs>
@@ -106,6 +115,8 @@ export const ProviderGlyph: React.FC<{
       return <DropboxLogo className={className} />;
     case 'cloud_webdav':
       return <WebDavLogo className={`${className} text-slate-900 dark:text-sky-300`} />;
+    case 'cloud_sftp':
+      return <SftpLogo className={`${className} text-emerald-600 dark:text-emerald-400`} />;
     default:
       return <ManagerFolderLogo className={className} />;
   }

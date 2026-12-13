@@ -335,7 +335,10 @@ export function ApkToolsWorkspace({
           )}
 
           {!loading && report && tab === 'permissions' && (
-            <div className="space-y-2">
+            <div className="space-y-3">
+              <div className="rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 px-3.5 py-2.5 text-[11px] text-blue-900 dark:text-blue-200">
+                <strong>Static Manifest Declarations Only:</strong> These permissions are declared in <code className="font-mono">AndroidManifest.xml</code>. Current runtime grant status cannot be inferred from an APK file alone and requires querying Android <code className="font-mono">PackageManager</code> on an installed app.
+              </div>
               <div className="text-xs font-semibold">
                 {report.permissions.length} Declared Manifest Permission(s)
               </div>
@@ -353,8 +356,12 @@ export function ApkToolsWorkspace({
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
                           p.severity === 'special'
                             ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                            : p.severity === 'signature'
+                            ? 'bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300'
                             : p.severity === 'dangerous'
                             ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                            : p.severity === 'custom'
+                            ? 'bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300'
                             : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
                         }`}
                       >
@@ -369,6 +376,34 @@ export function ApkToolsWorkspace({
 
           {!loading && report && tab === 'signature' && (
             <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-950">
+                  <div className="text-[10px] uppercase text-slate-500 font-semibold">1. Certificate Parsed</div>
+                  <div className={`font-bold mt-0.5 ${report.signatureSchemesDetected.certificateParsed ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500'}`}>
+                    {report.signatureSchemesDetected.certificateParsed
+                      ? `Yes (${report.signatureSchemesDetected.signerCount} signer cert${report.signatureSchemesDetected.signerCount === 1 ? '' : 's'})`
+                      : 'No X.509 cert parsed'}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-amber-200 dark:border-amber-800/70 p-3.5 bg-amber-50/40 dark:bg-amber-950/20">
+                  <div className="text-[10px] uppercase text-amber-700 dark:text-amber-300 font-semibold">2. Cryptographic Verification</div>
+                  <div className="font-bold mt-0.5 text-amber-900 dark:text-amber-200">
+                    Not Verified Offline
+                  </div>
+                  <div className="text-[10px] text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                    Requires Android PackageManager or apksigner
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-950">
+                  <div className="text-[10px] uppercase text-slate-500 font-semibold">3. Signer Trust Policy</div>
+                  <div className="font-bold mt-0.5 text-slate-800 dark:text-slate-200">
+                    {report.signatureSchemesDetected.signerTrustState === 'unsigned'
+                      ? 'Unsigned Archive'
+                      : 'Unpinned (Inspect SHA-256)'}
+                  </div>
+                </div>
+              </div>
+
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-2">
                 <div className="flex items-center gap-2 font-bold">
                   <ShieldCheck className="w-4 h-4 text-emerald-600" />
@@ -379,9 +414,12 @@ export function ApkToolsWorkspace({
               </div>
               {report.certificates.map((c, idx) => (
                 <div key={idx} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-1.5">
-                  <div className="font-bold">{c.sourceEntry} ({c.publicKeyType})</div>
+                  <div className="font-bold">
+                    {c.sourceEntry} ({c.publicKeyType}) {c.isSelfSigned ? '· Self-Signed' : ''}
+                  </div>
                   <div><span className="text-slate-500">Subject:</span> {c.subject}</div>
                   <div><span className="text-slate-500">Issuer:</span> {c.issuer}</div>
+                  <div><span className="text-slate-500">Serial:</span> <span className="font-mono">{c.serialNumber}</span></div>
                   <div><span className="text-slate-500">Validity:</span> {c.validFrom} → {c.validTo}</div>
                   <div className="font-mono text-[11px] break-all"><span className="text-slate-500">SHA-256:</span> {c.fingerprint256}</div>
                 </div>
@@ -390,15 +428,56 @@ export function ApkToolsWorkspace({
           )}
 
           {!loading && report && tab === 'manifest' && (
-            <pre className="rounded-2xl bg-slate-950 text-emerald-200 p-4 text-[11px] font-mono overflow-auto max-h-96">
-              {report.manifestXmlPreview}
-            </pre>
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold">
+                  Debuggable: {report.debuggable === null ? 'Not declared' : String(report.debuggable)}
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold">
+                  Allow Backup: {report.allowBackup === null ? 'Not declared' : String(report.allowBackup)}
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-semibold">
+                  Cleartext Traffic: {report.usesCleartextTraffic === null ? 'Default' : String(report.usesCleartextTraffic)}
+                </span>
+              </div>
+              {report.components.length > 0 && (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 overflow-hidden">
+                  <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs font-bold">
+                    Declared Components ({report.components.length})
+                  </div>
+                  <div className="divide-y divide-slate-200/70 dark:divide-slate-800 max-h-56 overflow-y-auto text-xs">
+                    {report.components.map((comp, idx) => (
+                      <div key={`${comp.type}-${comp.name}-${idx}`} className="px-4 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="uppercase text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 mr-2">
+                            {comp.type}
+                          </span>
+                          <span className="font-mono text-[11px] break-all">{comp.name}</span>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                            comp.exported === true
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          {comp.exported === true ? 'exported=true' : comp.exported === false ? 'exported=false' : 'implicit'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <pre className="rounded-2xl bg-slate-950 text-emerald-200 p-4 text-[11px] font-mono overflow-auto max-h-96">
+                {report.manifestXmlPreview}
+              </pre>
+            </div>
           )}
 
           {!loading && report && tab === 'dex' && (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               <div className="text-[11px] text-slate-500">
-                Real DEX binary header analysis (does not perform Java/Smali decompilation).
+                Real DEX binary header, class descriptor, and string table index inspection (does not claim Java/Kotlin/Smali source decompilation).
               </div>
               {report.dexFiles.length === 0 ? (
                 <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 text-xs text-slate-500">
@@ -406,15 +485,43 @@ export function ApkToolsWorkspace({
                 </div>
               ) : (
                 report.dexFiles.map((d) => (
-                  <div key={d.entryName} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    <div><span className="text-slate-500">File:</span> <strong>{d.entryName}</strong></div>
-                    <div><span className="text-slate-500">DEX Version:</span> <strong>{d.version}</strong></div>
-                    <div><span className="text-slate-500">Methods:</span> <strong>{d.methodIdsCount.toLocaleString()}</strong></div>
-                    <div><span className="text-slate-500">Classes:</span> <strong>{d.classDefsCount.toLocaleString()}</strong></div>
-                    <div><span className="text-slate-500">Strings:</span> {d.stringIdsCount.toLocaleString()}</div>
-                    <div><span className="text-slate-500">Fields:</span> {d.fieldIdsCount.toLocaleString()}</div>
-                    <div><span className="text-slate-500">Size:</span> {formatBytes(d.fileSize)}</div>
-                    <div><span className="text-slate-500">Adler32:</span> <span className="font-mono">{d.checksumAdler32}</span></div>
+                  <div key={d.entryName} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div><span className="text-slate-500">File:</span> <strong>{d.entryName}</strong></div>
+                      <div><span className="text-slate-500">DEX Version:</span> <strong>{d.version}</strong></div>
+                      <div><span className="text-slate-500">Methods:</span> <strong>{d.methodIdsCount.toLocaleString()}</strong></div>
+                      <div><span className="text-slate-500">Classes:</span> <strong>{d.classDefsCount.toLocaleString()}</strong></div>
+                      <div><span className="text-slate-500">Strings:</span> {d.stringIdsCount.toLocaleString()}</div>
+                      <div><span className="text-slate-500">Fields:</span> {d.fieldIdsCount.toLocaleString()}</div>
+                      <div><span className="text-slate-500">Size:</span> {formatBytes(d.fileSize)}</div>
+                      <div><span className="text-slate-500">Adler32:</span> <span className="font-mono">{d.checksumAdler32}</span></div>
+                    </div>
+                    {d.sampleClasses && d.sampleClasses.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                          Class Definitions Index Sample ({d.sampleClasses.length} of {d.classDefsCount})
+                        </div>
+                        <div className="max-h-36 overflow-y-auto rounded-xl bg-slate-50 dark:bg-slate-900 p-2.5 font-mono text-[11px] space-y-0.5">
+                          {d.sampleClasses.map((cls, i) => (
+                            <div key={`${cls}-${i}`} className="truncate">{cls}</div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {d.sampleStrings && d.sampleStrings.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                          String Pool Sample ({d.sampleStrings.length} of {d.stringIdsCount})
+                        </div>
+                        <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto">
+                          {d.sampleStrings.map((str, i) => (
+                            <span key={`${i}-${str.slice(0, 12)}`} className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] break-all">
+                              {str}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -429,16 +536,26 @@ export function ApkToolsWorkspace({
                 </div>
               ) : (
                 report.nativeLibs.map((group) => (
-                  <div key={group.abi} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-2">
+                  <div key={group.abi} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-2.5">
                     <div className="flex justify-between text-xs font-bold">
                       <span>ABI: {group.abi} ({group.libraries.length} libraries)</span>
                       <span>{formatBytes(group.totalBytes)}</span>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-xl border border-slate-200/70 dark:border-slate-800">
                       {group.libraries.map((lib) => (
-                        <span key={lib.path} className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-mono">
-                          {lib.name} ({formatBytes(lib.uncompressedSize)})
-                        </span>
+                        <div key={lib.path} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                            {lib.name}{' '}
+                            <span className="text-slate-500 font-normal">({formatBytes(lib.uncompressedSize)})</span>
+                          </div>
+                          {lib.elf ? (
+                            <span className="px-2 py-0.5 rounded-lg bg-cyan-50 dark:bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 font-mono text-[10px]">
+                              {lib.elf.bits} · {lib.elf.machine} · {lib.elf.elfType} · {lib.elf.sectionHeaderCount} sections
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">ELF header unavailable</span>
+                          )}
+                        </div>
                       ))}
                     </div>
                   </div>
@@ -504,13 +621,18 @@ export function ApkToolsWorkspace({
           {compareReport && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-2">
               <div className="font-bold">
-                Size Delta: {compareReport.sizeDeltaBytes >= 0 ? '+' : ''}
+                Size Delta: {compareReport.sizeDeltaBytes >= 0 ? '+' : '-'}
                 {formatBytes(Math.abs(compareReport.sizeDeltaBytes))} · DEX Methods Delta:{' '}
                 {compareReport.methodCountDelta >= 0 ? '+' : ''}
                 {compareReport.methodCountDelta}
               </div>
+              <div className={compareReport.signingCertChanged ? 'text-amber-700 dark:text-amber-300 font-semibold' : 'text-emerald-700 dark:text-emerald-300'}>
+                Signing Certificate Fingerprints:{' '}
+                {compareReport.signingCertChanged ? 'Changed / Mismatched between builds' : 'Identical (or both unsigned)'}
+              </div>
               <div>Added Permissions: {compareReport.addedPermissions.join(', ') || 'None'}</div>
               <div>Removed Permissions: {compareReport.removedPermissions.join(', ') || 'None'}</div>
+              <div>Added ABIs: {compareReport.addedAbis.join(', ') || 'None'} · Removed ABIs: {compareReport.removedAbis.join(', ') || 'None'}</div>
               <div>
                 Entries Added: {compareReport.addedEntriesCount} · Entries Removed: {compareReport.removedEntriesCount}
               </div>

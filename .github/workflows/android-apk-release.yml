@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Semantic version tag (e.g. v2.2.1). Must match package.json, package-lock.json, build.gradle, CHANGELOG.md, and README.md.'
+        description: 'Semantic version tag (e.g. v2.4.0). Must match package.json, package-lock.json, build.gradle, CHANGELOG.md, and README.md.'
         required: true
-        default: 'v2.2.1'
+        default: 'v2.4.0'
       prerelease:
         description: 'Mark GitHub Release as a pre-release (never marked latest)'
         required: false

@@ -8,6 +8,7 @@ export type ToolImplementationStatus =
 
 export type ToolAvailabilityState =
   | 'available'
+  | 'limited_support'
   | 'requires_permission'
   | 'requires_configuration'
   | 'android_only';
@@ -57,6 +58,7 @@ export interface ToolAvailabilityResult {
 
 export const DEFAULT_CATEGORY_ORDER: ToolCategoryId[] = [
   'files',
+  'pdf',
   'apk',
   'archive',
   'media',
@@ -77,6 +79,17 @@ export const TOOL_CATEGORIES: Record<ToolCategoryId, ToolCategoryMeta> = {
     accentText: 'text-blue-600 dark:text-sky-400',
     shortcutTileBg: 'bg-[#e7f1ff] dark:bg-[#132544]',
     shortcutIconColor: 'text-[#2563eb] dark:text-sky-400',
+  },
+  pdf: {
+    id: 'pdf',
+    name: 'PDF & Document Studio',
+    shortName: 'PDF',
+    subtitle: 'Inspect, merge, split, rotate and render PDFs locally',
+    iconName: 'FileText',
+    accentBg: 'bg-rose-500/12 dark:bg-rose-500/20',
+    accentText: 'text-rose-600 dark:text-rose-400',
+    shortcutTileBg: 'bg-[#ffe9ec] dark:bg-[#38141d]',
+    shortcutIconColor: 'text-[#e11d48] dark:text-rose-400',
   },
   apk: {
     id: 'apk',
@@ -359,6 +372,107 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     badge: 'New',
     target: { kind: 'workspace', workspaceId: 'batch_organizer' },
   },
+  {
+    id: 'file_version_history',
+    name: 'File Version History',
+    shortDescription: 'Local snapshots & restore',
+    fullDescription: 'Create SHA-256 verified point-in-time snapshots of local app-managed files, compare sizes, and restore safely with automatic pre-restore backups.',
+    category: 'files',
+    iconName: 'History',
+    iconTint: 'bg-blue-500/12 text-blue-600 dark:text-sky-400',
+    keywords: ['version', 'history', 'snapshot', 'restore', 'backup', 'rollback'],
+    supportedFileTypes: ['*'],
+    requiredPermissions: ['Storage Read/Write'],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'file_version_history' },
+  },
+
+  /* ==================== 1B. PDF & DOCUMENT STUDIO (5) ==================== */
+  {
+    id: 'pdf_inspector',
+    name: 'PDF Inspector',
+    shortDescription: 'Pages, metadata & text check',
+    fullDescription: 'Inspect local PDF page counts, dimensions, rotation, encryption flags, document metadata, and text-vs-scanned detection without uploading files.',
+    category: 'pdf',
+    iconName: 'FileText',
+    iconTint: 'bg-rose-500/12 text-rose-600 dark:text-rose-400',
+    keywords: ['pdf', 'inspect', 'metadata', 'pages', 'document', 'scanned', 'ocr'],
+    supportedFileTypes: ['pdf'],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'pdf_studio', initialTab: 'inspect' },
+    featuredInCategory: true,
+  },
+  {
+    id: 'pdf_merge',
+    name: 'Merge PDFs',
+    shortDescription: 'Combine PDFs in order',
+    fullDescription: 'Combine two or more local PDF documents into a single non-destructive PDF file with custom ordering.',
+    category: 'pdf',
+    iconName: 'FilePlus2',
+    iconTint: 'bg-rose-500/12 text-rose-600 dark:text-rose-400',
+    keywords: ['pdf', 'merge', 'combine', 'join', 'document'],
+    supportedFileTypes: ['pdf'],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'pdf_studio', initialTab: 'merge' },
+    featuredInCategory: true,
+  },
+  {
+    id: 'pdf_split_extract',
+    name: 'Split & Extract PDF',
+    shortDescription: 'Extract page ranges',
+    fullDescription: 'Extract specific page ranges (e.g. 1-3, 5) from a local PDF into a new document while preserving the original file.',
+    category: 'pdf',
+    iconName: 'Scissors',
+    iconTint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    keywords: ['pdf', 'split', 'extract', 'pages', 'range'],
+    supportedFileTypes: ['pdf'],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'pdf_studio', initialTab: 'split' },
+    featuredInCategory: true,
+  },
+  {
+    id: 'pdf_rotate_reorder',
+    name: 'Rotate & Reorder PDF',
+    shortDescription: 'Rotate, sort & trim pages',
+    fullDescription: 'Rotate individual PDF pages by 90°, reorder or remove pages, and export a new PDF locally.',
+    category: 'pdf',
+    iconName: 'RotateCw',
+    iconTint: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
+    keywords: ['pdf', 'rotate', 'reorder', 'pages', 'organize'],
+    supportedFileTypes: ['pdf'],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    target: { kind: 'workspace', workspaceId: 'pdf_studio', initialTab: 'rotate' },
+    featuredInCategory: true,
+  },
+  {
+    id: 'pdf_to_images',
+    name: 'PDF to PNG / JPEG',
+    shortDescription: 'Render pages as images',
+    fullDescription: 'Render local PDF pages directly to PNG or JPEG images using pdf.js and Canvas at selectable DPI scale.',
+    category: 'pdf',
+    iconName: 'FileImage',
+    iconTint: 'bg-pink-500/12 text-pink-600 dark:text-pink-400',
+    keywords: ['pdf', 'png', 'jpeg', 'jpg', 'export', 'render', 'image'],
+    supportedFileTypes: ['pdf'],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'pdf_studio', initialTab: 'export_images' },
+  },
 
   /* ==================== 2. APK & ANDROID TOOLS (10) ==================== */
   {
@@ -526,13 +640,13 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   {
     id: 'archive_manager',
     name: 'Archive Manager',
-    shortDescription: 'ZIP, TAR, TAR.GZ, GZIP',
-    fullDescription: 'Browse, create, test, and extract ZIP, TAR, TAR.GZ, and GZIP archives with Zip-Slip, symlink, and decompression-bomb guards.',
+    shortDescription: 'ZIP, 7Z, TAR, GZ, BZ2, XZ',
+    fullDescription: 'Browse, create, test, and extract ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, GZIP, BZIP2, and XZ archives with Zip-Slip, symlink, and decompression-bomb guards.',
     category: 'archive',
     iconName: 'Archive',
     iconTint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-    keywords: ['zip', 'tar', 'tar.gz', 'gzip', 'archive', 'extract', 'compress'],
-    supportedFileTypes: ['zip', 'tar', 'tgz', 'gz'],
+    keywords: ['zip', '7z', 'tar', 'tar.gz', 'gzip', 'bzip2', 'xz', 'archive', 'extract', 'compress'],
+    supportedFileTypes: ['zip', '7z', 'tar', 'tgz', 'gz', 'bz2', 'xz'],
     requiredPermissions: ['Storage Read/Write'],
     platformRequirements: 'all',
     implementationStatus: 'fully_implemented',
@@ -543,12 +657,12 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     id: 'batch_extract',
     name: 'Extract Multiple',
     shortDescription: 'Batch extraction',
-    fullDescription: 'Select multiple ZIP/TAR/TAR.GZ/GZIP archives and extract them sequentially into organized subfolders with overwrite safety.',
+    fullDescription: 'Select multiple ZIP/7Z/TAR/TAR.GZ/BZ2/XZ archives and extract them sequentially into organized subfolders with overwrite safety.',
     category: 'archive',
     iconName: 'FolderUp',
     iconTint: 'bg-purple-500/12 text-purple-600 dark:text-purple-400',
-    keywords: ['batch', 'extract', 'multiple', 'unzip', 'untar'],
-    supportedFileTypes: ['zip', 'tar', 'tgz', 'gz'],
+    keywords: ['batch', 'extract', 'multiple', 'unzip', 'untar', '7z'],
+    supportedFileTypes: ['zip', '7z', 'tar', 'tgz', 'gz', 'bz2', 'xz'],
     requiredPermissions: ['Storage Read/Write'],
     platformRequirements: 'all',
     implementationStatus: 'fully_implemented',
@@ -560,12 +674,12 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     id: 'archive_integrity',
     name: 'Archive Integrity',
     shortDescription: 'Verify & check archives',
-    fullDescription: 'Run streaming integrity checks on ZIP, TAR, TAR.GZ, and GZIP archives to detect corruption, traversal paths, or unsafe links.',
+    fullDescription: 'Run integrity checks on ZIP, 7Z, TAR, TAR.GZ, BZ2, and XZ archives to detect corruption, traversal paths, or unsafe links.',
     category: 'archive',
     iconName: 'ShieldCheck',
     iconTint: 'bg-rose-500/12 text-rose-600 dark:text-rose-400',
-    keywords: ['integrity', 'verify', 'corrupt', 'repair', 'test', 'zip', 'tar'],
-    supportedFileTypes: ['zip', 'tar', 'tgz', 'gz'],
+    keywords: ['integrity', 'verify', 'corrupt', 'repair', 'test', 'zip', '7z', 'tar'],
+    supportedFileTypes: ['zip', '7z', 'tar', 'tgz', 'gz', 'bz2', 'xz'],
     requiredPermissions: ['Storage Read'],
     platformRequirements: 'all',
     implementationStatus: 'fully_implemented',
@@ -593,12 +707,12 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     id: 'archive_search',
     name: 'Archive Content Search',
     shortDescription: 'Search inside archives',
-    fullDescription: 'Search filenames and paths across multiple local ZIP and TAR archives without extracting them first.',
+    fullDescription: 'Search filenames and paths across multiple local ZIP, 7Z, and TAR archives without extracting them first.',
     category: 'archive',
     iconName: 'Search',
     iconTint: 'bg-blue-500/12 text-blue-600 dark:text-sky-400',
-    keywords: ['archive', 'search', 'zip', 'tar', 'find'],
-    supportedFileTypes: ['zip', 'tar', 'tgz', 'gz'],
+    keywords: ['archive', 'search', 'zip', '7z', 'tar', 'find'],
+    supportedFileTypes: ['zip', '7z', 'tar', 'tgz', 'gz', 'bz2', 'xz'],
     requiredPermissions: ['Storage Read'],
     platformRequirements: 'all',
     implementationStatus: 'fully_implemented',
@@ -608,12 +722,12 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     id: 'archive_compare',
     name: 'Archive Comparison',
     shortDescription: 'Compare two archives',
-    fullDescription: 'Compare the file tables and sizes of two ZIP or TAR archives to find added, removed, and modified entries.',
+    fullDescription: 'Compare the file tables and sizes of two ZIP, 7Z, or TAR archives to find added, removed, and modified entries.',
     category: 'archive',
     iconName: 'GitCompare',
     iconTint: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
-    keywords: ['archive', 'compare', 'diff', 'zip', 'tar'],
-    supportedFileTypes: ['zip', 'tar', 'tgz', 'gz'],
+    keywords: ['archive', 'compare', 'diff', 'zip', '7z', 'tar'],
+    supportedFileTypes: ['zip', '7z', 'tar', 'tgz', 'gz', 'bz2', 'xz'],
     requiredPermissions: ['Storage Read'],
     platformRequirements: 'all',
     implementationStatus: 'fully_implemented',
@@ -621,19 +735,18 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   },
   {
     id: 'archive_extended_codecs',
-    name: '7Z / RAR / XZ / BZIP2',
-    shortDescription: 'Codec capability check',
-    fullDescription: 'Inspect server codec availability for 7Z, RAR, BZIP2, and XZ formats. Unsupported native codecs are reported honestly without simulation.',
+    name: '7Z / XZ / BZIP2 / RAR',
+    shortDescription: '7Z/XZ/BZ2 live · RAR status',
+    fullDescription: 'Inspect live codec capabilities: 7Z, BZIP2, XZ, TAR.BZ2, and TAR.XZ run via bundled 7z-wasm; RAR remains unsupported without a proprietary decoder.',
     category: 'archive',
     iconName: 'Info',
     iconTint: 'bg-slate-500/12 text-slate-600 dark:text-slate-300',
-    keywords: ['7z', 'rar', 'bzip2', 'xz', 'codec', 'capabilities'],
-    supportedFileTypes: ['7z', 'rar', 'bz2', 'xz'],
+    keywords: ['7z', 'rar', 'bzip2', 'xz', 'codec', 'capabilities', 'wasm'],
+    supportedFileTypes: ['7z', 'bz2', 'xz', 'rar'],
     requiredPermissions: [],
     platformRequirements: 'all',
-    implementationStatus: 'requires_configuration',
-    badge: 'Setup',
-    limitationsNote: 'Native 7Z, RAR, BZIP2, and XZ binaries/decoders are not bundled in this environment; ZIP, TAR, TAR.GZ, and GZIP are fully supported.',
+    implementationStatus: 'partially_implemented',
+    limitationsNote: '7Z, BZIP2, XZ, TAR.BZ2, and TAR.XZ are live via bundled 7z-wasm; RAR requires an external proprietary decoder and is honestly reported as unsupported.',
     target: { kind: 'workspace', workspaceId: 'archive_pro', initialTab: 'capabilities' },
   },
 
@@ -834,19 +947,18 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   },
   {
     id: 'ftp_sftp_smb',
-    name: 'FTP / SFTP / SMB',
-    shortDescription: 'Protocol setup status',
-    fullDescription: 'View honest driver & configuration status for FTP, SFTP, and SMB protocol clients (not simulated without native drivers).',
+    name: 'SFTP / SMB / FTP Status',
+    shortDescription: 'SFTP live · SMB/FTP status',
+    fullDescription: 'SFTP (SSH2 with SHA-256 host-key pinning) and WebDAV are live in Cloud Manager; SMB/CIFS and legacy FTP/FTPS are not bundled and never mocked.',
     category: 'network',
     iconName: 'Server',
     iconTint: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400',
-    keywords: ['ftp', 'sftp', 'smb', 'ssh', 'samba', 'nas'],
+    keywords: ['ftp', 'sftp', 'smb', 'ssh', 'samba', 'nas', 'ssh2'],
     supportedFileTypes: ['*'],
     requiredPermissions: ['Network'],
     platformRequirements: 'backend',
-    implementationStatus: 'requires_configuration',
-    badge: 'Setup',
-    limitationsNote: 'Native SFTP/SMB/FTP protocol drivers are not installed in this runtime; use WebDAV Manager or LAN HTTP Sharing instead.',
+    implementationStatus: 'partially_implemented',
+    limitationsNote: 'SFTP (SSH2) and WebDAV are live; SMB/CIFS and FTP/FTPS drivers are not bundled in this runtime.',
     target: { kind: 'workspace', workspaceId: 'network_suite', initialTab: 'protocols' },
     featuredInCategory: true,
   },
@@ -1377,7 +1489,7 @@ export function evaluateToolAvailability(
       state: 'requires_configuration',
       label: 'Requires Setup',
       reason: tool.limitationsNote || 'External credentials or protocol drivers are required.',
-      canLaunch: true, // Opens honest diagnostics/setup info screen
+      canLaunch: true,
     };
   }
   if (tool.platformRequirements === 'android' && !env.isNativeAndroid) {
@@ -1385,7 +1497,7 @@ export function evaluateToolAvailability(
       state: 'android_only',
       label: 'Android Only',
       reason: tool.limitationsNote || 'Requires the native Android APK runtime.',
-      canLaunch: true, // Opens screen explaining Android native requirement honestly
+      canLaunch: true,
     };
   }
   if (tool.platformRequirements === 'backend' && !env.hasBackendConnection && !env.isNativeAndroid) {
@@ -1393,6 +1505,14 @@ export function evaluateToolAvailability(
       state: 'requires_configuration',
       label: 'Backend Required',
       reason: 'Start the local backend server with "npm run dev" to use this tool.',
+      canLaunch: true,
+    };
+  }
+  if (tool.implementationStatus === 'partially_implemented') {
+    return {
+      state: 'limited_support',
+      label: 'Limited Support',
+      reason: tool.limitationsNote || 'Core workflows are live with documented platform/codec limits.',
       canLaunch: true,
     };
   }
@@ -1412,6 +1532,7 @@ export interface ToolSearchFilterOptions {
   category?: ToolCategoryId | 'all';
   onlyFavorites?: boolean;
   onlyAvailable?: boolean;
+  statusFilter?: 'all' | ToolAvailabilityState;
   includeDisabled?: boolean;
   prefs: ToolboxPreferences;
   env: ToolRuntimeEnvironment;
@@ -1431,7 +1552,11 @@ export function searchAndFilterTools(options: ToolSearchFilterOptions): ToolDefi
     if (options.onlyFavorites && !favSet.has(tool.id)) return false;
     if (options.onlyAvailable) {
       const avail = evaluateToolAvailability(tool, options.env);
-      if (avail.state !== 'available') return false;
+      if (avail.state !== 'available' && avail.state !== 'limited_support') return false;
+    }
+    if (options.statusFilter && options.statusFilter !== 'all') {
+      const avail = evaluateToolAvailability(tool, options.env);
+      if (avail.state !== options.statusFilter) return false;
     }
     if (tokens.length === 0) return true;
 
@@ -1552,6 +1677,7 @@ export function getRegistryCounts(): {
 } {
   const byCategory: Record<ToolCategoryId, number> = {
     files: 0,
+    pdf: 0,
     apk: 0,
     archive: 0,
     media: 0,

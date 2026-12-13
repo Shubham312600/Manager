@@ -65,6 +65,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
   } = useFirebase();
 
   const [webdavAccounts, setWebdavAccounts] = useState<CloudAccount[]>([]);
+  const [sftpAccounts, setSftpAccounts] = useState<CloudAccount[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<CloudProviderCatalogItem[]>([]);
   const [backendLoadError, setBackendLoadError] = useState<string | null>(null);
   const [quotas, setQuotas] = useState<CloudQuotaEntry[]>([]);
@@ -124,6 +125,11 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
       setWebdavAccounts(
         Array.isArray(acctRes?.accounts)
           ? acctRes.accounts.filter((a) => a.providerId === 'cloud_webdav')
+          : []
+      );
+      setSftpAccounts(
+        Array.isArray(acctRes?.accounts)
+          ? acctRes.accounts.filter((a) => a.providerId === 'cloud_sftp')
           : []
       );
       setProviderCatalog(Array.isArray(catRes?.providers) ? catRes.providers : []);
@@ -289,6 +295,7 @@ export const CloudStorageView: React.FC<CloudStorageViewProps> = ({
         {/* Connected Providers Grid + Manage All Providers Modal */}
         <ConnectedProvidersSection
           webdavAccounts={webdavAccounts}
+          sftpAccounts={sftpAccounts}
           providerCatalog={providerCatalog}
           backendLoadError={backendLoadError}
           manageModalOpen={manageProvidersOpen}

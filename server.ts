@@ -106,6 +106,17 @@ import {
   verifyAndRestoreBackup,
 } from './server/lib/cloudAndBackupService';
 import {
+  createSftpDirectory,
+  deleteSftpItem,
+  downloadSftpFile,
+  listSftpDirectory,
+  probeSftpHostKey,
+  renameSftpItem,
+  SftpHostKeyError,
+  uploadSftpFile,
+} from './server/lib/sftpService';
+import { compareFolderSnapshots, type SyncFileSnapshot } from './src/lib/folderSyncEngine';
+import {
   assertRealPathWithinRoot,
   buildContentDisposition,
   redactSensitiveForLogs,
@@ -129,6 +140,12 @@ import {
   analyzeApkFile,
   compareApkFiles,
 } from './server/lib/apkAnalyzerService';
+import {
+  createFileVersionSnapshot,
+  deleteFileVersion,
+  listFileVersions,
+  restoreFileVersion,
+} from './server/lib/versionHistoryService';
 import {
   analyzeFileAgeAndTemp,
   applyBatchRename,
@@ -166,7 +183,7 @@ import {
 } from './server/lib/lanShareService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.2.1';
+const APP_VERSION = '2.4.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -456,6 +473,13 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     ) ?? null;
   }
 
+  function findSftpAccount(accountId: string | null) {
+    if (!accountId) return null;
+    return listCloudAccounts(db).find(
+      (a) => a.id === accountId && a.providerId === 'cloud_sftp'
+    ) ?? null;
+  }
+
   /* ==================== Overview & Locations ==================== */
 
   app.get('/api/overview', async (_req, res) => {
@@ -525,6 +549,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
           return res.status(404).json({ error: 'WebDAV account not found.' });
         }
         items = await listWebDavDirectory(account, relPath);
+      } else if (providerId === 'cloud_sftp') {
+        const account = findSftpAccount(accountId);
+        if (!account) {
+          return res.status(404).json({ error: 'SFTP account not found.' });
+        }
+        items = await listSftpDirectory(account, relPath);
       } else {
         items = await listLocalDirectory(providerId, accountId, relPath, showHidden);
       }
@@ -578,6 +608,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         const createdPath = await createWebDavFolder(account, parentPath, name);
         return res.json({ path: createdPath });
       }
+      if (providerId === 'cloud_sftp') {
+        const account = findSftpAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'SFTP account not found.' });
+        const createdPath = await createSftpDirectory(account, parentPath, name);
+        return res.json({ path: createdPath });
+      }
       const createdPath = await createFolderOnDisk(providerId, accountId, parentPath, name);
       res.json({ path: createdPath });
     } catch (err) {
@@ -612,6 +648,18 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
           name,
           typeof content === 'string' ? content : '',
           (mime.lookup(name) || 'text/plain; charset=utf-8').toString()
+        );
+        return res.json({ path: createdPath });
+      }
+      if (providerId === 'cloud_sftp') {
+        const account = findSftpAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'SFTP account not found.' });
+        const safeName = validateSingleName(name);
+        const createdPath = parentPath ? `${parentPath}/${safeName}` : safeName;
+        await uploadSftpFile(
+          account,
+          createdPath,
+          Buffer.from(typeof content === 'string' ? content : '', 'utf8')
         );
         return res.json({ path: createdPath });
       }
@@ -666,6 +714,19 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
               buf,
               file.mimetype || (mime.lookup(safeName) || 'application/octet-stream').toString()
             );
+            saved.push(rel);
+          }
+          return res.json({ uploaded: saved });
+        }
+        if (providerId === 'cloud_sftp') {
+          const account = findSftpAccount(accountId);
+          if (!account) return res.status(404).json({ error: 'SFTP account not found.' });
+          const saved: string[] = [];
+          for (const file of uploadedFiles) {
+            const safeName = validateSingleName(file.originalname);
+            const buf = await fsp.readFile(file.path);
+            const rel = parentPath ? `${parentPath}/${safeName}` : safeName;
+            await uploadSftpFile(account, rel, buf);
             saved.push(rel);
           }
           return res.json({ uploaded: saved });
@@ -748,6 +809,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         const nextPath = await moveWebDavItem(account, itemPath, newName);
         return res.json({ path: nextPath });
       }
+      if (providerId === 'cloud_sftp') {
+        const account = findSftpAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'SFTP account not found.' });
+        const nextPath = await renameSftpItem(account, itemPath, newName);
+        return res.json({ path: nextPath });
+      }
       const nextPath = await renameItemOnDisk(providerId, accountId, itemPath, newName);
       res.json({ path: nextPath });
     } catch (err) {
@@ -801,6 +868,14 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         }
         return res.json({ deletedCount: paths.length, recycledCount: 0 });
       }
+      if (providerId === 'cloud_sftp') {
+        const account = findSftpAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'SFTP account not found.' });
+        for (const p of paths) {
+          await deleteSftpItem(account, p);
+        }
+        return res.json({ deletedCount: paths.length, recycledCount: 0 });
+      }
       const result = await moveToRecycleBin(providerId, accountId, paths, permanent);
       res.json(result);
     } catch (err) {
@@ -815,10 +890,18 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const relPath = normalizeRelPath(String(req.query.path || ''));
       const MAX_EDITOR_BYTES = 5 * 1024 * 1024;
 
-      if (providerId === 'cloud_webdav') {
-        const account = findWebDavAccount(accountId);
-        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
-        const dl = await downloadWebDavFile(account, relPath);
+      if (providerId === 'cloud_webdav' || providerId === 'cloud_sftp') {
+        const account =
+          providerId === 'cloud_sftp' ? findSftpAccount(accountId) : findWebDavAccount(accountId);
+        if (!account) {
+          return res.status(404).json({
+            error: providerId === 'cloud_sftp' ? 'SFTP account not found.' : 'WebDAV account not found.',
+          });
+        }
+        const dl =
+          providerId === 'cloud_sftp'
+            ? await downloadSftpFile(account, relPath)
+            : await downloadWebDavFile(account, relPath);
         if (dl.buffer.length > MAX_EDITOR_BYTES) {
           return res.status(413).json({ error: 'Remote file exceeds 5 MB built-in editor safeguard.' });
         }
@@ -884,19 +967,28 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         return res.status(400).json({ error: 'itemPath and text content are required.' });
       }
 
-      if (providerId === 'cloud_webdav') {
-        const account = findWebDavAccount(accountId);
-        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+      if (providerId === 'cloud_webdav' || providerId === 'cloud_sftp') {
+        const account =
+          providerId === 'cloud_sftp' ? findSftpAccount(accountId) : findWebDavAccount(accountId);
+        if (!account) {
+          return res.status(404).json({
+            error: providerId === 'cloud_sftp' ? 'SFTP account not found.' : 'WebDAV account not found.',
+          });
+        }
         const cleanRel = normalizeRelPath(itemPath);
         const parent = cleanRel.includes('/') ? cleanRel.slice(0, cleanRel.lastIndexOf('/')) : '';
         const name = path.posix.basename(cleanRel);
-        await uploadWebDavFile(
-          account,
-          parent,
-          name,
-          content,
-          (mime.lookup(name) || 'text/plain; charset=utf-8').toString()
-        );
+        if (providerId === 'cloud_sftp') {
+          await uploadSftpFile(account, cleanRel, Buffer.from(content, 'utf8'));
+        } else {
+          await uploadWebDavFile(
+            account,
+            parent,
+            name,
+            content,
+            (mime.lookup(name) || 'text/plain; charset=utf-8').toString()
+          );
+        }
         return res.json({ path: cleanRel, size: Buffer.byteLength(content, 'utf8'), modifiedAt: Date.now() });
       }
 
@@ -950,19 +1042,28 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       }
       const buf = Buffer.from(cleanedBase64, 'base64');
 
-      if (providerId === 'cloud_webdav') {
-        const account = findWebDavAccount(accountId);
-        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+      if (providerId === 'cloud_webdav' || providerId === 'cloud_sftp') {
+        const account =
+          providerId === 'cloud_sftp' ? findSftpAccount(accountId) : findWebDavAccount(accountId);
+        if (!account) {
+          return res.status(404).json({
+            error: providerId === 'cloud_sftp' ? 'SFTP account not found.' : 'WebDAV account not found.',
+          });
+        }
         const cleanRel = normalizeRelPath(itemPath);
         const parent = cleanRel.includes('/') ? cleanRel.slice(0, cleanRel.lastIndexOf('/')) : '';
         const name = path.posix.basename(cleanRel);
-        await uploadWebDavFile(
-          account,
-          parent,
-          name,
-          buf,
-          (mime.lookup(name) || 'application/octet-stream').toString()
-        );
+        if (providerId === 'cloud_sftp') {
+          await uploadSftpFile(account, cleanRel, buf);
+        } else {
+          await uploadWebDavFile(
+            account,
+            parent,
+            name,
+            buf,
+            (mime.lookup(name) || 'application/octet-stream').toString()
+          );
+        }
         return res.json({ path: cleanRel, size: buf.length, modifiedAt: Date.now() });
       }
 
@@ -1083,10 +1184,18 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const relPath = normalizeRelPath(String(req.query.path || ''));
       const download = req.query.download === '1';
 
-      if (providerId === 'cloud_webdav') {
-        const account = findWebDavAccount(accountId);
-        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
-        const dl = await downloadWebDavFile(account, relPath);
+      if (providerId === 'cloud_webdav' || providerId === 'cloud_sftp') {
+        const account =
+          providerId === 'cloud_sftp' ? findSftpAccount(accountId) : findWebDavAccount(accountId);
+        if (!account) {
+          return res.status(404).json({
+            error: providerId === 'cloud_sftp' ? 'SFTP account not found.' : 'WebDAV account not found.',
+          });
+        }
+        const dl =
+          providerId === 'cloud_sftp'
+            ? await downloadSftpFile(account, relPath)
+            : await downloadWebDavFile(account, relPath);
         res.setHeader('Content-Type', dl.contentType);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
@@ -1627,9 +1736,10 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const providerId = (req.query.providerId as StorageProviderId) || 'local_internal';
       const accountId = req.query.accountId ? String(req.query.accountId) : null;
       const relPath = normalizeRelPath(String(req.query.path || ''));
+      const password = req.query.password ? String(req.query.password) : undefined;
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
-      const info = await listArchiveEntries(fullPath);
+      const info = await listArchiveEntries(fullPath, undefined, password);
       res.json(info);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -1645,6 +1755,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         destDir = '',
         archiveName,
         format = 'zip',
+        password,
       } = req.body as {
         providerId?: StorageProviderId;
         accountId?: string | null;
@@ -1652,6 +1763,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         destDir: string;
         archiveName: string;
         format: SupportedArchiveFormat;
+        password?: string;
       };
       const safeName = validateSingleName(archiveName);
       const rootDir = getRootDirForProvider(providerId, accountId);
@@ -1660,17 +1772,29 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const finalName =
         format === 'zip' && !safeName.endsWith('.zip')
           ? `${safeName}.zip`
+          : format === '7z' && !safeName.endsWith('.7z')
+          ? `${safeName}.7z`
           : format === 'tar' && !safeName.endsWith('.tar')
           ? `${safeName}.tar`
           : format === 'tar.gz' && !safeName.endsWith('.tar.gz') && !safeName.endsWith('.tgz')
           ? `${safeName}.tar.gz`
+          : format === 'tar.bz2' && !safeName.endsWith('.tar.bz2') && !safeName.endsWith('.tbz2')
+          ? `${safeName}.tar.bz2`
+          : format === 'tar.xz' && !safeName.endsWith('.tar.xz') && !safeName.endsWith('.txz')
+          ? `${safeName}.tar.xz`
           : format === 'gz' && !safeName.endsWith('.gz')
           ? `${safeName}.gz`
+          : format === 'bz2' && !safeName.endsWith('.bz2')
+          ? `${safeName}.bz2`
+          : format === 'xz' && !safeName.endsWith('.xz')
+          ? `${safeName}.xz`
           : safeName;
       const destRel = cleanDest ? `${cleanDest}/${finalName}` : finalName;
       const destFull = resolveSafeSubpath(rootDir, destRel);
 
-      const result = await createArchive(srcFulls, destFull, format);
+      const result = await createArchive(srcFulls, destFull, format, {
+        password: typeof password === 'string' && password.length > 0 ? password : undefined,
+      });
       recordOperation(db, {
         id: crypto.randomUUID(),
         type: 'compress',
@@ -1706,6 +1830,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         destDir = '',
         selectedEntries,
         conflictPolicy = 'rename',
+        password,
       } = req.body as {
         providerId?: StorageProviderId;
         accountId?: string | null;
@@ -1713,12 +1838,14 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         destDir: string;
         selectedEntries?: string[];
         conflictPolicy?: 'rename' | 'skip' | 'overwrite' | 'fail';
+        password?: string;
       };
       const rootDir = getRootDirForProvider(providerId, accountId);
       const archiveFull = resolveSafeSubpath(rootDir, normalizeRelPath(archivePath));
       const destFull = resolveSafeSubpath(rootDir, normalizeRelPath(destDir));
       const result = await extractArchive(archiveFull, destFull, selectedEntries, conflictPolicy, {
         signal: controller.signal,
+        password: typeof password === 'string' && password.length > 0 ? password : undefined,
       });
 
       recordOperation(db, {
@@ -1744,14 +1871,17 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.post('/api/archives/test', archiveRateLimiter, async (req, res) => {
     try {
-      const { providerId = 'local_internal', accountId = null, archivePath } = req.body as {
+      const { providerId = 'local_internal', accountId = null, archivePath, password } = req.body as {
         providerId?: StorageProviderId;
         accountId?: string | null;
         archivePath: string;
+        password?: string;
       };
       const rootDir = getRootDirForProvider(providerId, accountId);
       const archiveFull = resolveSafeSubpath(rootDir, normalizeRelPath(archivePath));
-      const report = await testArchiveIntegrity(archiveFull);
+      const report = await testArchiveIntegrity(archiveFull, {
+        password: typeof password === 'string' && password.length > 0 ? password : undefined,
+      });
       res.json(report);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -2024,11 +2154,34 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     }
   });
 
+  app.post('/api/cloud/sftp/probe-host-key', requireAdmin, async (req, res) => {
+    try {
+      const endpointUrl = String(req.body?.endpointUrl || '').trim();
+      const allowLocalNetwork = Boolean(req.body?.allowLocalNetwork);
+      if (!endpointUrl) {
+        return res.status(400).json({ error: 'SFTP endpointUrl (host:port) is required.' });
+      }
+      const probe = await probeSftpHostKey({ endpointUrl, allowLocalNetwork });
+      res.json(probe);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
   app.post('/api/cloud/accounts', requireAdmin, async (req, res) => {
     try {
       const account = await configureCloudAccount(req.body);
       res.json({ account });
     } catch (err) {
+      if (err instanceof SftpHostKeyError) {
+        return res.status(409).json({
+          error: safeError(err),
+          code: err.code,
+          receivedFingerprint: err.receivedFingerprint,
+          expectedFingerprint: err.expectedFingerprint,
+          keyType: err.keyType,
+        });
+      }
       res.status(400).json({ error: safeError(err) });
     }
   });
@@ -2038,6 +2191,15 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const account = await updateCloudAccountConfig(req.params.id, req.body ?? {});
       res.json({ account });
     } catch (err) {
+      if (err instanceof SftpHostKeyError) {
+        return res.status(409).json({
+          error: safeError(err),
+          code: err.code,
+          receivedFingerprint: err.receivedFingerprint,
+          expectedFingerprint: err.expectedFingerprint,
+          keyType: err.keyType,
+        });
+      }
       res.status(400).json({ error: safeError(err) });
     }
   });
@@ -2047,6 +2209,15 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       const account = await testCloudAccountConnection(req.params.id);
       res.json({ account });
     } catch (err) {
+      if (err instanceof SftpHostKeyError) {
+        return res.status(409).json({
+          error: safeError(err),
+          code: err.code,
+          receivedFingerprint: err.receivedFingerprint,
+          expectedFingerprint: err.expectedFingerprint,
+          keyType: err.keyType,
+        });
+      }
       res.status(400).json({ error: safeError(err) });
     }
   });
@@ -2212,6 +2383,87 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     try {
       const result = await runSyncPair(req.params.id);
       res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/sync/compare', async (req, res) => {
+    try {
+      const {
+        localPath = '',
+        remoteProviderId = 'local_internal',
+        remoteAccountId = null,
+        remotePath = '',
+      } = req.body as {
+        localPath?: string;
+        remoteProviderId?: StorageProviderId;
+        remoteAccountId?: string | null;
+        remotePath?: string;
+      };
+
+      const cleanLocal = normalizeRelPath(localPath);
+      const localDir = resolveSafeSubpath(INTERNAL_ROOT, cleanLocal);
+      const localEntries: SyncFileSnapshot[] = [];
+      if (fs.existsSync(localDir)) {
+        const entries = await fsp.readdir(localDir, { withFileTypes: true });
+        for (const e of entries) {
+          if (e.isSymbolicLink() || !e.isFile()) continue;
+          const full = path.join(localDir, e.name);
+          const st = await fsp.stat(full);
+          const sha256 = await hashFileSha256(full);
+          localEntries.push({
+            relativePath: e.name,
+            size: st.size,
+            modifiedAt: Math.round(st.mtimeMs),
+            sha256,
+          });
+        }
+      }
+
+      const remoteEntries: SyncFileSnapshot[] = [];
+      const cleanRemote = normalizeRelPath(remotePath);
+      if (remoteProviderId === 'cloud_webdav' || remoteProviderId === 'cloud_sftp') {
+        const account =
+          remoteProviderId === 'cloud_sftp'
+            ? findSftpAccount(remoteAccountId)
+            : findWebDavAccount(remoteAccountId);
+        if (!account) {
+          return res.status(404).json({ error: 'Remote account not found for sync comparison.' });
+        }
+        const listed =
+          remoteProviderId === 'cloud_sftp'
+            ? await listSftpDirectory(account, cleanRemote)
+            : await listWebDavDirectory(account, cleanRemote);
+        for (const item of listed) {
+          if (item.isDirectory) continue;
+          remoteEntries.push({
+            relativePath: item.name,
+            size: item.size,
+            modifiedAt: item.modifiedAt,
+          });
+        }
+      } else {
+        const rightDir = resolveSafeSubpath(INTERNAL_ROOT, cleanRemote);
+        if (fs.existsSync(rightDir)) {
+          const entries = await fsp.readdir(rightDir, { withFileTypes: true });
+          for (const e of entries) {
+            if (e.isSymbolicLink() || !e.isFile()) continue;
+            const full = path.join(rightDir, e.name);
+            const st = await fsp.stat(full);
+            const sha256 = await hashFileSha256(full);
+            remoteEntries.push({
+              relativePath: e.name,
+              size: st.size,
+              modifiedAt: Math.round(st.mtimeMs),
+              sha256,
+            });
+          }
+        }
+      }
+
+      const comparison = compareFolderSnapshots(localEntries, remoteEntries);
+      res.json(comparison);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
     }
@@ -2725,7 +2977,20 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.get('/api/tools/security/sensitive-files', scanRateLimiter, async (req, res) => {
     try {
-      const result = await findSensitiveFiles(String(req.query.path || ''));
+      const customPatterns = String(req.query.customPatterns || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const excludeFolders = String(req.query.excludeFolders || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const scanContent = req.query.scanContent === 'true';
+      const result = await findSensitiveFiles(String(req.query.path || ''), {
+        customPatterns: customPatterns.length > 0 ? customPatterns : undefined,
+        excludeFolders: excludeFolders.length > 0 ? excludeFolders : undefined,
+        scanContent,
+      });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -2760,6 +3025,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         folderRelPath: String(req.body?.folderPath || ''),
         port: parseFiniteNumber(req.body?.port, 0),
         ttlMinutes: parseFiniteNumber(req.body?.ttlMinutes, 15),
+        allowUpload: Boolean(req.body?.allowUpload),
       });
       res.json({ status });
     } catch (err) {
@@ -2771,6 +3037,48 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     try {
       const status = await stopLanShare();
       res.json({ status });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  // App-Managed Local File Version History
+  app.get('/api/versions/list', async (req, res) => {
+    try {
+      const relPath = req.query.path ? String(req.query.path) : undefined;
+      const result = await listFileVersions(relPath);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/versions/snapshot', requireAdmin, async (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      const note = req.body?.note ? String(req.body.note) : 'Manual snapshot';
+      const result = await createFileVersionSnapshot(relPath, note);
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/versions/restore', requireAdmin, async (req, res) => {
+    try {
+      const versionId = String(req.body?.versionId || '');
+      const restoreAsCopy = Boolean(req.body?.restoreAsCopy);
+      const result = await restoreFileVersion(versionId, { restoreAsCopy });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.delete('/api/versions/:id', requireAdmin, async (req, res) => {
+    try {
+      const result = await deleteFileVersion(String(req.params.id || ''));
+      res.json(result);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
     }

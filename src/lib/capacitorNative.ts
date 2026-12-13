@@ -64,6 +64,55 @@ interface NexusNativeBridgeInterface {
   getPersistedSafTrees?: () => string;
   releaseSafTree?: (treeUriStr: string) => string;
   listSafDirectory?: (treeUriStr: string, parentDocumentId: string) => string;
+  listSafDirectoryPaged?: (treeUriStr: string, parentDocumentId: string, limit: number, offset: number) => string;
+  getSafMetadata?: (treeUriStr: string, documentId: string) => string;
+  getStorageVolumeDetails?: () => string;
+  readSafFileChunk?: (treeUriStr: string, documentId: string, offsetBytes: number, maxBytes: number) => string;
+  writeSafFileChunk?: (
+    treeUriStr: string,
+    parentDocumentId: string,
+    fileName: string,
+    mimeType: string,
+    base64Chunk: string,
+    append: boolean,
+    existingDocumentId: string
+  ) => string;
+  copySafToInternal?: (
+    transferId: string,
+    srcTreeUriStr: string,
+    srcDocumentId: string,
+    destLocalPath: string,
+    verifyChecksum: boolean
+  ) => string;
+  copyInternalToSaf?: (
+    transferId: string,
+    sourceLocalPath: string,
+    destTreeUriStr: string,
+    destParentDocId: string,
+    destFileName: string,
+    mimeType: string,
+    verifyChecksum: boolean
+  ) => string;
+  copyBetweenSaf?: (
+    transferId: string,
+    srcTreeUriStr: string,
+    srcDocumentId: string,
+    dstTreeUriStr: string,
+    dstParentDocId: string,
+    dstFileName: string,
+    verifyChecksum: boolean
+  ) => string;
+  moveSafItem?: (
+    transferId: string,
+    srcTreeUriStr: string,
+    srcParentDocId: string,
+    srcDocumentId: string,
+    dstTreeUriStr: string,
+    dstParentDocId: string,
+    dstFileName: string,
+    verifyChecksum: boolean
+  ) => string;
+  cancelSafTransfer?: (transferId: string) => string;
   createSafFolder?: (treeUriStr: string, parentDocumentId: string, name: string) => string;
   renameSafItem?: (treeUriStr: string, documentId: string, newName: string) => string;
   deleteSafItem?: (treeUriStr: string, documentId: string) => string;
@@ -476,6 +525,341 @@ export function onNativeSafTreeGranted(callback: (treeUri: string) => void): () 
   };
   window.addEventListener('nexus-saf-tree-granted', handler);
   return () => window.removeEventListener('nexus-saf-tree-granted', handler);
+}
+
+export function onNativeStorageVolumesChanged(callback: (action: string) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<string>;
+    callback(typeof custom.detail === 'string' ? custom.detail : '');
+  };
+  window.addEventListener('nexus-storage-volumes-changed', handler);
+  return () => window.removeEventListener('nexus-storage-volumes-changed', handler);
+}
+
+export interface NativeStorageVolumeDetail {
+  description: string;
+  uuid: string;
+  state: string;
+  isPrimary: boolean;
+  isRemovable: boolean;
+  isEmulated: boolean;
+  mountState?: string;
+  totalBytes?: number;
+  freeBytes?: number;
+  usedBytes?: number;
+}
+
+export interface NativeSafTransferResult {
+  ok: boolean;
+  bytesCopied?: number;
+  verified?: boolean;
+  sha256?: string;
+  atomicMove?: boolean;
+  sourceDeleted?: boolean;
+  sourceRemains?: boolean;
+  completedWithWarnings?: boolean;
+  warning?: string;
+  documentId?: string;
+  uri?: string;
+  destinationPath?: string;
+  errorCode?: string;
+  error?: string;
+}
+
+export function getNativeStorageVolumeDetails(): {
+  ok: boolean;
+  volumes: NativeStorageVolumeDetail[];
+  error?: string;
+} {
+  if (typeof window !== 'undefined' && window.NexusNative?.getStorageVolumeDetails) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.getStorageVolumeDetails()) as {
+        ok?: boolean;
+        volumes?: NativeStorageVolumeDetail[];
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        volumes: Array.isArray(parsed.volumes) ? parsed.volumes : [],
+        error: parsed.error,
+      };
+    } catch (err) {
+      return { ok: false, volumes: [], error: err instanceof Error ? err.message : 'Volume query failed.' };
+    }
+  }
+  return { ok: false, volumes: [], error: 'Storage volume inspection requires the native Android runtime.' };
+}
+
+export function createNativeSafFolder(
+  treeUriStr: string,
+  parentDocumentId: string,
+  name: string
+): { ok: boolean; uri?: string; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.createSafFolder) {
+    try {
+      return JSON.parse(window.NexusNative.createSafFolder(treeUriStr, parentDocumentId, name)) as {
+        ok: boolean;
+        uri?: string;
+        errorCode?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF create folder failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF bridge unavailable on this platform.' };
+}
+
+export function renameNativeSafItem(
+  treeUriStr: string,
+  documentId: string,
+  newName: string
+): { ok: boolean; uri?: string; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.renameSafItem) {
+    try {
+      return JSON.parse(window.NexusNative.renameSafItem(treeUriStr, documentId, newName)) as {
+        ok: boolean;
+        uri?: string;
+        errorCode?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF rename failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF bridge unavailable on this platform.' };
+}
+
+export function deleteNativeSafItem(
+  treeUriStr: string,
+  documentId: string
+): { ok: boolean; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.deleteSafItem) {
+    try {
+      return JSON.parse(window.NexusNative.deleteSafItem(treeUriStr, documentId)) as {
+        ok: boolean;
+        errorCode?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF delete failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF bridge unavailable on this platform.' };
+}
+
+export function listNativeSafDirectoryPaged(
+  treeUriStr: string,
+  parentDocumentId = '',
+  limit = 100,
+  offset = 0
+): {
+  ok: boolean;
+  documentId?: string;
+  items: NativeSafItem[];
+  hasMore: boolean;
+  errorCode?: string;
+  error?: string;
+} {
+  if (typeof window !== 'undefined' && window.NexusNative?.listSafDirectoryPaged) {
+    try {
+      const parsed = JSON.parse(
+        window.NexusNative.listSafDirectoryPaged(treeUriStr, parentDocumentId, limit, offset)
+      ) as {
+        ok?: boolean;
+        documentId?: string;
+        items?: NativeSafItem[];
+        hasMore?: boolean;
+        errorCode?: string;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        documentId: parsed.documentId,
+        items: Array.isArray(parsed.items) ? parsed.items : [],
+        hasMore: Boolean(parsed.hasMore),
+        errorCode: parsed.errorCode,
+        error: parsed.error,
+      };
+    } catch (err) {
+      return { ok: false, items: [], hasMore: false, error: err instanceof Error ? err.message : 'SAF list failed.' };
+    }
+  }
+  return { ok: false, items: [], hasMore: false, error: 'SAF paged listing requires the native Android runtime.' };
+}
+
+export function readNativeSafFileChunk(
+  treeUriStr: string,
+  documentId: string,
+  offsetBytes = 0,
+  maxBytes = 512 * 1024
+): { ok: boolean; offset?: number; bytesRead?: number; eof?: boolean; base64?: string; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.readSafFileChunk) {
+    try {
+      return JSON.parse(window.NexusNative.readSafFileChunk(treeUriStr, documentId, offsetBytes, maxBytes)) as {
+        ok: boolean;
+        offset?: number;
+        bytesRead?: number;
+        eof?: boolean;
+        base64?: string;
+        errorCode?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF chunk read failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF chunk read requires the native Android runtime.' };
+}
+
+export function writeNativeSafFileChunk(params: {
+  treeUriStr: string;
+  parentDocumentId?: string;
+  fileName?: string;
+  mimeType?: string;
+  base64Chunk: string;
+  append?: boolean;
+  existingDocumentId?: string;
+}): { ok: boolean; documentId?: string; uri?: string; bytesWritten?: number; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.writeSafFileChunk) {
+    try {
+      return JSON.parse(
+        window.NexusNative.writeSafFileChunk(
+          params.treeUriStr,
+          params.parentDocumentId || '',
+          params.fileName || '',
+          params.mimeType || 'application/octet-stream',
+          params.base64Chunk,
+          Boolean(params.append),
+          params.existingDocumentId || ''
+        )
+      ) as { ok: boolean; documentId?: string; uri?: string; bytesWritten?: number; errorCode?: string; error?: string };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF chunk write failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF chunk write requires the native Android runtime.' };
+}
+
+export function copyNativeSafToInternal(
+  transferId: string,
+  srcTreeUriStr: string,
+  srcDocumentId: string,
+  destLocalPath: string,
+  verifyChecksum = true
+): NativeSafTransferResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.copySafToInternal) {
+    try {
+      return JSON.parse(
+        window.NexusNative.copySafToInternal(transferId, srcTreeUriStr, srcDocumentId, destLocalPath, verifyChecksum)
+      ) as NativeSafTransferResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF copy to internal failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF copy requires the native Android runtime.' };
+}
+
+export function copyNativeInternalToSaf(
+  transferId: string,
+  sourceLocalPath: string,
+  destTreeUriStr: string,
+  destParentDocId: string,
+  destFileName: string,
+  mimeType = 'application/octet-stream',
+  verifyChecksum = true
+): NativeSafTransferResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.copyInternalToSaf) {
+    try {
+      return JSON.parse(
+        window.NexusNative.copyInternalToSaf(
+          transferId,
+          sourceLocalPath,
+          destTreeUriStr,
+          destParentDocId,
+          destFileName,
+          mimeType,
+          verifyChecksum
+        )
+      ) as NativeSafTransferResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Internal copy to SAF failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF copy requires the native Android runtime.' };
+}
+
+export function copyNativeBetweenSaf(
+  transferId: string,
+  srcTreeUriStr: string,
+  srcDocumentId: string,
+  dstTreeUriStr: string,
+  dstParentDocId: string,
+  dstFileName: string,
+  verifyChecksum = true
+): NativeSafTransferResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.copyBetweenSaf) {
+    try {
+      return JSON.parse(
+        window.NexusNative.copyBetweenSaf(
+          transferId,
+          srcTreeUriStr,
+          srcDocumentId,
+          dstTreeUriStr,
+          dstParentDocId,
+          dstFileName,
+          verifyChecksum
+        )
+      ) as NativeSafTransferResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Cross-SAF copy failed.' };
+    }
+  }
+  return { ok: false, error: 'Cross-SAF copy requires the native Android runtime.' };
+}
+
+export function moveNativeSafItem(
+  transferId: string,
+  srcTreeUriStr: string,
+  srcParentDocId: string,
+  srcDocumentId: string,
+  dstTreeUriStr: string,
+  dstParentDocId: string,
+  dstFileName: string,
+  verifyChecksum = true
+): NativeSafTransferResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.moveSafItem) {
+    try {
+      return JSON.parse(
+        window.NexusNative.moveSafItem(
+          transferId,
+          srcTreeUriStr,
+          srcParentDocId,
+          srcDocumentId,
+          dstTreeUriStr,
+          dstParentDocId,
+          dstFileName,
+          verifyChecksum
+        )
+      ) as NativeSafTransferResult;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'SAF move failed.' };
+    }
+  }
+  return { ok: false, error: 'SAF move requires the native Android runtime.' };
+}
+
+export function cancelNativeSafTransfer(transferId: string): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.cancelSafTransfer) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.cancelSafTransfer(transferId)) as { ok?: boolean };
+      return Boolean(parsed.ok);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function checkNativeRootAvailability(): { available: boolean; reason: string } | null {

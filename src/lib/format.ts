@@ -29,7 +29,7 @@ export function formatRelativeTime(ts: number | null | undefined): string {
 }
 
 export function isArchiveExtension(ext: string): boolean {
-  return ['zip', 'tar', 'gz', 'tgz', '7z', 'bz2', 'xz'].includes(ext.toLowerCase());
+  return ['zip', 'tar', 'gz', 'tgz', '7z', 'bz2', 'tbz2', 'tbz', 'xz', 'txz'].includes(ext.toLowerCase());
 }
 
 export function isImageExtension(ext: string): boolean {

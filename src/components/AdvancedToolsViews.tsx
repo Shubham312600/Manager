@@ -5,6 +5,8 @@ import {
   ArrowUp,
   Bookmark,
   CheckCircle2,
+  Clock,
+  Cloud,
   CopyCheck,
   FolderOpen,
   GitCompare,
@@ -14,7 +16,9 @@ import {
   Search,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
+import { useFirebase } from '../context/FirebaseContext';
 import { api } from '../lib/api';
 import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
 import type {
@@ -812,16 +816,29 @@ export const FileCompareView: React.FC<{
 
 export const StorageAnalyzerView: React.FC<{
   onNavigateFolder: (folderPath: string) => void;
-}> = ({ onNavigateFolder }) => {
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onChanged?: () => void;
+}> = ({ onNavigateFolder, onNotify, onChanged }) => {
   const [report, setReport] = useState<StorageAnalysisReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [selectedEmptyPaths, setSelectedEmptyPaths] = useState<Set<string>>(new Set());
+  const [selectedLargePaths, setSelectedLargePaths] = useState<Set<string>>(new Set());
+  const [cleanupPreview, setCleanupPreview] = useState<{
+    kind: 'empty_folders' | 'large_files';
+    paths: string[];
+    totalBytes: number;
+  } | null>(null);
+  const [cleaning, setCleaning] = useState(false);
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      setReport(await api.getStorageAnalysis());
+      const next = await api.getStorageAnalysis();
+      setReport(next);
+      setSelectedEmptyPaths(new Set());
+      setSelectedLargePaths(new Set());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to analyze storage.');
     } finally {
@@ -832,6 +849,25 @@ export const StorageAnalyzerView: React.FC<{
   useEffect(() => {
     void load();
   }, []);
+
+  const executeConfirmedCleanup = async () => {
+    if (!cleanupPreview || cleanupPreview.paths.length === 0) return;
+    setCleaning(true);
+    try {
+      await api.deleteItems('local_internal', null, cleanupPreview.paths, false);
+      onNotify?.(
+        `Moved ${cleanupPreview.paths.length} item(s) to Recycle Bin (${formatBytes(cleanupPreview.totalBytes)})`,
+        'success'
+      );
+      setCleanupPreview(null);
+      await load();
+      onChanged?.();
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : 'Cleanup failed.', 'error');
+    } finally {
+      setCleaning(false);
+    }
+  };
 
   if (loading && !report) {
     return <div className="p-8 text-sm text-slate-500">Analyzing storage volume...</div>;
@@ -957,6 +993,78 @@ export const StorageAnalyzerView: React.FC<{
         </div>
       </section>
 
+      {/* Interactive Visual Storage Treemap (Folders + File Categories) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Visual Storage Treemap
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Proportional footprint by top folders — click any tile to jump directly into that folder.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            {formatBytes(report.managedUsedBytes)} mapped
+          </span>
+        </div>
+
+        {report.largestFolders.length === 0 ? (
+          <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 p-4 text-xs text-slate-500 dark:text-slate-400">
+            No subfolders with measurable size yet.
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {(() => {
+              const topFolders = report.largestFolders.slice(0, 12);
+              const folderSum = Math.max(
+                1,
+                topFolders.reduce((acc, f) => acc + Math.max(f.size, 1), 0)
+              );
+              const palette = [
+                'from-blue-600 to-indigo-600',
+                'from-emerald-600 to-teal-600',
+                'from-violet-600 to-purple-600',
+                'from-amber-500 to-orange-600',
+                'from-rose-500 to-pink-600',
+                'from-cyan-600 to-sky-600',
+              ];
+              return topFolders.map((folder, idx) => {
+                const share = (Math.max(folder.size, 1) / folderSum) * 100;
+                const weight = Math.max(12, Math.round(share));
+                return (
+                  <button
+                    key={folder.path}
+                    type="button"
+                    onClick={() => onNavigateFolder(folder.path)}
+                    title={`Open /${folder.path} (${formatBytes(folder.size)}, ${folder.itemCount} items)`}
+                    style={{ flexGrow: weight, flexBasis: `${Math.min(48, Math.max(15, weight))}%` }}
+                    className={`min-w-[130px] min-h-[76px] rounded-xl p-3 text-left text-white bg-gradient-to-br ${
+                      palette[idx % palette.length]
+                    } hover:brightness-110 transition-all shadow-xs flex flex-col justify-between cursor-pointer`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-bold truncate">{folder.name}</span>
+                      <span className="text-[10px] font-mono bg-black/20 px-1.5 py-0.5 rounded shrink-0">
+                        {share.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="flex items-end justify-between gap-2 mt-2">
+                      <span className="text-[10px] text-white/80 truncate font-mono">
+                        /{folder.path}
+                      </span>
+                      <span className="text-xs font-mono font-bold shrink-0 tabular-nums">
+                        {formatBytes(folder.size)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              });
+            })()}
+          </div>
+        )}
+      </section>
+
       {/* Largest Folders & Largest Files */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
@@ -987,18 +1095,53 @@ export const StorageAnalyzerView: React.FC<{
         </section>
 
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-slate-100">
-            Largest Files
+          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+            <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+              Largest Files
+            </span>
+            {selectedLargePaths.size > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const chosen = report.largestFiles.filter((f) => selectedLargePaths.has(f.path));
+                  setCleanupPreview({
+                    kind: 'large_files',
+                    paths: chosen.map((f) => f.path),
+                    totalBytes: chosen.reduce((acc, f) => acc + f.size, 0),
+                  });
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Preview Cleanup ({selectedLargePaths.size})
+              </button>
+            )}
           </div>
           <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
             {report.largestFiles.slice(0, 10).map((f) => (
               <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                    {f.name}
+                <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={selectedLargePaths.has(f.path)}
+                    onChange={() =>
+                      setSelectedLargePaths((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(f.path)) next.delete(f.path);
+                        else next.add(f.path);
+                        return next;
+                      })
+                    }
+                    aria-label={`Select ${f.name} for cleanup preview`}
+                    className="w-4 h-4 rounded accent-blue-600 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {f.name}
+                    </div>
+                    <div className="text-xs text-slate-500 font-mono truncate">/{f.path}</div>
                   </div>
-                  <div className="text-xs text-slate-500 font-mono truncate">/{f.path}</div>
-                </div>
+                </label>
                 <span className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
                   {formatBytes(f.size)}
                 </span>
@@ -1007,6 +1150,181 @@ export const StorageAnalyzerView: React.FC<{
           </ul>
         </section>
       </div>
+
+      {/* File Age Breakdown & Empty Folders (Master File 2 §9) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-3.5">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-blue-500" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              File Age Breakdown
+            </h2>
+          </div>
+          {Array.isArray(report.ageBuckets) && report.ageBuckets.length > 0 ? (
+            <div className="space-y-2.5">
+              {report.ageBuckets.map((bucket) => {
+                const pct = Math.round((bucket.bytes / totalCatBytes) * 100);
+                return (
+                  <div key={bucket.key} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-700 dark:text-slate-200">
+                        {bucket.label}
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {bucket.fileCount} files · {formatBytes(bucket.bytes)}
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-blue-500"
+                        style={{ width: `${Math.max(bucket.fileCount > 0 ? 3 : 0, pct)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              No file age breakdown available for this scan.
+            </p>
+          )}
+        </section>
+
+        <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FolderOpen className="w-4 h-4 text-amber-500" />
+              <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                Empty Folders ({report.emptyFolders?.length ?? 0})
+              </span>
+            </div>
+            {selectedEmptyPaths.size > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setCleanupPreview({
+                    kind: 'empty_folders',
+                    paths: Array.from(selectedEmptyPaths),
+                    totalBytes: 0,
+                  })
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Preview Cleanup ({selectedEmptyPaths.size})
+              </button>
+            )}
+          </div>
+          {!report.emptyFolders || report.emptyFolders.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              No empty folders found in Internal Storage.
+            </div>
+          ) : (
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-64 overflow-y-auto">
+              {report.emptyFolders.map((folder) => (
+                <li key={folder.path} className="px-5 py-2.5 flex items-center justify-between gap-3">
+                  <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedEmptyPaths.has(folder.path)}
+                      onChange={() =>
+                        setSelectedEmptyPaths((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(folder.path)) next.delete(folder.path);
+                          else next.add(folder.path);
+                          return next;
+                        })
+                      }
+                      aria-label={`Select empty folder ${folder.path}`}
+                      className="w-4 h-4 rounded accent-blue-600 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {folder.name}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate">
+                        /{folder.path}
+                      </div>
+                    </div>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateFolder(folder.path)}
+                    className="text-xs text-blue-600 dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
+                  >
+                    Open
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      {/* Preview-Before-Delete Confirmation Modal (Never Auto-Deletes) */}
+      {cleanupPreview && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cleanup-preview-title"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <h3
+                id="cleanup-preview-title"
+                className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-500" />
+                Review Items Before Cleanup
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCleanupPreview(null)}
+                aria-label="Close cleanup preview"
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <p className="text-slate-600 dark:text-slate-300">
+                The following <strong>{cleanupPreview.paths.length}</strong>{' '}
+                {cleanupPreview.kind === 'empty_folders' ? 'empty folder(s)' : 'file(s)'} (
+                <strong>{formatBytes(cleanupPreview.totalBytes)}</strong>) will be moved safely to
+                the Recycle Bin. Nothing is deleted permanently without your explicit confirmation.
+              </p>
+              <ul className="max-h-48 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 divide-y divide-slate-200/70 dark:divide-slate-800 font-mono text-[11px]">
+                {cleanupPreview.paths.map((p) => (
+                  <li key={p} className="px-3 py-2 truncate text-slate-800 dark:text-slate-200">
+                    /{p}
+                  </li>
+                ))}
+              </ul>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() => setCleanupPreview(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaning}
+                  onClick={() => void executeConfirmedCleanup()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {cleaning ? 'Moving to Recycle Bin…' : 'Move to Recycle Bin'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -1017,6 +1335,7 @@ export const BookmarksView: React.FC<{
   onOpenLocation: (providerId: StorageProviderId, accountId: string | null, path: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }> = ({ onOpenLocation, onNotify }) => {
+  const { user: firebaseUser, cloudBookmarks, driveFavorites } = useFirebase();
   const [bookmarks, setBookmarks] = useState<BookmarkEntry[]>([]);
   const load = useCallback(async () => {
     try {
@@ -1050,13 +1369,62 @@ export const BookmarksView: React.FC<{
       <div>
         <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Bookmarks</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Quick-access folder shortcuts with persistent manual ordering.
+          Quick-access folder shortcuts with persistent manual ordering and explicit storage scope.
         </p>
       </div>
+
+      {/* Explicit Scope Distinction Legend (Local vs Synced Cloud vs Provider Stars) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-3.5 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+              <HardDrive className="w-3.5 h-3.5 text-blue-500" />
+              Local Bookmarks
+            </span>
+            <span className="text-xs font-mono font-bold text-blue-600 dark:text-sky-400">
+              {bookmarks.length}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Stored on this device in local SQLite with persistent manual order.
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-3.5 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+              <Cloud className="w-3.5 h-3.5 text-emerald-500" />
+              Synced Cloud Bookmarks
+            </span>
+            <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400">
+              {firebaseUser ? cloudBookmarks.length : 0}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {firebaseUser
+              ? 'Synced across devices via your Firebase account.'
+              : 'Sign in on Cloud Storage to sync cloud bookmarks across devices.'}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-3.5 space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+              <Star className="w-3.5 h-3.5 text-amber-500" />
+              Provider Stars
+            </span>
+            <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
+              {driveFavorites.length}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Managed directly inside Google Drive &amp; remote cloud providers.
+          </p>
+        </div>
+      </div>
+
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
         {bookmarks.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
-            No bookmarks yet. Open any folder&apos;s menu and choose &ldquo;Bookmark Folder&rdquo;.
+            No local bookmarks yet. Open any folder&apos;s menu and choose &ldquo;Bookmark Folder&rdquo;.
           </div>
         ) : (
           <ul className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1069,8 +1437,15 @@ export const BookmarksView: React.FC<{
                 >
                   <Bookmark className="w-5 h-5 text-blue-500 shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {b.label}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {b.label}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {b.storageProviderId.startsWith('cloud_')
+                          ? 'Local Pointer to Cloud'
+                          : 'Local Device Bookmark'}
+                      </span>
                     </div>
                     <div className="text-xs text-slate-500 font-mono truncate">
                       {b.storageProviderId} · /{b.targetPath}

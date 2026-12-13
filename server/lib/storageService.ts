@@ -103,6 +103,10 @@ export function normalizeRelPath(relPath: string): string {
   return relPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
+export function inferMimeType(fileName: string): string {
+  return (mime.lookup(fileName) || 'application/octet-stream').toString();
+}
+
 async function computeDirectorySize(
   dirPath: string,
   depth = 0
@@ -1246,6 +1250,15 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
   >();
   const allFiles: StorageAnalysisReport['largestFiles'] = [];
   const folderSizes: StorageAnalysisReport['largestFolders'] = [];
+  const emptyFolders: NonNullable<StorageAnalysisReport['emptyFolders']> = [];
+  const nowMs = Date.now();
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const ageBuckets: NonNullable<StorageAnalysisReport['ageBuckets']> = [
+    { key: 'under_7d', label: 'Last 7 days', fileCount: 0, bytes: 0 },
+    { key: '7d_to_30d', label: '7 – 30 days', fileCount: 0, bytes: 0 },
+    { key: '30d_to_180d', label: '30 – 180 days', fileCount: 0, bytes: 0 },
+    { key: 'over_180d', label: 'Older than 180 days', fileCount: 0, bytes: 0 },
+  ];
   let totalFiles = 0;
   let totalFolders = 0;
   let managedUsedBytes = 0;
@@ -1268,11 +1281,23 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
         folderBytes += sub.bytes;
         itemCount += sub.count + 1;
         folderSizes.push({ path: rel, name: entry.name, size: sub.bytes, itemCount: sub.count });
+        if (sub.count === 0) {
+          emptyFolders.push({
+            path: rel,
+            name: entry.name,
+            modifiedAt: Math.round(st.mtimeMs),
+          });
+        }
       } else if (st.isFile()) {
         totalFiles++;
         itemCount++;
         folderBytes += st.size;
         managedUsedBytes += st.size;
+
+        const ageDays = Math.max(0, (nowMs - st.mtimeMs) / DAY_MS);
+        const bucketIdx = ageDays < 7 ? 0 : ageDays < 30 ? 1 : ageDays < 180 ? 2 : 3;
+        ageBuckets[bucketIdx].fileCount++;
+        ageBuckets[bucketIdx].bytes += st.size;
 
         const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
         const mimeType = (mime.lookup(entry.name) || 'application/octet-stream').toString();
@@ -1328,6 +1353,8 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
     duplicateWastedBytes: dupScan.totalWastedBytes,
     recycleBinBytes: recycleStats.bytes,
     offlineCacheBytes: offlineStats.bytes,
+    emptyFolders: emptyFolders.slice(0, 50),
+    ageBuckets,
   };
 }
 

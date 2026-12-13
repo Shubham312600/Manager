@@ -2,6 +2,53 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.4.0] — 2026-12-13 (Android `versionCode 19`)
+
+### Tools & Utilities, APK Studio, Security, PDF Studio, Two-Way LAN, Version History & UX Expansion (Master File 3)
+- **APK Studio Upgrades (`server/lib/apkAnalyzerService.ts`, `src/lib/standaloneCryptoAndApk.ts`, `src/components/tools/ApkToolsWorkspace.tsx`)**:
+  - **ELF `.so` Native Library Header Parser (`parseElfHeader`)**: Extracts `ELF32`/`ELF64`, endianness, target architecture (`AArch64`, `ARM`, `x86_64`, `x86`, `RISC-V`), object type (`ET_DYN`, `ET_EXEC`, `ET_REL`), and program/section header counts for every bundled `.so` library.
+  - **DEX Class & String Pool Browser**: Extracts bounded class names (`Lcom/...;`) and printable strings from `classes*.dex` binaries for interactive inspection in the DEX Inspector tab (without fabricating full Java/Smali decompilation).
+  - **6-Level Android Permission Classifier & Static Notice**: Classifies declared permissions across `normal`, `dangerous`, `signature`, `special`, `custom`, and `unknown` with explicit `grantStatusNote` stating that APK inspection reflects static manifest declarations only, not runtime grant state.
+  - **3-Stage Signature Trust Distinction**: Clearly separates *Signature Artifacts Detected* (v1 JAR / v2 / v3 / v4), *Certificate Parsed* (X.509 subject/issuer/fingerprint), and *Cryptographically Verified* (`false` in static analysis — requires Android `apksigner` / `PackageManager`). Added signing certificate fingerprint comparison (`signingCertChanged`) to APK Comparator.
+- **Security, Vault & Sensitive File Scanner Upgrades (`src/components/tools/SecurityToolsWorkspace.tsx`, `src/components/tools/FileToolsWorkspace.tsx`, `server/lib/toolsService.ts`, `BiometricVaultManager.java`, `MainActivity.java`)**:
+  - **Secure Vault Hardening**: Added configurable Auto-Lock timeout (`1m`, `5m`, `15m`, `Manual`), 1-click **Lock Vault Now** clearing in-memory passphrases immediately, explicit no-backdoor recovery warning, and an honest **Biometric & AndroidKeyStore Status** card backed by native `BiometricVaultManager.java` (`getVaultDeviceSecurityStatus()`).
+  - **Sensitive File Finder Upgrades**: Added custom filename patterns, configurable excluded folders (default `.git`, `node_modules`, `.zmanager_versions`), opt-in local-only content scanning (≤512 KB, skips binary files, detects PEM private keys / cloud API keys), `filename` vs `content` match badges, and heuristic false-positive guidance.
+  - **Legacy Hash Transparency**: Checksum Generator labels MD5 and SHA-1 with explicit amber **Legacy** badges and cryptographic guidance while keeping them available for compatibility checks.
+- **New Local PDF & Document Studio (`src/lib/pdfStudioEngine.ts`, `src/components/tools/PdfStudioWorkspace.tsx`)**:
+  - Added 5 local-only PDF tools powered by `pdf-lib` and `pdfjs-dist` without altering originals: **PDF Inspector** (page count, dimensions, orientation, metadata, encryption status, honest OCR disclosure), **Merge PDFs**, **Split & Extract Pages**, **Rotate & Reorder Pages**, and **PDF to Images** (PNG/JPEG Canvas export).
+- **Opt-In Two-Way LAN Receive (`server/lib/lanShareService.ts`, `src/components/tools/NetworkToolsWorkspace.tsx`, `server.ts`, `src/lib/api.ts`)**:
+  - Added explicit opt-in **Two-Way Receive** (`allowUpload: true`, off by default so read-only `GET`/`HEAD` remains the safe default). Enforces constant-time token auth on `POST /upload`, 50 MB per-file cap, filename sanitization, non-overwriting collision rename, atomic temp-write + rename confined to the shared subfolder, upload counter, and connected peers tracking.
+  - Updated Network Protocols view to honestly reflect **WebDAV (Live)** and **SFTP / SSH2 (Live, Host-Key Pinned)** alongside unbundled **SMB / FTP / FTPS**.
+- **Local File Version History (`server/lib/versionHistoryService.ts`, `server.ts`, `src/components/tools/FileToolsWorkspace.tsx`, `src/lib/standaloneToolsEngine.ts`)**:
+  - Added app-managed local version snapshots (`/api/versions/*`) with SHA-256 deduplication, 25 MB/file & 15 snapshots/file retention, non-destructive in-place restore (auto-snapshots live file before overwriting), restore-as-copy, snapshot deletion, and clear scope disclosure.
+- **Tools Hub UX, Honest Availability Badges & Visual Storage Treemap (`src/lib/toolsRegistry.ts`, `src/components/ToolsHubView.tsx`, `src/components/AdvancedToolsViews.tsx`)**:
+  - Expanded `TOOL_REGISTRY` to **76 tools across 9 categories** (`69` Fully Implemented, `6` Limited Support / Partially Implemented, `1` Android Native Required, `0` Requires Setup). Added distinct **`Limited`** badge and status filter dropdown in Tools Hub.
+  - Added an interactive proportional **Visual Storage Treemap** to `StorageAnalyzerView` allowing 1-click navigation into top folders.
+- **Automated Tests & Version Synchronization**:
+  - Added `src/lib/pdfStudioEngine.test.ts`, `server/lib/versionHistoryService.test.ts`, `server/lib/masterFile3Tools.test.ts`, `android/app/src/test/java/com/nexus/filemanager/BiometricVaultManagerTest.java`, expanded `server/lib/lanShareService.test.ts` and `src/lib/toolsEngines.test.ts`, and bumped canonical version to `2.4.0` (`versionCode 19`).
+
+## [2.3.0] — 2026-12-13 (Android `versionCode 18`)
+
+### Storage, File Operations, Archives, Cloud Providers & Transfer Engine (Master File 2)
+- **Unified Capability-Aware Storage Adapter (`src/lib/storageAdapter.ts`)**:
+  - Defined the unified storage contract covering all 7 storage locations (`app_private_internal`, `shared_internal`, `sdcard_saf`, `usb_otg_saf`, `mediastore`, `cloud`, `optional_root`), collision-resistant stable item IDs (`makeStableItemId` / `parseStableItemId`), explicit `UnsupportedCapabilityError`, and the safe copy/move algorithm (`executeSafeAdapterTransfer`: available space check, temp-file streaming, byte-count & optional SHA-256 verification, atomic finalize, source deleted only after verified finalize, and honest `sourceRemains: true` warnings).
+- **Native Android SAF Removable Storage & Volume Lifecycle (`SafStorageManager.java`, `SafStorageManagerTest.java`, `MainActivity.java`, `capacitorNative.ts`, `RemovableStorageView.tsx`, `App.tsx`)**:
+  - Implemented complete native Android SAF operations (`listDirectory`, `readFileChunk`, `writeFileFromChunks`, `createDirectory`, `renameDocument`, `deleteDocument`, `copyDocument`, `getAvailableSpace`, `getPersistedTreeGrants`, `revokeTreeGrant`) gated by `isTrustedWebViewOrigin()`, plus a removable-media `BroadcastReceiver` (`ACTION_MEDIA_MOUNTED` / `UNMOUNTED` / `EJECT` / `REMOVED` / `BAD_REMOVAL`) notifying the web UI dynamically.
+  - Replaced placeholder SD Card screen with interactive `RemovableStorageView` showing volume status, persisted SAF grants, directory explorer, and honest browser-runtime disclosures.
+- **Advanced File Operation Center & Unified Download Manager (`src/lib/operationCenter.ts`, `src/components/OperationsCenterView.tsx`)**:
+  - Implemented a persistent 12-state operation engine (`queued`, `preparing`, `running`, `paused`, `waiting_for_network`, `waiting_for_permission`, `verifying`, `completed`, `completed_with_warnings`, `failed`, `cancelled`, `needs_user_action`) with restart recovery (`partialDestinationDetected`), duplicate-job & destination-lock protection, 99% pre-finalization progress cap, meaningful ETA (`>= 500ms` & rate `> 0`), secret-redacted logs, capability-gated pause/resume/cancel/retry, conflict resolution prompts, and an inline SHA-256 verified Download Manager.
+- **Folder Synchronization & Backup Rules Engine (`src/lib/folderSyncEngine.ts`, `server.ts`, `src/lib/api.ts`)**:
+  - Added 8-state folder snapshot diff engine (`source_only`, `destination_only`, `same_size_timestamp`, `changed_size`, `changed_timestamp`, `checksum_mismatch`, `conflict`, `inaccessible`) where matching timestamps never prove identical content without SHA-256 verification, 5 sync modes defaulting safely to `preview_only`, 6 per-item conflict resolutions, glob backup filters, retention pruning, and `POST /api/sync/compare`.
+- **Real 7Z, BZIP2, XZ, TAR.BZ2 & TAR.XZ Archive Support (`server/lib/archiveService.ts`, `src/components/ArchiveTools.tsx`, `ArchivesView.tsx`, `ArchiveProWorkspace.tsx`, `server.ts`)**:
+  - Integrated `7z-wasm` for real listing, creation, integrity verification, and staged extraction of `.7z` (including AES-256 password-protected archives), `.bz2`, `.xz`, `.tar.bz2`/`.tbz2`, and `.tar.xz`/`.txz` with Zip-Slip, symlink, decompression-bomb, and staging cleanup protection. Proprietary `.rar` remains honestly reported as unsupported.
+- **Real SFTP (SSH) Provider with Strict Host-Key Pinning (`server/lib/sftpService.ts`, `cloudAndBackupService.ts`, `server.ts`, `ConnectedProvidersSection.tsx`, `CloudStorageView.tsx`, `ProviderIcons.tsx`)**:
+  - Implemented real SSH/SFTP via `ssh2` supporting password and private-key (+ passphrase) authentication stored in the AES-256-GCM credential vault, strict SHA-256 host-key pinning (`POST /api/cloud/sftp/probe-host-key`, `HOST_KEY_UNTRUSTED` first-connect review, `HOST_KEY_MISMATCH` hard MITM block), SSRF/private-IP protection with explicit LAN opt-in, and full remote CRUD (list, upload with temp-write verification, download, mkdir, rename, recursive delete). Unconfigured providers (OneDrive, Dropbox, S3, SMB, FTPS, FTP) remain honestly labeled `Requires Setup`.
+- **Storage Intelligence & Bookmarks Scope Clarity (`server/lib/storageService.ts`, `src/components/AdvancedToolsViews.tsx`, `src/types/fileManager.ts`)**:
+  - Added File Age Breakdown (`<7d`, `7-30d`, `30-90d`, `90d-1y`, `>1y`), Empty Folders discovery, and a mandatory Preview-Before-Delete confirmation modal (moving safely to Recycle Bin) to `StorageAnalyzerView`.
+  - Clarified Local Bookmarks vs Synced Cloud Bookmarks vs Provider Stars in `BookmarksView`.
+- **Automated Tests & Version Synchronization**:
+  - Added `src/lib/storageAdapter.test.ts`, `src/lib/operationCenter.test.ts`, `src/lib/folderSyncEngine.test.ts`, `server/lib/archiveFormats.test.ts`, `server/lib/sftpService.test.ts`, and `android/app/src/test/java/com/nexus/filemanager/SafStorageManagerTest.java`, and bumped canonical version to `2.3.0` (`versionCode 18`).
+
 ## [2.2.1] — 2026-12-13 (Android `versionCode 17`)
 
 ### Android CI Java Compilation Fixes & Explicit Gradle Dependencies

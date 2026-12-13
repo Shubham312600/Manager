@@ -275,6 +275,9 @@ export interface LanShareStatus {
   bindAddress?: string | null;
   bindMode?: string;
   readOnly?: boolean;
+  allowUpload?: boolean;
+  uploadsCount?: number;
+  connectedPeers?: Array<{ ip: string; userAgent: string; lastSeenAt: number }>;
   unencryptedWarning?: string;
   lifecyclePolicy?: string;
   idleTimeoutMinutes?: number;
@@ -435,6 +438,17 @@ export interface StorageAnalysisReport {
   duplicateWastedBytes: number;
   recycleBinBytes: number;
   offlineCacheBytes: number;
+  emptyFolders?: Array<{
+    path: string;
+    name: string;
+    modifiedAt: number;
+  }>;
+  ageBuckets?: Array<{
+    key: 'under_7d' | '7d_to_30d' | '30d_to_180d' | 'over_180d';
+    label: string;
+    fileCount: number;
+    bytes: number;
+  }>;
 }
 
 export interface CloudSettings {
@@ -485,6 +499,7 @@ export interface CloudSearchResult {
 
 export type ToolCategoryId =
   | 'files'
+  | 'pdf'
   | 'apk'
   | 'archive'
   | 'media'
