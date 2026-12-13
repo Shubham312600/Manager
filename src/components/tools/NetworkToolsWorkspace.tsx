@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Globe,
@@ -8,12 +9,15 @@ import {
   Play,
   Radio,
   Server,
+  ShieldAlert,
   Square,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { generateQrMatrix } from '../../lib/exifAndMediaEngine';
-import type { NavSection } from '../../types/fileManager';
+import type { LanShareStatus, NavSection } from '../../types/fileManager';
 import { WorkspaceFilePicker } from './ToolIconResolver';
+
+export const LAN_SHARE_STATUS_EVENT = 'zmanager-lan-share-changed';
 
 const NET_TABS = [
   { id: 'lan_share', label: 'LAN HTTP Share & QR' },
@@ -74,8 +78,12 @@ export function NetworkToolsWorkspace({
   }, [initialTab]);
   const [shareFolder, setShareFolder] = useState('');
   const [ttlMinutes, setTtlMinutes] = useState(15);
-  const [lanStatus, setLanStatus] = useState<Awaited<ReturnType<typeof api.toolsLanShareStatus>>['status'] | null>(null);
+  const [confirmUnencryptedHttp, setConfirmUnencryptedHttp] = useState(false);
+  const [lanStatus, setLanStatus] = useState<LanShareStatus | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const cleanShareFolder = shareFolder.trim().replace(/^\/+|\/+$/g, '');
+  const isValidSubfolder = Boolean(cleanShareFolder && cleanShareFolder !== '.');
 
   // Diagnostics
   const [diagResult, setDiagResult] = useState<{
@@ -86,10 +94,17 @@ export function NetworkToolsWorkspace({
     checkedAt: string;
   } | null>(null);
 
+  const broadcastLanStatus = (status: LanShareStatus) => {
+    setLanStatus(status);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(LAN_SHARE_STATUS_EVENT, { detail: status }));
+    }
+  };
+
   const refreshLanStatus = async () => {
     try {
       const res = await api.toolsLanShareStatus();
-      setLanStatus(res.status);
+      broadcastLanStatus(res.status);
     } catch {
       // ignore if unreachable
     }
@@ -97,14 +112,33 @@ export function NetworkToolsWorkspace({
 
   useEffect(() => {
     void refreshLanStatus();
+    const onExternalChange = (ev: Event) => {
+      const custom = ev as CustomEvent<LanShareStatus>;
+      if (custom.detail && typeof custom.detail.active === 'boolean') {
+        setLanStatus(custom.detail);
+      }
+    };
+    window.addEventListener(LAN_SHARE_STATUS_EVENT, onExternalChange);
+    return () => window.removeEventListener(LAN_SHARE_STATUS_EVENT, onExternalChange);
   }, []);
 
   const handleStartShare = async () => {
+    if (!isValidSubfolder) {
+      onNotify(
+        'Select a specific subfolder before starting LAN Share. Sharing the entire storage root is blocked.',
+        'error'
+      );
+      return;
+    }
+    if (!confirmUnencryptedHttp) {
+      onNotify('Confirm the unencrypted local HTTP warning before starting LAN Share.', 'error');
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.toolsLanShareStart({ folderPath: shareFolder, ttlMinutes });
-      setLanStatus(res.status);
-      onNotify('Token-protected LAN share server started.', 'success');
+      const res = await api.toolsLanShareStart({ folderPath: cleanShareFolder, ttlMinutes });
+      broadcastLanStatus(res.status);
+      onNotify('Token-protected read-only LAN share server started.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to start LAN share', 'error');
     } finally {
@@ -116,8 +150,8 @@ export function NetworkToolsWorkspace({
     setBusy(true);
     try {
       const res = await api.toolsLanShareStop();
-      setLanStatus(res.status);
-      onNotify('LAN share server stopped.', 'info');
+      broadcastLanStatus(res.status);
+      onNotify('LAN share server stopped and access token revoked.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to stop LAN share', 'error');
     } finally {
@@ -169,7 +203,7 @@ export function NetworkToolsWorkspace({
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2 text-sm font-bold">
                 <Radio className={`w-4 h-4 ${lanStatus?.active ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
-                Local HTTP LAN File Server
+                Local HTTP LAN File Server (Read-Only)
               </div>
               <span
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
@@ -178,17 +212,37 @@ export function NetworkToolsWorkspace({
                     : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
                 }`}
               >
-                {lanStatus?.active ? `Running on port ${lanStatus.port}` : 'Stopped'}
+                {lanStatus?.active
+                  ? `Running on ${lanStatus.activeInterface || 'LAN'}:${lanStatus.port}`
+                  : 'Stopped'}
               </span>
             </div>
-            <p className="text-xs text-slate-500">
-              Read-only folder sharing over local Wi-Fi/LAN. Strictly confined to your chosen folder, requires a random one-time access token, and shuts down automatically when expired.
-            </p>
+
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 p-3 text-xs text-amber-900 dark:text-amber-200 space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5 font-bold">
+                <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>Unencrypted Local HTTP Warning</span>
+              </div>
+              <p className="text-[11px] leading-relaxed">
+                LAN Share serves files over plain <code className="font-mono">http://</code> on your local Wi-Fi/LAN interface only (cellular and VPN interfaces are excluded). Traffic is <strong>not encrypted</strong> — use only on trusted networks. Sharing is strictly read-only, rotates its random token every session, and stops when you close ZManager, stop manually, or after 15 min idle.
+              </p>
+            </div>
+
+            {lanStatus?.networkChanged && !lanStatus.active && (
+              <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/35 px-3 py-2 text-xs text-rose-700 dark:text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>LAN Share stopped automatically because the bound Wi-Fi/LAN interface changed or disconnected.</span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-3">
               <WorkspaceFilePicker
                 mode="folder"
                 value={shareFolder}
-                label="Choose Folder to Share"
+                label="Choose Subfolder to Share (Required)"
                 onSelect={(p) => setShareFolder(p[0] ?? '')}
               />
               <label className="text-xs flex items-center gap-1.5">
@@ -204,12 +258,42 @@ export function NetworkToolsWorkspace({
                   <option value={60}>60 min</option>
                 </select>
               </label>
+            </div>
+
+            <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+              <span className="font-semibold">Share Scope:</span>
+              {isValidSubfolder ? (
+                <code className="font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-200">
+                  /{cleanShareFolder}
+                </code>
+              ) : (
+                <span className="text-amber-700 dark:text-amber-300 font-medium">
+                  Select a specific subfolder (entire storage root cannot be shared)
+                </span>
+              )}
+            </div>
+
+            {!lanStatus?.active && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmUnencryptedHttp}
+                  onChange={(e) => setConfirmUnencryptedHttp(e.target.checked)}
+                  className="w-4 h-4 mt-0.5 rounded accent-cyan-600"
+                />
+                <span>
+                  I confirm this is a trusted local Wi-Fi/LAN network and understand LAN Share uses unencrypted HTTP (read-only).
+                </span>
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3">
               {!lanStatus?.active ? (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !isValidSubfolder || !confirmUnencryptedHttp}
                   onClick={() => void handleStartShare()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-600 text-white text-xs font-semibold"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" /> Start LAN Share
                 </button>
@@ -218,9 +302,9 @@ export function NetworkToolsWorkspace({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleStopShare()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
                 >
-                  <Square className="w-3.5 h-3.5" /> Stop Server
+                  <Square className="w-3.5 h-3.5" /> Stop Sharing Now
                 </button>
               )}
             </div>
@@ -232,6 +316,19 @@ export function NetworkToolsWorkspace({
               <div className="flex-1 min-w-0 space-y-2 text-xs">
                 <div className="font-bold text-slate-900 dark:text-white">
                   Scan QR on Same Wi-Fi / LAN (Offline SVG QR)
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-3 gap-y-1">
+                  <span>
+                    <strong>Folder:</strong> /{lanStatus.folderPath}
+                  </span>
+                  {lanStatus.activeInterface && (
+                    <span>
+                      <strong>Interface:</strong> {lanStatus.activeInterface} ({lanStatus.bindAddress})
+                    </span>
+                  )}
+                  <span>
+                    <strong>Mode:</strong> Read-Only
+                  </span>
                 </div>
                 <div className="font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 break-all">
                   {lanStatus.primaryUrl}
@@ -245,7 +342,7 @@ export function NetworkToolsWorkspace({
                         .then(() => onNotify('Copied tokenized LAN share URL', 'success'))
                         .catch(() => onNotify('Unable to copy LAN share URL to clipboard.', 'error'));
                     }}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-cyan-600 text-white font-semibold"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-cyan-600 text-white font-semibold cursor-pointer"
                   >
                     <Copy className="w-3.5 h-3.5" /> Copy URL
                   </button>

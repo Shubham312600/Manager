@@ -63,7 +63,6 @@ public final class ApkInspector {
 
             result.put("ok", true);
             result.put("fileName", apkFile.getName());
-            result.put("filePath", apkFile.getCanonicalPath());
             result.put("fileSize", apkFile.length());
             result.put("packageName", pkgInfo.packageName != null ? pkgInfo.packageName : "");
             result.put("versionName", pkgInfo.versionName != null ? pkgInfo.versionName : "");
@@ -138,7 +137,8 @@ public final class ApkInspector {
         } catch (Exception e) {
             try {
                 result.put("ok", false);
-                result.put("error", e.getMessage() != null ? e.getMessage() : "APK inspection failed.");
+                result.put("errorCode", "APK_INSPECT_FAILED");
+                result.put("error", "Unable to inspect APK archive.");
             } catch (Exception ignored) {}
             return result;
         }

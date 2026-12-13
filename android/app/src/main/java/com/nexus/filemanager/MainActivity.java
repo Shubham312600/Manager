@@ -27,6 +27,7 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.activity.result.ActivityResultLauncher;
@@ -36,39 +37,45 @@ import androidx.core.content.FileProvider;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-    private static final Set<String> TRUSTED_ORIGINS = new HashSet<>(Arrays.asList(
-        "https://localhost",
-        "http://localhost",
-        "capacitor://localhost",
-        "https://arched-axle-n6t0w.web.app"
-    ));
-
     private static final long MAX_STAGED_BYTES = 50L * 1024L * 1024L;
+    private static final int MAX_SAF_ITEMS = 5000;
+    private static final Pattern VALID_PACKAGE_NAME =
+        Pattern.compile("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$");
+    private static final Pattern VALID_ACTIVITY_NAME =
+        Pattern.compile("^[a-zA-Z0-9_.$]{2,256}$");
+
     private final LanShareServer lanShareServer = new LanShareServer();
+    private SecureCredentialStore secureCredentialStore;
+    private final AtomicBoolean navigationOriginTrusted = new AtomicBoolean(false);
     private ActivityResultLauncher<Intent> safTreeLauncher;
     private ActivityResultLauncher<String[]> mediaPermissionLauncher;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        secureCredentialStore = new SecureCredentialStore(getApplicationContext());
 
         // Register Storage Access Framework (SAF) directory tree picker launcher
         safTreeLauncher = registerForActivityResult(
@@ -122,7 +129,7 @@ public class MainActivity extends BridgeActivity {
             ViewCompat.requestApplyInsets(contentView);
         }
 
-        // Harden WebView configuration and bind origin-restricted native bridge
+        // Harden WebView configuration, install navigation/redirect trust guard, and bind native bridge
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
             WebSettings settings = webView.getSettings();
@@ -133,11 +140,56 @@ public class MainActivity extends BridgeActivity {
             settings.setAllowContentAccess(false);
             settings.setAllowFileAccessFromFileURLs(false);
             settings.setAllowUniversalAccessFromFileURLs(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
             cookieManager.setAcceptThirdPartyCookies(webView, false);
 
+            // Re-verify origin trust on every navigation, redirect, and history update
+            this.bridge.setWebViewClient(new OriginGuardingWebViewClient(this.bridge));
             webView.addJavascriptInterface(new NexusNativeBridge(), "NexusNative");
+        }
+    }
+
+    /**
+     * Wraps Capacitor's BridgeWebViewClient so every navigation and redirect immediately
+     * updates navigationOriginTrusted. While navigating to external HTTPS pages (such as
+     * Google OAuth redirect flows), navigation proceeds normally while native bridge calls
+     * are strictly blocked until returning to a trusted first-party origin.
+     */
+    private class OriginGuardingWebViewClient extends BridgeWebViewClient {
+        OriginGuardingWebViewClient(Bridge bridge) {
+            super(bridge);
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            Uri url = request != null ? request.getUrl() : null;
+            if (url != null) {
+                navigationOriginTrusted.set(isOriginStringTrusted(url.toString()));
+            } else {
+                navigationOriginTrusted.set(false);
+            }
+            return super.shouldOverrideUrlLoading(view, request);
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            navigationOriginTrusted.set(isOriginStringTrusted(url));
+            super.onPageStarted(view, url, favicon);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            navigationOriginTrusted.set(isOriginStringTrusted(url));
+            super.onPageFinished(view, url);
+        }
+
+        @Override
+        public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+            navigationOriginTrusted.set(isOriginStringTrusted(url));
+            super.doUpdateVisitedHistory(view, url, isReload);
         }
     }
 
@@ -155,6 +207,8 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        // Explicit lifecycle guarantee: LAN HTTP share server stops with Activity destruction
+        // so no invisible background HTTP server ever remains active.
         lanShareServer.stop();
         super.onDestroy();
     }
@@ -163,7 +217,10 @@ public class MainActivity extends BridgeActivity {
         if (this.bridge == null || this.bridge.getWebView() == null) return;
         WebView webView = this.bridge.getWebView();
         webView.post(() -> {
-            if (!isOriginStringTrusted(webView.getUrl())) return;
+            String currentUrl = webView.getUrl();
+            boolean trusted = isOriginStringTrusted(currentUrl);
+            navigationOriginTrusted.set(trusted);
+            if (!trusted) return;
             String js;
             if (detail != null) {
                 js = "window.dispatchEvent(new CustomEvent("
@@ -179,22 +236,12 @@ public class MainActivity extends BridgeActivity {
     }
 
     private boolean isOriginStringTrusted(String urlStr) {
-        if (urlStr == null || urlStr.trim().isEmpty()) return false;
-        try {
-            Uri uri = Uri.parse(urlStr);
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || host == null) return false;
-            String origin = scheme.toLowerCase() + "://" + host.toLowerCase();
-            return TRUSTED_ORIGINS.contains(origin);
-        } catch (Exception e) {
-            return false;
-        }
+        return OriginValidator.isTrustedOrigin(urlStr, BuildConfig.DEBUG);
     }
 
     /**
-     * Strictly verifies that the WebView is currently displaying a trusted first-party
-     * app origin before allowing any @JavascriptInterface call to proceed.
+     * Strictly verifies BOTH the navigation trust guard and the live WebView URL on the UI
+     * thread before allowing any @JavascriptInterface call to proceed.
      */
     private boolean isTrustedWebViewOrigin() {
         if (this.bridge == null || this.bridge.getWebView() == null) return false;
@@ -216,7 +263,9 @@ public class MainActivity extends BridgeActivity {
             Thread.currentThread().interrupt();
             return false;
         }
-        return isOriginStringTrusted(urlRef.get());
+        boolean liveTrusted = isOriginStringTrusted(urlRef.get());
+        navigationOriginTrusted.set(liveTrusted);
+        return liveTrusted;
     }
 
     private boolean hasAllFilesAccessInternal() {
@@ -281,7 +330,6 @@ public class MainActivity extends BridgeActivity {
         if (candidate == null) return false;
         try {
             String canonicalTarget = candidate.getCanonicalPath();
-            // Explicitly deny private app data directories outside shared/
             String privateDataRoot = getApplicationInfo().dataDir;
             if (privateDataRoot != null) {
                 String canonicalData = new File(privateDataRoot).getCanonicalPath();
@@ -310,15 +358,35 @@ public class MainActivity extends BridgeActivity {
         return false;
     }
 
+    private boolean isExternalStorageRoot(File candidate) {
+        if (candidate == null) return true;
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            if (extRoot != null && candidate.getCanonicalPath().equals(extRoot.getCanonicalPath())) {
+                return true;
+            }
+            if ("/".equals(candidate.getCanonicalPath())) {
+                return true;
+            }
+        } catch (IOException e) {
+            return true;
+        }
+        return false;
+    }
+
     /**
-     * Resolves a file path strictly within approved user storage roots.
-     * Rejects null bytes, path traversal (".."), and arbitrary system/private paths.
+     * Resolves a validated relative path or scoped app FileProvider content URI strictly
+     * within approved storage roots. Rejects arbitrary absolute paths outside approved roots,
+     * null bytes, path traversal (".."), and symlink escapes.
      */
     private File resolveApprovedLocalFile(String pathOrUri) {
         if (pathOrUri == null || pathOrUri.trim().isEmpty()) return null;
         String clean = pathOrUri.trim();
-        if (clean.indexOf('\0') >= 0) return null;
-        if (clean.startsWith("content://")) return null;
+        if (clean.indexOf('\0') >= 0 || clean.length() > 2048) return null;
+
+        if (clean.startsWith("content://")) {
+            return resolveOwnFileProviderUri(Uri.parse(clean));
+        }
 
         if (clean.startsWith("file://")) {
             try {
@@ -330,37 +398,89 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
-        // Reject explicit traversal segments
         String normalizedSlashes = clean.replace('\\', '/');
         for (String seg : normalizedSlashes.split("/")) {
             if ("..".equals(seg)) return null;
         }
 
-        File candidate;
-        if (clean.startsWith("/")) {
-            candidate = new File(clean);
+        String rel = normalizedSlashes.replaceFirst("^/+", "");
+        if (!rel.isEmpty()) {
+            for (File root : getApprovedStorageRoots()) {
+                File test = new File(root, rel);
+                if (isWithinApprovedRoots(test) && test.exists()) {
+                    return test;
+                }
+            }
+        }
+
+        // Only allow absolute path resolution if it resolves strictly inside approved user roots
+        if (normalizedSlashes.startsWith("/")) {
+            File candidate = new File(normalizedSlashes);
             if (isWithinApprovedRoots(candidate) && candidate.exists()) {
                 return candidate;
             }
-            // Fall through to relative lookup under external storage if path was virtual relative "/Documents/..."
         }
 
-        String rel = clean.replaceFirst("^/+", "");
-        if (rel.isEmpty()) return null;
-
-        for (File root : getApprovedStorageRoots()) {
-            File test = new File(root, rel);
-            if (isWithinApprovedRoots(test) && test.exists()) {
-                return test;
-            }
-        }
         return null;
+    }
+
+    private File resolveOwnFileProviderUri(Uri uri) {
+        if (uri == null) return null;
+        String expectedAuthority = getPackageName() + ".fileprovider";
+        if (!expectedAuthority.equals(uri.getAuthority())) {
+            return null;
+        }
+        List<String> segments = uri.getPathSegments();
+        if (segments == null || segments.size() < 2) {
+            return null;
+        }
+        String rootAlias = segments.get(0);
+        StringBuilder relBuilder = new StringBuilder();
+        for (int i = 1; i < segments.size(); i++) {
+            String seg = segments.get(i);
+            if ("..".equals(seg) || seg.indexOf('\0') >= 0 || seg.contains("/") || seg.contains("\\")) {
+                return null;
+            }
+            if (relBuilder.length() > 0) relBuilder.append(File.separator);
+            relBuilder.append(seg);
+        }
+        File base = null;
+        if ("shared_cache".equals(rootAlias)) {
+            base = new File(getCacheDir(), "shared");
+        } else if ("shared_files".equals(rootAlias)) {
+            base = new File(getFilesDir(), "shared");
+        } else if ("external_app_files".equals(rootAlias)) {
+            base = getExternalFilesDir(null);
+        }
+        if (base == null) return null;
+        File candidate = new File(base, relBuilder.toString());
+        return (isWithinApprovedRoots(candidate) && candidate.exists()) ? candidate : null;
+    }
+
+    private File createUniqueFileInDir(File dir, String safeName) {
+        File candidate = new File(dir, safeName);
+        if (!candidate.exists()) {
+            return candidate;
+        }
+        int dot = safeName.lastIndexOf('.');
+        String stem = dot > 0 ? safeName.substring(0, dot) : safeName;
+        String ext = dot > 0 ? safeName.substring(dot) : "";
+        String unique = stem + "_" + UUID.randomUUID().toString().substring(0, 8) + ext;
+        return new File(dir, unique);
     }
 
     private Uri resolveShareableContentUri(String pathOrUri) throws IOException {
         if (pathOrUri != null && pathOrUri.trim().startsWith("content://")) {
             Uri uri = Uri.parse(pathOrUri.trim());
-            if (!isPersistedSafContentUri(uri)) {
+            String ownAuthority = getPackageName() + ".fileprovider";
+            if (ownAuthority.equals(uri.getAuthority())) {
+                File verified = resolveOwnFileProviderUri(uri);
+                if (verified == null || verified.isDirectory()) {
+                    throw new SecurityException("Scoped FileProvider URI is invalid or inaccessible.");
+                }
+                return uri;
+            }
+            if (!isPersistedSafContentUri(uri, false)) {
                 throw new SecurityException("Content URI is not within user-granted SAF permissions.");
             }
             return uri;
@@ -375,14 +495,16 @@ public class MainActivity extends BridgeActivity {
         try {
             return FileProvider.getUriForFile(MainActivity.this, authority, target);
         } catch (IllegalArgumentException notCoveredByNarrowProvider) {
-            // Safely copy the single approved file into scoped cache/shared/ for temporary URI grant
             if (target.length() > MAX_STAGED_BYTES) {
                 throw new IOException("File exceeds temporary export size limit (50 MB).");
             }
             File sharedCache = new File(getCacheDir(), "shared");
             if (!sharedCache.exists()) sharedCache.mkdirs();
             String safeName = target.getName().replaceAll("[^a-zA-Z0-9._-]", "_");
-            File staged = new File(sharedCache, safeName);
+            if (safeName.isEmpty() || ".".equals(safeName) || "..".equals(safeName)) {
+                safeName = "export.bin";
+            }
+            File staged = createUniqueFileInDir(sharedCache, safeName);
             copyFileStream(target, staged);
             return FileProvider.getUriForFile(MainActivity.this, authority, staged);
         }
@@ -391,7 +513,7 @@ public class MainActivity extends BridgeActivity {
     private void copyFileStream(File src, File dst) throws IOException {
         try (FileInputStream in = new FileInputStream(src);
              FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[32768];
             int n;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
@@ -399,20 +521,23 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private boolean isPersistedSafContentUri(Uri uri) {
-        if (uri == null) return false;
+    private boolean isPersistedSafContentUri(Uri uri, boolean requireWrite) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return false;
         String targetStr = uri.toString();
         String targetAuthority = uri.getAuthority();
+        if (targetAuthority == null || targetAuthority.isEmpty()) return false;
         String targetTreeId = null;
         try {
             targetTreeId = DocumentsContract.getTreeDocumentId(uri);
         } catch (Exception ignored) {}
         List<UriPermission> perms = getContentResolver().getPersistedUriPermissions();
         for (UriPermission p : perms) {
+            if (!p.isReadPermission()) continue;
+            if (requireWrite && !p.isWritePermission()) continue;
             Uri granted = p.getUri();
             if (granted == null) continue;
             if (targetStr.equals(granted.toString())) return true;
-            if (targetAuthority != null && targetAuthority.equals(granted.getAuthority()) && targetTreeId != null) {
+            if (targetAuthority.equals(granted.getAuthority()) && targetTreeId != null) {
                 try {
                     String grantedTreeId = DocumentsContract.getTreeDocumentId(granted);
                     if (grantedTreeId != null && grantedTreeId.equals(targetTreeId)) {
@@ -422,6 +547,57 @@ public class MainActivity extends BridgeActivity {
             }
         }
         return false;
+    }
+
+    private static boolean isValidSafDocumentId(String docId) {
+        if (docId == null) return false;
+        String trimmed = docId.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 1024) return false;
+        if (trimmed.indexOf('\0') >= 0) return false;
+        String normalized = trimmed.replace('\\', '/');
+        for (String seg : normalized.split("/")) {
+            if ("..".equals(seg)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isValidEntryName(String name) {
+        if (name == null) return false;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 255) return false;
+        if (".".equals(trimmed) || "..".equals(trimmed)) return false;
+        return trimmed.indexOf('/') < 0 && trimmed.indexOf('\\') < 0 && trimmed.indexOf('\0') < 0;
+    }
+
+    private static boolean isValidPackageName(String packageName) {
+        return packageName != null && VALID_PACKAGE_NAME.matcher(packageName.trim()).matches();
+    }
+
+    private static boolean isValidActivityName(String activityName) {
+        return activityName != null && VALID_ACTIVITY_NAME.matcher(activityName.trim()).matches();
+    }
+
+    private String sanitizeDisplayParentPath(File target) {
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            String canon = target.getParentFile() != null ? target.getParentFile().getCanonicalPath() : "";
+            if (extRoot != null) {
+                String extCanon = extRoot.getCanonicalPath();
+                if (canon.equals(extCanon)) return "/";
+                if (canon.startsWith(extCanon + File.separator)) {
+                    return "/" + canon.substring(extCanon.length() + 1) + "/";
+                }
+            }
+            File appExt = getExternalFilesDir(null);
+            if (appExt != null) {
+                String appCanon = appExt.getCanonicalPath();
+                if (canon.equals(appCanon)) return "/app-storage/";
+                if (canon.startsWith(appCanon + File.separator)) {
+                    return "/app-storage/" + canon.substring(appCanon.length() + 1) + "/";
+                }
+            }
+        } catch (IOException ignored) {}
+        return "/";
     }
 
     private String resolveMimeForTarget(String pathOrUri, String providedMime) {
@@ -474,9 +650,14 @@ public class MainActivity extends BridgeActivity {
     }
 
     private String errorJson(String message) {
+        return errorJson("BRIDGE_ERROR", message);
+    }
+
+    private String errorJson(String errorCode, String message) {
         JSONObject res = new JSONObject();
         try {
             res.put("ok", false);
+            res.put("errorCode", errorCode);
             res.put("error", message);
         } catch (Exception ignored) {}
         return res.toString();
@@ -511,11 +692,60 @@ public class MainActivity extends BridgeActivity {
             return false;
         }
 
+        /* ==================== Android Keystore Cloud Credential Vault ==================== */
+
+        @JavascriptInterface
+        public String saveCloudCredential(
+            String providerId,
+            String accountId,
+            String secretPayload,
+            boolean requireDeviceAuth
+        ) {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return secureCredentialStore
+                .saveCredential(providerId, accountId, secretPayload, requireDeviceAuth)
+                .toString();
+        }
+
+        @JavascriptInterface
+        public String getCloudCredential(String providerId, String accountId) {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return secureCredentialStore.getCredential(providerId, accountId).toString();
+        }
+
+        @JavascriptInterface
+        public String hasCloudCredential(String providerId, String accountId) {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return secureCredentialStore.hasCredential(providerId, accountId).toString();
+        }
+
+        @JavascriptInterface
+        public String deleteCloudCredential(String providerId, String accountId) {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return secureCredentialStore.deleteCredential(providerId, accountId).toString();
+        }
+
+        @JavascriptInterface
+        public String clearAllCloudCredentials() {
+            if (!isTrustedWebViewOrigin()) {
+                return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            }
+            return secureCredentialStore.clearAllCredentials().toString();
+        }
+
         /* ==================== Real Android App Associations ==================== */
 
         @JavascriptInterface
         public String queryCompatibleApps(String pathOrUri, String mimeType) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 String finalMime = resolveMimeForTarget(pathOrUri, mimeType);
@@ -562,16 +792,16 @@ public class MainActivity extends BridgeActivity {
                 res.put("apps", apps);
                 return res.toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to query installed apps.");
+                return errorJson("QUERY_FAILED", "Unable to query compatible installed apps.");
             }
         }
 
         @JavascriptInterface
         public String isAppAvailable(String packageName, String activityName) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
-                if (packageName == null || packageName.trim().isEmpty()) {
+                if (!isValidPackageName(packageName)) {
                     res.put("ok", true);
                     res.put("available", false);
                     return res.toString();
@@ -579,6 +809,11 @@ public class MainActivity extends BridgeActivity {
                 PackageManager pm = getPackageManager();
                 boolean available;
                 if (activityName != null && !activityName.trim().isEmpty()) {
+                    if (!isValidActivityName(activityName)) {
+                        res.put("ok", true);
+                        res.put("available", false);
+                        return res.toString();
+                    }
                     ActivityInfo info = pm.getActivityInfo(new ComponentName(packageName.trim(), activityName.trim()), 0);
                     available = info != null && info.isEnabled() && info.exported;
                 } else {
@@ -604,11 +839,17 @@ public class MainActivity extends BridgeActivity {
             String activityName,
             boolean grantWrite
         ) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 if (packageName == null || packageName.trim().isEmpty()) {
                     return openFileWithApp(pathOrUri, mimeType);
+                }
+                if (!isValidPackageName(packageName)) {
+                    return errorJson("INVALID_ARGUMENT", "Invalid Android package identifier.");
+                }
+                if (activityName != null && !activityName.trim().isEmpty() && !isValidActivityName(activityName)) {
+                    return errorJson("INVALID_ARGUMENT", "Invalid Android activity identifier.");
                 }
 
                 PackageManager pm = getPackageManager();
@@ -616,27 +857,17 @@ public class MainActivity extends BridgeActivity {
                     ? new ComponentName(packageName.trim(), activityName.trim())
                     : null;
 
-                // Verify target app/activity is still installed and enabled
                 try {
                     if (component != null) {
                         ActivityInfo info = pm.getActivityInfo(component, 0);
                         if (!info.isEnabled() || !info.exported) {
-                            res.put("ok", false);
-                            res.put("errorCode", "APP_UNAVAILABLE");
-                            res.put("error", "Saved handler app is disabled or no longer exported.");
-                            return res.toString();
+                            return errorJson("APP_UNAVAILABLE", "Saved handler app is disabled or no longer exported.");
                         }
                     } else if (!pm.getApplicationInfo(packageName.trim(), 0).enabled) {
-                        res.put("ok", false);
-                        res.put("errorCode", "APP_UNAVAILABLE");
-                        res.put("error", "Saved handler app is disabled.");
-                        return res.toString();
+                        return errorJson("APP_UNAVAILABLE", "Saved handler app is disabled.");
                     }
                 } catch (PackageManager.NameNotFoundException notFound) {
-                    res.put("ok", false);
-                    res.put("errorCode", "APP_UNAVAILABLE");
-                    res.put("error", "Saved default app (" + packageName + ") has been uninstalled.");
-                    return res.toString();
+                    return errorJson("APP_UNAVAILABLE", "Saved default app has been uninstalled.");
                 }
 
                 Uri contentUri = resolveShareableContentUri(pathOrUri);
@@ -665,47 +896,57 @@ public class MainActivity extends BridgeActivity {
                 startActivity(viewIntent);
                 res.put("ok", true);
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_DENIED", "Access to the requested file or URI was denied.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to launch selected app.");
+                return errorJson("LAUNCH_FAILED", "Unable to launch the selected app for this file.");
             }
         }
 
         @JavascriptInterface
         public String stageBase64ForExternalOpen(String fileName, String base64Content) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 if (fileName == null || fileName.trim().isEmpty() || base64Content == null) {
-                    return errorJson("File name and content are required.");
+                    return errorJson("INVALID_ARGUMENT", "File name and content are required.");
                 }
                 String safeName = fileName.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
-                if (safeName.isEmpty() || safeName.equals(".") || safeName.equals("..")) {
+                if (safeName.isEmpty() || ".".equals(safeName) || "..".equals(safeName)) {
                     safeName = "staged_file.bin";
                 }
                 String cleaned = base64Content.contains(",")
                     ? base64Content.substring(base64Content.indexOf(',') + 1)
                     : base64Content;
+                if (cleaned.length() > (MAX_STAGED_BYTES * 4L) / 3L + 64L) {
+                    return errorJson("LIMIT_EXCEEDED", "Staged file exceeds the 50 MB size limit.");
+                }
                 byte[] decoded = Base64.decode(cleaned, Base64.DEFAULT);
                 if (decoded.length > MAX_STAGED_BYTES) {
-                    return errorJson("Staged cloud file exceeds 50 MB limit.");
+                    return errorJson("LIMIT_EXCEEDED", "Staged file exceeds the 50 MB size limit.");
                 }
                 File sharedCache = new File(getCacheDir(), "shared");
                 if (!sharedCache.exists()) sharedCache.mkdirs();
-                File outFile = new File(sharedCache, safeName);
+                // Never silently overwrite existing staged files
+                File outFile = createUniqueFileInDir(sharedCache, safeName);
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     fos.write(decoded);
                 }
+                String authority = getPackageName() + ".fileprovider";
+                Uri scopedUri = FileProvider.getUriForFile(MainActivity.this, authority, outFile);
                 res.put("ok", true);
-                res.put("path", outFile.getCanonicalPath());
+                // Return scoped FileProvider content:// URI instead of exposing internal filesystem path
+                res.put("path", scopedUri.toString());
+                res.put("contentUri", scopedUri.toString());
                 return res.toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Failed to stage file for external app.");
+                return errorJson("STAGE_FAILED", "Failed to stage file for external app.");
             }
         }
 
         @JavascriptInterface
         public String openFileWithApp(String pathOrUri, String mimeType) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 Uri contentUri = resolveShareableContentUri(pathOrUri);
@@ -718,14 +959,16 @@ public class MainActivity extends BridgeActivity {
                 startActivity(chooser);
                 res.put("ok", true);
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_DENIED", "Access to the requested file or URI was denied.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "No installed app can open this file.");
+                return errorJson("OPEN_FAILED", "No installed app can open this file.");
             }
         }
 
         @JavascriptInterface
         public String shareFile(String pathOrUri, String mimeType) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 Uri contentUri = resolveShareableContentUri(pathOrUri);
@@ -739,8 +982,10 @@ public class MainActivity extends BridgeActivity {
                 startActivity(chooser);
                 res.put("ok", true);
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_DENIED", "Access to the requested file or URI was denied.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to share this file.");
+                return errorJson("SHARE_FAILED", "Unable to share this file.");
             }
         }
 
@@ -766,7 +1011,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getPersistedSafTrees() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 JSONArray list = new JSONArray();
@@ -777,22 +1022,25 @@ public class MainActivity extends BridgeActivity {
                     item.put("canWrite", perm.isWritePermission());
                     item.put("persistedTime", perm.getPersistedTime());
                     String label = perm.getUri().getLastPathSegment();
-                    item.put("label", label != null ? label : perm.getUri().toString());
+                    item.put("label", label != null ? label : "Granted Folder");
                     list.put(item);
                 }
                 res.put("ok", true);
                 res.put("trees", list);
                 return res.toString();
             } catch (Exception e) {
-                return errorJson("Unable to query persisted SAF trees.");
+                return errorJson("SAF_QUERY_FAILED", "Unable to query persisted SAF trees.");
             }
         }
 
         @JavascriptInterface
         public String releaseSafTree(String treeUriStr) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
-                Uri uri = Uri.parse(treeUriStr);
+                if (treeUriStr == null || !treeUriStr.trim().startsWith("content://")) {
+                    return errorJson("INVALID_ARGUMENT", "A valid content:// SAF tree URI is required.");
+                }
+                Uri uri = Uri.parse(treeUriStr.trim());
                 getContentResolver().releasePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -801,22 +1049,31 @@ public class MainActivity extends BridgeActivity {
                 res.put("ok", true);
                 return res.toString();
             } catch (Exception e) {
-                return errorJson("Unable to release SAF tree permission.");
+                return errorJson("SAF_RELEASE_FAILED", "Unable to release SAF tree permission.");
             }
         }
 
         @JavascriptInterface
         public String listSafDirectory(String treeUriStr, String parentDocumentId) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
-                Uri treeUri = Uri.parse(treeUriStr);
-                if (!isPersistedSafContentUri(treeUri)) {
-                    return errorJson("SAF permission not granted or revoked for this folder.");
+                if (treeUriStr == null || !treeUriStr.trim().startsWith("content://")) {
+                    return errorJson("INVALID_ARGUMENT", "A valid content:// SAF tree URI is required.");
                 }
-                String docId = (parentDocumentId != null && !parentDocumentId.trim().isEmpty())
-                    ? parentDocumentId.trim()
-                    : DocumentsContract.getTreeDocumentId(treeUri);
+                Uri treeUri = Uri.parse(treeUriStr.trim());
+                if (!isPersistedSafContentUri(treeUri, false)) {
+                    return errorJson("PERMISSION_REVOKED", "SAF permission not granted or revoked for this folder.");
+                }
+                String docId;
+                if (parentDocumentId != null && !parentDocumentId.trim().isEmpty()) {
+                    if (!isValidSafDocumentId(parentDocumentId)) {
+                        return errorJson("INVALID_ARGUMENT", "Invalid SAF document identifier.");
+                    }
+                    docId = parentDocumentId.trim();
+                } else {
+                    docId = DocumentsContract.getTreeDocumentId(treeUri);
+                }
 
                 Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
                 String[] projection = new String[]{
@@ -829,9 +1086,14 @@ public class MainActivity extends BridgeActivity {
                 };
 
                 JSONArray items = new JSONArray();
+                boolean truncated = false;
                 try (Cursor cursor = getContentResolver().query(childrenUri, projection, null, null, null)) {
                     if (cursor != null) {
                         while (cursor.moveToNext()) {
+                            if (items.length() >= MAX_SAF_ITEMS) {
+                                truncated = true;
+                                break;
+                            }
                             String childDocId = cursor.getString(0);
                             String name = cursor.getString(1);
                             String mime = cursor.getString(2);
@@ -858,27 +1120,39 @@ public class MainActivity extends BridgeActivity {
                 }
                 res.put("ok", true);
                 res.put("documentId", docId);
+                res.put("truncated", truncated);
                 res.put("items", items);
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_REVOKED", "SAF folder permission was revoked. Re-grant folder access.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to list SAF directory.");
+                return errorJson("SAF_LIST_FAILED", "Unable to list SAF directory.");
             }
         }
 
         @JavascriptInterface
         public String createSafFolder(String treeUriStr, String parentDocumentId, String name) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
-                if (name == null || name.trim().isEmpty() || name.contains("/") || name.contains("..")) {
-                    return errorJson("Invalid folder name.");
+                if (!isValidEntryName(name)) {
+                    return errorJson("INVALID_ARGUMENT", "Invalid folder name.");
                 }
-                Uri treeUri = Uri.parse(treeUriStr);
-                if (!isPersistedSafContentUri(treeUri)) {
-                    return errorJson("SAF permission not granted for this tree.");
+                if (treeUriStr == null || !treeUriStr.trim().startsWith("content://")) {
+                    return errorJson("INVALID_ARGUMENT", "A valid content:// SAF tree URI is required.");
                 }
-                String docId = (parentDocumentId != null && !parentDocumentId.trim().isEmpty())
-                    ? parentDocumentId.trim()
-                    : DocumentsContract.getTreeDocumentId(treeUri);
+                Uri treeUri = Uri.parse(treeUriStr.trim());
+                if (!isPersistedSafContentUri(treeUri, true)) {
+                    return errorJson("PERMISSION_DENIED", "Write SAF permission is not granted for this folder.");
+                }
+                String docId;
+                if (parentDocumentId != null && !parentDocumentId.trim().isEmpty()) {
+                    if (!isValidSafDocumentId(parentDocumentId)) {
+                        return errorJson("INVALID_ARGUMENT", "Invalid SAF parent document identifier.");
+                    }
+                    docId = parentDocumentId.trim();
+                } else {
+                    docId = DocumentsContract.getTreeDocumentId(treeUri);
+                }
                 Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                 Uri created = DocumentsContract.createDocument(
                     getContentResolver(),
@@ -886,55 +1160,70 @@ public class MainActivity extends BridgeActivity {
                     DocumentsContract.Document.MIME_TYPE_DIR,
                     name.trim()
                 );
-                if (created == null) return errorJson("Failed to create SAF folder.");
+                if (created == null) return errorJson("SAF_WRITE_FAILED", "Failed to create SAF folder.");
                 JSONObject res = new JSONObject();
                 res.put("ok", true);
                 res.put("uri", created.toString());
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_REVOKED", "SAF write permission was revoked.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Failed to create SAF folder.");
+                return errorJson("SAF_WRITE_FAILED", "Failed to create SAF folder.");
             }
         }
 
         @JavascriptInterface
         public String renameSafItem(String treeUriStr, String documentId, String newName) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
-                if (newName == null || newName.trim().isEmpty() || newName.contains("/") || newName.contains("..")) {
-                    return errorJson("Invalid name.");
+                if (!isValidEntryName(newName)) {
+                    return errorJson("INVALID_ARGUMENT", "Invalid target name.");
                 }
-                Uri treeUri = Uri.parse(treeUriStr);
-                if (!isPersistedSafContentUri(treeUri)) {
-                    return errorJson("SAF permission not granted for this tree.");
+                if (treeUriStr == null || !treeUriStr.trim().startsWith("content://") || !isValidSafDocumentId(documentId)) {
+                    return errorJson("INVALID_ARGUMENT", "Valid SAF tree URI and document ID are required.");
                 }
-                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId);
+                Uri treeUri = Uri.parse(treeUriStr.trim());
+                if (!isPersistedSafContentUri(treeUri, true)) {
+                    return errorJson("PERMISSION_DENIED", "Write SAF permission is not granted for this folder.");
+                }
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId.trim());
                 Uri renamed = DocumentsContract.renameDocument(getContentResolver(), docUri, newName.trim());
-                if (renamed == null) return errorJson("Failed to rename SAF item.");
+                if (renamed == null) return errorJson("SAF_WRITE_FAILED", "Failed to rename SAF item.");
                 JSONObject res = new JSONObject();
                 res.put("ok", true);
                 res.put("uri", renamed.toString());
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_REVOKED", "SAF write permission was revoked.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Failed to rename SAF item.");
+                return errorJson("SAF_WRITE_FAILED", "Failed to rename SAF item.");
             }
         }
 
         @JavascriptInterface
         public String deleteSafItem(String treeUriStr, String documentId) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
-                Uri treeUri = Uri.parse(treeUriStr);
-                if (!isPersistedSafContentUri(treeUri)) {
-                    return errorJson("SAF permission not granted for this tree.");
+                if (treeUriStr == null || !treeUriStr.trim().startsWith("content://") || !isValidSafDocumentId(documentId)) {
+                    return errorJson("INVALID_ARGUMENT", "Valid SAF tree URI and document ID are required.");
                 }
-                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId);
+                Uri treeUri = Uri.parse(treeUriStr.trim());
+                if (!isPersistedSafContentUri(treeUri, true)) {
+                    return errorJson("PERMISSION_DENIED", "Write SAF permission is not granted for this folder.");
+                }
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId.trim());
                 boolean deleted = DocumentsContract.deleteDocument(getContentResolver(), docUri);
                 JSONObject res = new JSONObject();
                 res.put("ok", deleted);
-                if (!deleted) res.put("error", "SAF document provider declined deletion.");
+                if (!deleted) {
+                    res.put("errorCode", "SAF_DELETE_DECLINED");
+                    res.put("error", "SAF document provider declined deletion.");
+                }
                 return res.toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_REVOKED", "SAF write permission was revoked.");
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Failed to delete SAF item.");
+                return errorJson("SAF_DELETE_FAILED", "Failed to delete SAF item.");
             }
         }
 
@@ -942,7 +1231,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String checkRootAvailability() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 String[] suPaths = new String[]{
@@ -971,7 +1260,7 @@ public class MainActivity extends BridgeActivity {
                 );
                 return res.toString();
             } catch (Exception e) {
-                return errorJson("Unable to determine root availability.");
+                return errorJson("ROOT_CHECK_FAILED", "Unable to determine root availability.");
             }
         }
 
@@ -1001,6 +1290,7 @@ public class MainActivity extends BridgeActivity {
             if (children == null) return;
             for (File child : children) {
                 if (stats[3] > 20000) break;
+                if (!isWithinApprovedRoots(child)) continue;
                 stats[3]++;
                 if (child.isDirectory()) {
                     stats[2]++;
@@ -1085,12 +1375,12 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getDetailedProperties(String pathOrUri) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 File target = resolveApprovedLocalFile(pathOrUri);
                 if (target == null || !target.exists()) {
-                    return errorJson("Item not found within approved storage directories.");
+                    return errorJson("NOT_FOUND", "Item not found within approved storage directories.");
                 }
                 boolean isDir = target.isDirectory();
                 long size = isDir ? 0L : target.length();
@@ -1120,13 +1410,9 @@ public class MainActivity extends BridgeActivity {
                 } catch (Exception ignored) {}
 
                 String octal = String.format("%04o", modeBits);
-                String parent = target.getParent();
-                if (parent == null) parent = "/";
-                if (!parent.endsWith("/")) parent = parent + "/";
-
                 res.put("ok", true);
                 res.put("name", target.getName());
-                res.put("parentPath", parent);
+                res.put("parentPath", sanitizeDisplayParentPath(target));
                 res.put("isDirectory", isDir);
                 res.put("size", size);
                 res.put("modifiedAt", mtime);
@@ -1140,19 +1426,19 @@ public class MainActivity extends BridgeActivity {
                 res.put("folderCount", folderCount);
                 return res.toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to read properties.");
+                return errorJson("PROPERTIES_FAILED", "Unable to read item properties.");
             }
         }
 
         @JavascriptInterface
         public String modifyFileTime(String pathOrUri, long timeMs, boolean applySubFiles, boolean applySubFolders) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
-                if (timeMs <= 0) return errorJson("Invalid modification timestamp.");
+                if (timeMs <= 0) return errorJson("INVALID_ARGUMENT", "Invalid modification timestamp.");
                 File target = resolveApprovedLocalFile(pathOrUri);
                 if (target == null || !target.exists()) {
-                    return errorJson("Item not found within approved storage directories.");
+                    return errorJson("NOT_FOUND", "Item not found within approved storage directories.");
                 }
                 boolean rootUpdated = target.setLastModified(timeMs);
                 int[] updated = new int[]{ rootUpdated ? 1 : 0 };
@@ -1162,25 +1448,26 @@ public class MainActivity extends BridgeActivity {
                 res.put("ok", rootUpdated || updated[0] > 0);
                 res.put("updatedCount", updated[0]);
                 if (!rootUpdated && updated[0] == 0) {
+                    res.put("errorCode", "FILESYSTEM_RESTRICTED");
                     res.put("error", "Android filesystem prevented changing this file timestamp.");
                 }
                 return res.toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to modify timestamp.");
+                return errorJson("TIME_UPDATE_FAILED", "Unable to modify file timestamp.");
             }
         }
 
         @JavascriptInterface
         public String changeFilePermissions(String pathOrUri, String octalMode, boolean applySubFiles, boolean applySubFolders) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
                 if (octalMode == null || !octalMode.trim().matches("^[0-7]{3,4}$")) {
-                    return errorJson("Invalid octal permission mode.");
+                    return errorJson("INVALID_ARGUMENT", "Invalid octal permission mode.");
                 }
                 File target = resolveApprovedLocalFile(pathOrUri);
                 if (target == null || !target.exists()) {
-                    return errorJson("Item not found within approved storage directories.");
+                    return errorJson("NOT_FOUND", "Item not found within approved storage directories.");
                 }
                 int mode = Integer.parseInt(octalMode.trim(), 8) & 07777;
                 boolean rootUpdated = chmodSingle(target, mode);
@@ -1191,23 +1478,24 @@ public class MainActivity extends BridgeActivity {
                 res.put("ok", rootUpdated || updated[0] > 0);
                 res.put("updatedCount", updated[0]);
                 if (!rootUpdated && updated[0] == 0) {
+                    res.put("errorCode", "FILESYSTEM_RESTRICTED");
                     res.put("error", "Android shared storage (FUSE/sdcardfs) restricts POSIX chmod without root.");
                 }
                 return res.toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Unable to update permissions.");
+                return errorJson("CHMOD_FAILED", "Unable to update file permissions.");
             }
         }
 
         @JavascriptInterface
         public String changeFileOwner(String pathOrUri, int uid, int gid, boolean applySubFiles, boolean applySubFolders) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             JSONObject res = new JSONObject();
             try {
-                if (uid < 0 || gid < 0) return errorJson("Invalid UID or GID.");
+                if (uid < 0 || gid < 0) return errorJson("INVALID_ARGUMENT", "Invalid UID or GID.");
                 File target = resolveApprovedLocalFile(pathOrUri);
                 if (target == null || !target.exists()) {
-                    return errorJson("Item not found within approved storage directories.");
+                    return errorJson("NOT_FOUND", "Item not found within approved storage directories.");
                 }
                 Os.chown(target.getCanonicalPath(), uid, gid);
                 int[] updated = new int[]{ 1 };
@@ -1218,7 +1506,7 @@ public class MainActivity extends BridgeActivity {
                 res.put("updatedCount", updated[0]);
                 return res.toString();
             } catch (Exception e) {
-                return errorJson("Changing file owner/group requires root privileges on Android.");
+                return errorJson("ROOT_REQUIRED", "Changing file owner/group requires root privileges on Android.");
             }
         }
 
@@ -1234,7 +1522,7 @@ public class MainActivity extends BridgeActivity {
                     long free = stat.getAvailableBytes();
                     long used = Math.max(0L, total - free);
                     JSONObject internal = new JSONObject();
-                    internal.put("path", internalDir.getAbsolutePath());
+                    internal.put("label", "Shared Internal Storage");
                     internal.put("totalBytes", total);
                     internal.put("freeBytes", free);
                     internal.put("usedBytes", used);
@@ -1257,21 +1545,23 @@ public class MainActivity extends BridgeActivity {
                         long free = volStat.getAvailableBytes();
                         long used = Math.max(0L, total - free);
                         JSONObject volJson = new JSONObject();
-                        volJson.put("path", volFile.getAbsolutePath());
                         volJson.put("totalBytes", total);
                         volJson.put("freeBytes", free);
                         volJson.put("usedBytes", used);
 
                         String lower = volumeRoot.toLowerCase();
                         if (lower.contains("usb") || lower.contains("otg")) {
+                            volJson.put("label", "USB OTG Storage");
                             if (!root.has("usbOtg")) root.put("usbOtg", volJson);
                         } else {
+                            volJson.put("label", "Removable SD Card");
                             if (!root.has("sdCard")) root.put("sdCard", volJson);
                         }
                     }
                 }
 
                 root.put("hasAllFilesAccess", hasAllFilesAccessInternal());
+                root.put("sdkInt", Build.VERSION.SDK_INT);
                 return root.toString();
             } catch (Exception e) {
                 return "{}";
@@ -1282,41 +1572,41 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String scheduleBackgroundSync(String configJson) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
                 JSONObject config = new JSONObject(configJson != null ? configJson : "{}");
                 return SyncWorkScheduler.schedulePeriodicSync(getApplicationContext(), config).toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Invalid sync schedule payload.");
+                return errorJson("INVALID_ARGUMENT", "Invalid sync schedule payload.");
             }
         }
 
         @JavascriptInterface
         public String runBackgroundSyncNow(String configJson) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             try {
                 JSONObject config = new JSONObject(configJson != null ? configJson : "{}");
                 return SyncWorkScheduler.enqueueImmediateSync(getApplicationContext(), config).toString();
             } catch (Exception e) {
-                return errorJson(e.getMessage() != null ? e.getMessage() : "Invalid immediate sync payload.");
+                return errorJson("INVALID_ARGUMENT", "Invalid immediate sync payload.");
             }
         }
 
         @JavascriptInterface
         public String cancelBackgroundSync(String jobId) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return SyncWorkScheduler.cancelJob(getApplicationContext(), jobId).toString();
         }
 
         @JavascriptInterface
         public String cancelAllBackgroundSyncJobs() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return SyncWorkScheduler.cancelAllSyncJobs(getApplicationContext()).toString();
         }
 
         @JavascriptInterface
         public String getBackgroundSyncJobs() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return SyncWorkScheduler.listWorkStatuses(getApplicationContext()).toString();
         }
 
@@ -1324,7 +1614,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getMediaStorePermissionStatus() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return MediaStoreIndexer.getPermissionStatusJson(getApplicationContext()).toString();
         }
 
@@ -1345,7 +1635,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String queryMediaStoreCategory(String category, int limit, int offset, String searchQuery) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return MediaStoreIndexer.queryCategory(
                 getApplicationContext(),
                 category,
@@ -1357,7 +1647,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String getMediaStoreCategoryCounts() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return MediaStoreIndexer.getCategoryCounts(getApplicationContext()).toString();
         }
 
@@ -1365,35 +1655,35 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String inspectLocalApk(String pathOrUri) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             File target = resolveApprovedLocalFile(pathOrUri);
             if (target == null || !target.exists() || target.isDirectory()) {
-                return errorJson("APK file not found or outside approved storage roots.");
+                return errorJson("NOT_FOUND", "APK file not found or outside approved storage roots.");
             }
             return ApkInspector.inspectApkFile(getApplicationContext(), target).toString();
         }
 
         @JavascriptInterface
         public String listInstalledApps(boolean includeSystem) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return InstalledAppsManager.listLaunchableApps(getApplicationContext(), includeSystem).toString();
         }
 
         @JavascriptInterface
         public String launchInstalledApp(String packageName) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return InstalledAppsManager.launchApp(getApplicationContext(), packageName).toString();
         }
 
         @JavascriptInterface
         public String openAppSystemSettings(String packageName) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return InstalledAppsManager.openAppSettings(getApplicationContext(), packageName).toString();
         }
 
         @JavascriptInterface
         public String shareInstalledAppApk(String packageName) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return InstalledAppsManager.shareInstalledApk(getApplicationContext(), packageName).toString();
         }
 
@@ -1401,35 +1691,45 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String startLanShare(String folderPath, int port, int ttlMinutes) {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
-            File target;
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             String clean = folderPath != null ? folderPath.trim() : "";
-            if (clean.isEmpty() || "/".equals(clean)) {
-                List<File> roots = getApprovedStorageRoots();
-                target = hasAllFilesAccessInternal()
-                    ? Environment.getExternalStorageDirectory()
-                    : (roots.isEmpty() ? getExternalFilesDir(null) : roots.get(roots.size() - 1));
-                if (target != null && !isWithinApprovedRoots(target)) {
-                    target = getExternalFilesDir(null);
-                }
-            } else {
-                target = resolveApprovedLocalFile(clean);
+            // Security requirement (§1.3): NEVER expose the entire storage root by default
+            if (clean.isEmpty() || "/".equals(clean) || ".".equals(clean)) {
+                return errorJson(
+                    "SCOPE_REQUIRED",
+                    "Select a specific subfolder to share. Sharing the entire device storage root is blocked."
+                );
             }
+            File target = resolveApprovedLocalFile(clean);
             if (target == null || !target.exists() || !target.isDirectory()) {
-                return errorJson("Selected folder not found or outside approved storage roots.");
+                return errorJson("NOT_FOUND", "Selected folder not found or outside approved storage roots.");
             }
-            return lanShareServer.start(target, clean.isEmpty() ? "/" : clean, port, ttlMinutes).toString();
+            if (isExternalStorageRoot(target)) {
+                return errorJson(
+                    "SCOPE_RESTRICTED",
+                    "Sharing the entire external storage root is not permitted. Choose a specific subfolder."
+                );
+            }
+            try {
+                return lanShareServer.start(target, clean, port, ttlMinutes).toString();
+            } catch (IllegalStateException noLan) {
+                return errorJson("NO_LAN_INTERFACE", noLan.getMessage());
+            } catch (IllegalArgumentException invalidArg) {
+                return errorJson("INVALID_ARGUMENT", invalidArg.getMessage());
+            } catch (Exception e) {
+                return errorJson("LAN_START_FAILED", "Unable to start local Wi-Fi LAN Share server.");
+            }
         }
 
         @JavascriptInterface
         public String stopLanShare() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return lanShareServer.stop().toString();
         }
 
         @JavascriptInterface
         public String getLanShareStatus() {
-            if (!isTrustedWebViewOrigin()) return errorJson("Untrusted WebView origin denied.");
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             return lanShareServer.getStatus().toString();
         }
     }

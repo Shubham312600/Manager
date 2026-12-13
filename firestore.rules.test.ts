@@ -44,7 +44,7 @@ function evaluateBookmarkCreate(
   if (typeof data.label !== 'string' || data.label.length < 1 || data.label.length > 120) {
     return 'PERMISSION_DENIED';
   }
-  if (!['local_internal', 'cloud_gdrive', 'cloud_webdav', 'cloud_sandbox'].includes(String(data.providerId))) {
+  if (!['local_internal', 'cloud_gdrive', 'cloud_webdav'].includes(String(data.providerId))) {
     return 'PERMISSION_DENIED';
   }
   if (typeof data.targetPath !== 'string' || data.targetPath.length > 512) {
@@ -227,4 +227,49 @@ test('Dirty Dozen #8-#12: Timestamp spoofing, immutability, value poisoning, and
   assert.match(rulesContent, /match \/users\/\{userId\}\/activity\/\{activityId\}[\s\S]*allow update: if false;/);
   // Private list is unconditionally locked
   assert.match(rulesContent, /match \/users\/\{userId\}\/private\/\{docId\}[\s\S]*allow list: if false;/);
+});
+
+test('Provider schema cleanup: valid providers accepted, obsolete cloud_sandbox rejected across rules and blueprint', () => {
+  assert.equal(rulesContent.includes('cloud_sandbox'), false, 'firestore.rules must not allow cloud_sandbox');
+  const bpProviders = blueprint.entities.CloudBookmark.properties.providerId.enum || [];
+  assert.deepEqual(bpProviders, ['local_internal', 'cloud_gdrive', 'cloud_webdav']);
+  assert.equal(bpProviders.includes('cloud_sandbox'), false);
+
+  for (const validProvider of ['local_internal', 'cloud_gdrive', 'cloud_webdav']) {
+    assert.equal(
+      evaluateBookmarkCreate(
+        { uid: 'u1', emailVerified: true },
+        'u1',
+        `bm_${validProvider}`,
+        {
+          ownerId: 'u1',
+          label: `Valid ${validProvider}`,
+          providerId: validProvider,
+          targetPath: '/Docs',
+          createdAt: SERVER_TIME,
+          updatedAt: SERVER_TIME,
+        },
+        SERVER_TIME
+      ),
+      'ALLOW'
+    );
+  }
+
+  assert.equal(
+    evaluateBookmarkCreate(
+      { uid: 'u1', emailVerified: true },
+      'u1',
+      'bm_legacy_sandbox',
+      {
+        ownerId: 'u1',
+        label: 'Obsolete Sandbox',
+        providerId: 'cloud_sandbox',
+        targetPath: '/Sandbox',
+        createdAt: SERVER_TIME,
+        updatedAt: SERVER_TIME,
+      },
+      SERVER_TIME
+    ),
+    'PERMISSION_DENIED'
+  );
 });

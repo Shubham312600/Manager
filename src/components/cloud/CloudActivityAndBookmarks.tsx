@@ -346,9 +346,16 @@ export const CloudActivityAndBookmarks: React.FC<CloudActivityAndBookmarksProps>
                 <button
                   type="button"
                   onClick={() => {
+                    if (bm.providerId === 'legacy_unsupported' || bm.isLegacyUnsupported) {
+                      onNotify(
+                        `Legacy provider "${bm.legacyProviderId || 'unknown'}" is unsupported and disabled. You can remove this bookmark safely.`,
+                        'error'
+                      );
+                      return;
+                    }
                     if (bm.providerId === 'cloud_gdrive') {
                       onOpenGoogleDrive();
-                    } else if (webdavAccounts[0] && onBrowseAccount) {
+                    } else if (bm.providerId === 'cloud_webdav' && webdavAccounts[0] && onBrowseAccount) {
                       onBrowseAccount(
                         'cloud_webdav',
                         webdavAccounts[0].id,
@@ -359,13 +366,18 @@ export const CloudActivityAndBookmarks: React.FC<CloudActivityAndBookmarksProps>
                   }}
                   className="flex items-center gap-2.5 min-w-0 flex-1 text-left group cursor-pointer"
                 >
-                  <ProviderGlyph providerId={bm.providerId} className="w-5 h-5 shrink-0" />
+                  <ProviderGlyph
+                    providerId={bm.providerId === 'legacy_unsupported' ? 'system' : bm.providerId}
+                    className="w-5 h-5 shrink-0"
+                  />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 group-hover:text-blue-600 dark:group-hover:text-sky-400 truncate">
                       {bm.label}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
-                      {bm.targetPath || '/'} · Synced
+                      {bm.providerId === 'legacy_unsupported'
+                        ? `Legacy unsupported (${bm.legacyProviderId || 'removed'})`
+                        : `${bm.targetPath || '/'} · Synced`}
                     </div>
                   </div>
                 </button>

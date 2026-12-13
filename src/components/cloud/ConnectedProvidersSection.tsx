@@ -71,8 +71,11 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
   const [wdUsername, setWdUsername] = useState('');
   const [wdPassword, setWdPassword] = useState('');
   const [wdAllowLan, setWdAllowLan] = useState(false);
+  const [wdAllowInsecureHttp, setWdAllowInsecureHttp] = useState(false);
   const [wdSaving, setWdSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
+
+  const isHttpWebDavEndpoint = wdEndpoint.trim().toLowerCase().startsWith('http://');
 
   const connectedWebDav = webdavAccounts.filter((a) => a.status === 'connected');
   const erroredWebDav = webdavAccounts.filter((a) => a.status === 'error');
@@ -93,6 +96,7 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
     setWdUsername('');
     setWdPassword('');
     setWdAllowLan(false);
+    setWdAllowInsecureHttp(false);
     setShowAddWebDav(false);
   };
 
@@ -103,12 +107,20 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
     setWdUsername(acc.accountIdentity !== acc.endpointUrl ? acc.accountIdentity : '');
     setWdPassword('');
     setWdAllowLan(Boolean(acc.allowLocalNetwork));
+    setWdAllowInsecureHttp(Boolean(acc.allowInsecureHttp));
     setShowAddWebDav(true);
   };
 
   const handleSaveWebDav = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!wdName.trim() || !wdEndpoint.trim()) return;
+    if (isHttpWebDavEndpoint && !wdAllowInsecureHttp) {
+      onNotify(
+        'Unencrypted HTTP WebDAV requires explicit opt-in acknowledgment before connecting.',
+        'error'
+      );
+      return;
+    }
     setWdSaving(true);
     try {
       if (editingAccountId) {
@@ -119,6 +131,7 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
           ...(wdUsername.trim() ? { username: wdUsername.trim() } : {}),
           ...(wdPassword ? { password: wdPassword } : {}),
           allowLocalNetwork: wdAllowLan,
+          allowInsecureHttp: isHttpWebDavEndpoint ? wdAllowInsecureHttp : false,
         });
         onNotify(
           res.account.status === 'connected'
@@ -135,6 +148,7 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
           username: wdUsername.trim() || undefined,
           password: wdPassword || undefined,
           allowLocalNetwork: wdAllowLan,
+          allowInsecureHttp: isHttpWebDavEndpoint ? wdAllowInsecureHttp : false,
         });
         onNotify(
           res.account.status === 'connected'
@@ -606,6 +620,32 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
                       </span>
                     </label>
 
+                    {isHttpWebDavEndpoint && (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-amber-300 dark:border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2 text-xs text-amber-900 dark:text-amber-200"
+                      >
+                        <div className="flex items-center gap-1.5 font-bold">
+                          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>Unencrypted HTTP Warning</span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed">
+                          This endpoint uses plain <code className="font-mono">http://</code>. WebDAV credentials and file contents are transmitted without TLS encryption. Use <code className="font-mono">https://</code> whenever possible.
+                        </p>
+                        <label className="flex items-start gap-2 cursor-pointer font-semibold">
+                          <input
+                            type="checkbox"
+                            checked={wdAllowInsecureHttp}
+                            onChange={(e) => setWdAllowInsecureHttp(e.target.checked)}
+                            className="w-4 h-4 mt-0.5 rounded accent-amber-600"
+                          />
+                          <span>
+                            I understand HTTP is unencrypted and explicitly opt in for this WebDAV connection.
+                          </span>
+                        </label>
+                      </div>
+                    )}
+
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
@@ -616,7 +656,7 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
                       </button>
                       <button
                         type="submit"
-                        disabled={wdSaving}
+                        disabled={wdSaving || (isHttpWebDavEndpoint && !wdAllowInsecureHttp)}
                         className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
                       >
                         {wdSaving ? 'Verifying…' : editingAccountId ? 'Update & Test' : 'Connect & Test'}
@@ -652,6 +692,11 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
                               )}
                               {acc.status === 'connected' ? 'Connected' : acc.status}
                             </span>
+                            {acc.reauthRequired && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                                Re-auth Required
+                              </span>
+                            )}
                             {acc.isDefaultUpload && (
                               <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-700 dark:text-sky-300">
                                 Default Upload

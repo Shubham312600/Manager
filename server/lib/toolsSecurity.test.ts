@@ -309,29 +309,67 @@ test('Static APK Analyzer inspects AndroidManifest, DEX binary headers, and nati
   assert.equal(report.nativeLibs[0].abi, 'arm64-v8a');
 });
 
-test('Token-protected LAN Share server enforces authentication and shuts down cleanly', async () => {
+test('Token-protected LAN Share server enforces interface binding, authentication, and shuts down cleanly', async () => {
   await fs.writeFile(path.join(TEST_DIR_FULL, 'shared_doc.txt'), 'Hello LAN!', 'utf8');
+  const { selectEligibleLanInterfaces, startLanShare } = await import('./lanShareService');
+  const hasLanIface = selectEligibleLanInterfaces().length > 0;
 
-  const startRes = await apiFetch('/api/tools/lan-share/start', {
+  // Root path must always be rejected
+  const rootRes = await apiFetch('/api/tools/lan-share/start', {
     method: 'POST',
     token: adminToken,
-    body: { folderPath: TEST_DIR, ttlMinutes: 5 },
+    body: { folderPath: '', ttlMinutes: 5 },
   });
-  assert.equal(startRes.status, 200);
-  const { port, token } = startRes.json.status as { port: number; token: string };
+  assert.equal(rootRes.status, 400);
+
+  let host = '127.0.0.1';
+  let port = 0;
+  let token = '';
+
+  if (hasLanIface) {
+    const startRes = await apiFetch('/api/tools/lan-share/start', {
+      method: 'POST',
+      token: adminToken,
+      body: { folderPath: TEST_DIR, ttlMinutes: 5 },
+    });
+    assert.equal(startRes.status, 200);
+    const st = startRes.json.status as { bindAddress: string; port: number; token: string };
+    host = st.bindAddress;
+    port = st.port;
+    token = st.token;
+  } else {
+    // In single-interface / link-local containers, API must fail closed rather than binding 0.0.0.0
+    const startRes = await apiFetch('/api/tools/lan-share/start', {
+      method: 'POST',
+      token: adminToken,
+      body: { folderPath: TEST_DIR, ttlMinutes: 5 },
+    });
+    assert.equal(startRes.status, 400);
+    assert.match(String(startRes.json.error || ''), /No eligible private Wi-Fi\/Ethernet LAN interface/i);
+
+    const localStatus = await startLanShare({
+      folderRelPath: TEST_DIR,
+      ttlMinutes: 5,
+      bindHostOverride: '127.0.0.1',
+    });
+    host = localStatus.bindAddress || '127.0.0.1';
+    port = localStatus.port || 0;
+    token = localStatus.token || '';
+  }
+
   assert.ok(port > 0 && token.length >= 20);
 
   // Without token -> 401
-  const noTokenRes = await fetch(`http://127.0.0.1:${port}/`);
+  const noTokenRes = await fetch(`http://${host}:${port}/`);
   assert.equal(noTokenRes.status, 401);
 
   // With valid token -> 200 & downloadable file
-  const okListing = await fetch(`http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`);
+  const okListing = await fetch(`http://${host}:${port}/?token=${encodeURIComponent(token)}`);
   assert.equal(okListing.status, 200);
   assert.ok((await okListing.text()).includes('shared_doc.txt'));
 
   const dl = await fetch(
-    `http://127.0.0.1:${port}/download?file=shared_doc.txt&token=${encodeURIComponent(token)}`
+    `http://${host}:${port}/download?file=shared_doc.txt&token=${encodeURIComponent(token)}`
   );
   assert.equal(dl.status, 200);
   assert.equal(await dl.text(), 'Hello LAN!');

@@ -105,7 +105,7 @@
         },
         "providerId": {
           "type": "string",
-          "enum": ["local_internal", "cloud_gdrive", "cloud_webdav", "cloud_sandbox"],
+          "enum": ["local_internal", "cloud_gdrive", "cloud_webdav"],
           "description": "Storage provider identifier."
         },
         "targetPath": {

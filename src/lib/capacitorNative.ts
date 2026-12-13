@@ -110,6 +110,16 @@ interface NexusNativeBridgeInterface {
   startLanShare?: (folderPath: string, port: number, ttlMinutes: number) => string;
   stopLanShare?: () => string;
   getLanShareStatus?: () => string;
+  saveCloudCredential?: (
+    providerId: string,
+    accountId: string,
+    secretPayload: string,
+    requireDeviceAuth: boolean
+  ) => string;
+  getCloudCredential?: (providerId: string, accountId: string) => string;
+  hasCloudCredential?: (providerId: string, accountId: string) => string;
+  deleteCloudCredential?: (providerId: string, accountId: string) => string;
+  clearAllCloudCredentials?: () => string;
 }
 
 export type MediaStoreCategory = 'images' | 'videos' | 'audio' | 'documents' | 'downloads';
@@ -341,12 +351,22 @@ export function openNativeFileWithSpecificApp(
 export function stageBase64ForNativeOpen(
   fileName: string,
   base64Content: string
-): { ok: boolean; path?: string; error?: string } {
+): { ok: boolean; path?: string; contentUri?: string; error?: string } {
   if (typeof window !== 'undefined' && window.NexusNative?.stageBase64ForExternalOpen) {
     try {
       const raw = window.NexusNative.stageBase64ForExternalOpen(fileName, base64Content);
-      const parsed = JSON.parse(raw) as { ok?: boolean; path?: string; error?: string };
-      return { ok: Boolean(parsed.ok), path: parsed.path, error: parsed.error };
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        path?: string;
+        contentUri?: string;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        path: parsed.contentUri || parsed.path,
+        contentUri: parsed.contentUri,
+        error: parsed.error,
+      };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Failed to stage cloud file.' };
     }
@@ -1041,19 +1061,29 @@ export interface NativeLanShareStatus {
   expiresAt: number | null;
   downloadsCount: number;
   requestsCount: number;
+  activeInterface?: string | null;
+  bindAddress?: string | null;
+  bindMode?: string;
+  readOnly?: boolean;
+  unencryptedWarning?: string;
+  lifecyclePolicy?: string;
+  idleTimeoutMinutes?: number;
+  networkChanged?: boolean;
+  activeConnections?: number;
 }
 
 export function startNativeLanShare(
   folderPath: string,
   port = 8095,
   ttlMinutes = 30
-): { ok: boolean; status?: NativeLanShareStatus; error?: string } {
+): { ok: boolean; status?: NativeLanShareStatus; error?: string; errorCode?: string } {
   if (typeof window !== 'undefined' && window.NexusNative?.startLanShare) {
     try {
       return JSON.parse(window.NexusNative.startLanShare(folderPath, port, ttlMinutes)) as {
         ok: boolean;
         status?: NativeLanShareStatus;
         error?: string;
+        errorCode?: string;
       };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Failed to start LAN share server.' };
@@ -1093,4 +1123,111 @@ export function getNativeLanShareStatus(): { ok: boolean; status?: NativeLanShar
     }
   }
   return { ok: false, error: 'Native Android LAN HTTP Share bridge is unavailable on this platform.' };
+}
+
+/* ==================== Hardware-Backed Android Keystore Credential Vault ==================== */
+
+export interface NativeCredentialResult {
+  ok: boolean;
+  secret?: string;
+  present?: boolean;
+  storage?: 'android_keystore';
+  requireDeviceAuth?: boolean;
+  errorCode?: string;
+  error?: string;
+}
+
+export function hasNativeCredentialStore(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.NexusNative?.saveCloudCredential === 'function' &&
+    typeof window.NexusNative?.getCloudCredential === 'function' &&
+    typeof window.NexusNative?.deleteCloudCredential === 'function'
+  );
+}
+
+export function saveNativeCloudCredential(
+  providerId: string,
+  accountId: string,
+  secretPayload: string,
+  requireDeviceAuth = false
+): NativeCredentialResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.saveCloudCredential) {
+    try {
+      return JSON.parse(
+        window.NexusNative.saveCloudCredential(providerId, accountId, secretPayload, requireDeviceAuth)
+      ) as NativeCredentialResult;
+    } catch {
+      return { ok: false, errorCode: 'BRIDGE_ERROR', error: 'Failed to store credential in Android Keystore.' };
+    }
+  }
+  return {
+    ok: false,
+    errorCode: 'UNAVAILABLE',
+    error: 'Android Keystore credential vault is only available inside the native Android APK.',
+  };
+}
+
+export function getNativeCloudCredential(
+  providerId: string,
+  accountId: string
+): NativeCredentialResult {
+  if (typeof window !== 'undefined' && window.NexusNative?.getCloudCredential) {
+    try {
+      return JSON.parse(
+        window.NexusNative.getCloudCredential(providerId, accountId)
+      ) as NativeCredentialResult;
+    } catch {
+      return { ok: false, errorCode: 'BRIDGE_ERROR', error: 'Failed to read credential from Android Keystore.' };
+    }
+  }
+  return {
+    ok: false,
+    errorCode: 'UNAVAILABLE',
+    error: 'Android Keystore credential vault is only available inside the native Android APK.',
+  };
+}
+
+export function hasNativeCloudCredential(
+  providerId: string,
+  accountId: string
+): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.hasCloudCredential) {
+    try {
+      const parsed = JSON.parse(
+        window.NexusNative.hasCloudCredential(providerId, accountId)
+      ) as { ok?: boolean; present?: boolean };
+      return Boolean(parsed.ok && parsed.present);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function deleteNativeCloudCredential(
+  providerId: string,
+  accountId: string
+): { ok: boolean; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.deleteCloudCredential) {
+    try {
+      return JSON.parse(
+        window.NexusNative.deleteCloudCredential(providerId, accountId)
+      ) as { ok: boolean; errorCode?: string; error?: string };
+    } catch {
+      return { ok: false, errorCode: 'BRIDGE_ERROR', error: 'Failed to delete credential from Android Keystore.' };
+    }
+  }
+  return { ok: false, errorCode: 'UNAVAILABLE', error: 'Android Keystore credential vault unavailable.' };
+}
+
+export function clearAllNativeCloudCredentials(): { ok: boolean; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.clearAllCloudCredentials) {
+    try {
+      return JSON.parse(window.NexusNative.clearAllCloudCredentials()) as { ok: boolean; error?: string };
+    } catch {
+      return { ok: false, error: 'Failed to clear Android Keystore credentials.' };
+    }
+  }
+  return { ok: false, error: 'Android Keystore credential vault unavailable.' };
 }

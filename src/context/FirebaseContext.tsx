@@ -29,6 +29,7 @@ import {
   type CloudBookmarkDoc,
   type CloudProfileDoc,
   type DriveFavoriteDoc,
+  type SupportedCloudBookmarkProvider,
 } from '../lib/firestoreSyncService';
 import type { UserPreferences } from '../types/fileManager';
 
@@ -59,7 +60,7 @@ interface FirebaseContextValue {
   syncPreferencesToCloud: (prefs: UserPreferences) => Promise<void>;
   addCloudBookmark: (input: {
     label: string;
-    providerId: CloudBookmarkDoc['providerId'];
+    providerId: SupportedCloudBookmarkProvider;
     targetPath: string;
     driveFolderId?: string;
   }) => Promise<void>;
@@ -308,7 +309,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const addCloudBookmark = useCallback(
     async (input: {
       label: string;
-      providerId: CloudBookmarkDoc['providerId'];
+      providerId: SupportedCloudBookmarkProvider;
       targetPath: string;
       driveFolderId?: string;
     }) => {

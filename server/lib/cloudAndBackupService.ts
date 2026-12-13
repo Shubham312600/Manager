@@ -519,6 +519,7 @@ export async function updateCloudAccountConfig(
     username?: string;
     password?: string;
     allowLocalNetwork?: boolean;
+    allowInsecureHttp?: boolean;
   }
 ): Promise<CloudAccount> {
   const db = getDb();
@@ -532,9 +533,29 @@ export async function updateCloudAccountConfig(
       ? Boolean(patch.allowLocalNetwork)
       : Boolean(existing.allowLocalNetwork);
 
+  let allowInsecureHttp = Boolean(existing.allowInsecureHttp);
+
   if (existing.providerId === 'cloud_webdav') {
     if (!nextEndpoint || !/^https?:\/\//i.test(nextEndpoint)) {
       throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
+    }
+    const wasHttps = Boolean(
+      existing.isEncryptedTransport || existing.endpointUrl?.toLowerCase().startsWith('https://')
+    );
+    const wantsHttp = nextEndpoint.toLowerCase().startsWith('http://');
+    if (wasHttps && wantsHttp && patch.allowInsecureHttp !== true) {
+      throw new Error(
+        'Downgrading an HTTPS WebDAV account to unencrypted HTTP requires explicit per-connection opt-in.'
+      );
+    }
+    allowInsecureHttp =
+      patch.allowInsecureHttp !== undefined
+        ? Boolean(patch.allowInsecureHttp)
+        : Boolean(existing.allowInsecureHttp);
+    if (wantsHttp && !allowInsecureHttp) {
+      throw new Error(
+        'Unencrypted HTTP WebDAV is blocked by default. Use HTTPS, or explicitly opt in to unencrypted HTTP for this connection.'
+      );
     }
     await validateAndResolveOutboundUrl(nextEndpoint, { allowLocalNetwork });
   }
@@ -553,6 +574,7 @@ export async function updateCloudAccountConfig(
     accountIdentity: patch.accountIdentity?.trim() || patch.username?.trim() || existing.accountIdentity,
     endpointUrl: nextEndpoint || existing.endpointUrl,
     allowLocalNetwork,
+    allowInsecureHttp: nextEndpoint.toLowerCase().startsWith('http://') ? allowInsecureHttp : false,
     isEncryptedTransport:
       existing.providerId === 'cloud_webdav'
         ? nextEndpoint.toLowerCase().startsWith('https://')
@@ -919,6 +941,7 @@ export async function configureCloudAccount(input: {
   hostKeyFingerprint?: string;
   acknowledgeInsecureFtp?: boolean;
   allowLocalNetwork?: boolean;
+  allowInsecureHttp?: boolean;
 }): Promise<CloudAccount> {
   if ((input.providerId as string) === 'cloud_sandbox') {
     throw new Error(
@@ -945,24 +968,34 @@ export async function configureCloudAccount(input: {
   let statusDetail = '';
 
   if (input.providerId === 'cloud_webdav') {
-    if (!input.endpointUrl || !/^https?:\/\//i.test(input.endpointUrl)) {
+    if (!input.endpointUrl || !/^https?:\/\//i.test(input.endpointUrl.trim())) {
       throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
     }
+    const cleanEndpoint = input.endpointUrl.trim();
+    const isHttp = cleanEndpoint.toLowerCase().startsWith('http://');
+    const allowInsecureHttp = Boolean(input.allowInsecureHttp);
+    if (isHttp && !allowInsecureHttp) {
+      throw new Error(
+        'Unencrypted HTTP WebDAV is blocked by default. Use HTTPS, or explicitly opt in to unencrypted HTTP for this connection.'
+      );
+    }
     const allowLocalNetwork = Boolean(input.allowLocalNetwork);
-    await validateAndResolveOutboundUrl(input.endpointUrl, { allowLocalNetwork });
+    await validateAndResolveOutboundUrl(cleanEndpoint, { allowLocalNetwork });
 
     const tempAccount: CloudAccount = {
       id,
       providerId: input.providerId,
       providerName: catalogItem!.name,
       displayName: input.displayName || catalogItem!.name,
-      accountIdentity: input.accountIdentity || input.username || input.endpointUrl,
-      endpointUrl: input.endpointUrl.trim(),
+      accountIdentity: input.accountIdentity || input.username || cleanEndpoint,
+      endpointUrl: cleanEndpoint,
       status: 'disconnected',
       statusDetail: 'Probing server...',
       isDefaultUpload: false,
-      isEncryptedTransport: input.endpointUrl.trim().toLowerCase().startsWith('https://'),
+      isEncryptedTransport: !isHttp,
       allowLocalNetwork,
+      allowInsecureHttp: isHttp ? allowInsecureHttp : false,
+      credentialStorage: 'server_vault',
       createdAt: now,
     };
     saveCloudAccount(
@@ -974,7 +1007,7 @@ export async function configureCloudAccount(input: {
       await listWebDavDirectory(tempAccount, '');
       status = 'connected';
       statusDetail = `Verified WebDAV connection (${
-        tempAccount.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'
+        tempAccount.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted — explicit opt-in'
       }${allowLocalNetwork ? ', LAN opt-in' : ''})`;
     } catch (err) {
       status = 'error';

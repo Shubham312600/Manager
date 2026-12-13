@@ -1,4 +1,4 @@
-# Tools & Utilities Architecture — Manager v1.6.0 (`versionCode 13`)
+# Tools & Utilities Architecture — Manager v2.2.0 (`versionCode 16`)
 
 ## Architectural Overview
 
@@ -26,10 +26,12 @@ The Tools & Utilities subsystem follows a 5-layer modular architecture designed 
 │ 4. Authenticated Express Backend Services (/api/tools/*)                │
 │    - server/lib/toolsService.ts      (file, archive, crypto, vault, X509)│
 │    - server/lib/apkAnalyzerService.ts (APK/XAPK/APKS AXML/DEX/ABI/cert) │
-│    - server/lib/lanShareService.ts   (token-gated LAN HTTP file server) │
+│    - server/lib/lanShareService.ts   (hardened RFC1918 LAN HTTP server) │
 │    - SQLite persistence via user_preferences.toolboxPreferences         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ 5. Native Android Capacitor Bridge (android/app/src/main/java/...)      │
+│    - OriginValidator.java       (strict (scheme, host, port) allowlist) │
+│    - LanShareServer.java        (hardened native Wi-Fi LAN HTTP server) │
 │    - ApkInspector.java          (PackageManager.getPackageArchiveInfo)  │
 │    - InstalledAppsManager.java  (Android 11+ <queries>, launch, share)  │
 │    - MainActivity.java          (origin-locked @JavascriptInterface)    │

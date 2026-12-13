@@ -1,45 +1,46 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
+const isCapacitorDevMode = process.env.CAPACITOR_DEV_MODE === 'true';
+const devServerUrl = isCapacitorDevMode ? process.env.CAPACITOR_DEV_SERVER_URL?.trim() : undefined;
+
 const config: CapacitorConfig = {
   appId: 'com.nexus.filemanager',
   appName: 'ZManager',
   webDir: 'dist',
   server: {
+    // Production strictly uses HTTPS with cleartext disabled so Firebase Auth OAuth
+    // redirects stay on https://arched-axle-n6t0w.web.app and no cleartext traffic is permitted.
     androidScheme: 'https',
     hostname: 'arched-axle-n6t0w.web.app',
-    cleartext: true,
+    cleartext: isCapacitorDevMode,
+    ...(devServerUrl ? { url: devServerUrl } : {}),
     allowNavigation: [
+      'arched-axle-n6t0w.web.app',
       'arched-axle-n6t0w.firebaseapp.com',
-      '*.firebaseapp.com',
-      'google.com',
       'accounts.google.com',
       '*.google.com',
-      '*.*.google.com',
-      '*.google.*',
-      '*.google.co.*',
-      '*.google.com.*',
-      'youtube.com',
-      'accounts.youtube.com',
-      '*.youtube.com',
       '*.googleapis.com',
-      '*.*.googleapis.com',
-      '*.googleusercontent.com',
-      '*.*.googleusercontent.com',
       '*.gstatic.com',
-      '*.*.gstatic.com',
     ],
   },
-  android: {
-    allowMixedContent: true,
-    captureInput: false,
-    webContentsDebuggingEnabled: false,
-    overrideUserAgent:
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
-  },
   plugins: {
+    SplashScreen: {
+      launchShowDuration: 1500,
+      backgroundColor: '#070b14',
+      showSpinner: false,
+      androidScaleType: 'CENTER_CROP',
+    },
     StatusBar: {
+      style: 'DARK',
+      backgroundColor: '#070b14',
       overlaysWebView: false,
     },
+  },
+  android: {
+    // Mixed content is strictly disabled in production; only opt-in for explicit local dev mode
+    allowMixedContent: false,
+    captureInput: true,
+    webContentsDebuggingEnabled: isCapacitorDevMode,
   },
 };
 

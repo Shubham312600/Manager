@@ -2,6 +2,30 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.2.0] — 2026-12-13 (Android `versionCode 16`)
+
+### Security, Native Android Hardening, Reliability, Documentation & Release Engineering (Master File 1)
+- **Strict Native WebView Origin Validation & Navigation Guard (`OriginValidator.java`, `MainActivity.java`, `capacitor.config.ts`, `network_security_config.xml`)**:
+  - Replaced loose string matching with `OriginValidator` comparing exact normalized `(scheme, host, effectivePort)` tuples, rejecting embedded credentials, lookalike domains, wrong ports, and disallowed schemes (`file:`, `content:`, `javascript:`, `data:`).
+  - Strictly separated `PRODUCTION_ORIGINS` (`https://arched-axle-n6t0w.web.app`, `https://localhost`, `capacitor://localhost`) from `DEVELOPMENT_ONLY_ORIGINS` (enabled only when `BuildConfig.DEBUG == true`).
+  - Installed `OriginGuardingWebViewClient` on the Capacitor WebView, enforced `MIXED_CONTENT_NEVER_ALLOW`, gated every `@JavascriptInterface` method with `isTrustedWebViewOrigin()`, and removed all cleartext exceptions from `android/app/src/main/res/xml/network_security_config.xml` (isolating loopback dev exceptions strictly to `android/app/src/debug/res/xml/network_security_config.xml`).
+  - Hardened `capacitor.config.ts` production defaults (`androidScheme: 'https'`, `cleartext: false`, `allowMixedContent: false`, `webContentsDebuggingEnabled: false`; dev mode opt-in via `CAPACITOR_DEV_MODE=true`).
+- **Android Keystore Encrypted Cloud Credential Vault & WebDAV Transport Hardening (`SecureCredentialStore.java`, `MainActivity.java`, `capacitorNative.ts`, `standaloneCloudEngine.ts`, `cloudAndBackupService.ts`, `ConnectedProvidersSection.tsx`)**:
+  - Added hardware-backed `AndroidKeyStore` AES-256-GCM credential storage with unique 12-byte IVs, AAD bound to `(providerId, accountId)`, private `MODE_PRIVATE` storage, optional device-auth key mode, and explicit `REAUTH_REQUIRED` surfacing on key invalidation (never silently replacing keys or writing secrets to `localStorage`/`sessionStorage`).
+  - Enforced HTTPS by default for WebDAV on both client and server; `http://` WebDAV requires explicit per-connection `allowInsecureHttp: true` opt-in with an amber warning banner in the UI, and silent HTTPS→HTTP downgrade on account edit is blocked.
+- **Hardened Native & Node LAN HTTP Share (`LanShareServer.java`, `server/lib/lanShareService.ts`, `NetworkToolsWorkspace.tsx`, `App.tsx`)**:
+  - Blocked sharing the entire storage root (explicit subfolder required), bound directly to active Wi-Fi/Ethernet RFC 1918 IPv4 interfaces (excluding cellular, VPN, Docker/bridge, loopback, and link-local), added network-drop detection, bounded concurrency (`ThreadPoolExecutor` / `maxConnections: 6` → `503`), byte-bounded request/header parsing (`2048` → `414`, `32` headers / `8192` bytes → `431`), read-only `GET`/`HEAD` (`405`), per-IP failed-token throttling (`8/60s` → `429`), 15-minute idle timeout, paginated HTML (`100/page`, `2000` cap), symlink escape filtering, 512 MB download cap (`413`), immediate socket teardown on stop/activity destroy, and a persistent top **Active LAN HTTP Share Banner** with 1-click **Stop Sharing** across all screens.
+- **Native Bridge, SAF, External Open & Error Hygiene (`MainActivity.java`, `ApkInspector.java`, `InstalledAppsManager.java`, `BackgroundSyncWorker.java`)**:
+  - Enforced SAF write-grant checks (`isPersistedSafContentUri(uri, requireWrite)`), bounded SAF scans (`MAX_SAF_ITEMS = 5000`), regex validation of package/activity names, non-overwriting `stageBase64ForExternalOpen` returning scoped `FileProvider` `content://` URIs, and sanitized structured error payloads.
+- **Complete `cloud_sandbox` Cleanup & Deployed Firestore Rules (`firestore.rules`, `firebase-blueprint.json`, `firestoreSyncService.ts`, `FirebaseContext.tsx`, `firestore.rules.test.ts`)**:
+  - Removed obsolete `cloud_sandbox` from Firestore rules, schema blueprint, and runtime providers; deployed verified rules via Firebase Rules deployment; added `normalizeCloudBookmarkRecord` so any legacy `cloud_sandbox` records render safely as `legacy_unsupported` without crashing or silently remapping.
+- **Storage Permission Lifecycle & Settings → Storage Access UI (`src/lib/storagePermissionManager.ts`, `src/lib/standaloneStorage.ts`, `src/components/SettingsView.tsx`, `src/App.tsx`)**:
+  - Added `StoragePermissionManager` with denial cooldown (no nagging), cache invalidation on resume/SAF/error events, revoked SAF grant detection, removable SD/USB disconnect recovery, honest root labeling (`App-Private Storage (Scoped)` vs `Shared Internal Storage`), no automatic file migration, and a dedicated **Settings → Storage Access** management tab.
+- **Release Engineering & Workflow Separation (`.github/workflows/ci.yml`, `.github/workflows/android-apk-release.yml`, `package.json`, `package-lock.json`, `android/app/build.gradle`)**:
+  - Separated CI verification (`.github/workflows/ci.yml` — PR/push checks + clearly labeled debug APK artifact only, never publishes a GitHub Release) from tag-only fail-closed signed releases (`.github/workflows/android-apk-release.yml` — removed `publish-branch-release`, verifies version match across tag/`package.json`/`package-lock.json`/`build.gradle`/`CHANGELOG.md`/`README.md`, fails closed on missing signing secrets, verifies `apksigner verify --verbose --print-certs`, generates `SHA256SUMS.txt`).
+- **Automated Security & Reliability Tests**:
+  - Added `OriginValidatorTest.java`, `LanShareServerSecurityTest.java`, `server/lib/lanShareService.test.ts`, `src/lib/secureCredentialStore.test.ts`, `src/lib/storagePermissionManager.test.ts`, `src/lib/nativeSecurityHardening.test.ts`, and updated `src/lib/apkReleaseConfig.test.ts` and `firestore.rules.test.ts` (**151 / 151** Node/TS tests passing, `npx eslint firestore.rules` exit 0, `npm audit --omit=dev` = 0 vulnerabilities).
+
 ## [2.1.0] — 2026-12-13 (Android `versionCode 15`)
 
 ### Complete On-Device Android Backend Engines & Phone Runtime Fixes

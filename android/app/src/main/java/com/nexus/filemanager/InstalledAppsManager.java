@@ -34,7 +34,14 @@ import org.json.JSONObject;
 public final class InstalledAppsManager {
     private static final long MAX_SHARE_APK_BYTES = 150L * 1024L * 1024L;
 
+    private static final java.util.regex.Pattern VALID_PACKAGE_NAME =
+        java.util.regex.Pattern.compile("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$");
+
     private InstalledAppsManager() {}
+
+    private static boolean isValidPackageName(String pkg) {
+        return pkg != null && VALID_PACKAGE_NAME.matcher(pkg.trim()).matches();
+    }
 
     @SuppressWarnings("deprecation")
     public static JSONObject listLaunchableApps(Context context, boolean includeSystem) {
@@ -96,13 +103,13 @@ public final class InstalledAppsManager {
             result.put("visibilityNote", "Lists launcher-visible apps permitted under Android 11+ package visibility.");
             return result;
         } catch (Exception e) {
-            return err(e.getMessage() != null ? e.getMessage() : "Unable to list installed apps.");
+            return err("Unable to list installed apps.");
         }
     }
 
     public static JSONObject launchApp(Context context, String packageName) {
-        if (packageName == null || packageName.trim().isEmpty()) {
-            return err("Package name is required.");
+        if (!isValidPackageName(packageName)) {
+            return err("A valid Android package name is required.");
         }
         try {
             Intent launch = context.getPackageManager().getLaunchIntentForPackage(packageName.trim());
@@ -115,13 +122,13 @@ public final class InstalledAppsManager {
             ok.put("ok", true);
             return ok;
         } catch (Exception e) {
-            return err(e.getMessage() != null ? e.getMessage() : "Unable to launch app.");
+            return err("Unable to launch app.");
         }
     }
 
     public static JSONObject openAppSettings(Context context, String packageName) {
-        if (packageName == null || packageName.trim().isEmpty()) {
-            return err("Package name is required.");
+        if (!isValidPackageName(packageName)) {
+            return err("A valid Android package name is required.");
         }
         try {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
@@ -132,13 +139,13 @@ public final class InstalledAppsManager {
             ok.put("ok", true);
             return ok;
         } catch (Exception e) {
-            return err(e.getMessage() != null ? e.getMessage() : "Unable to open Android App Info.");
+            return err("Unable to open Android App Info.");
         }
     }
 
     public static JSONObject shareInstalledApk(Context context, String packageName) {
-        if (packageName == null || packageName.trim().isEmpty()) {
-            return err("Package name is required.");
+        if (!isValidPackageName(packageName)) {
+            return err("A valid Android package name is required.");
         }
         try {
             PackageManager pm = context.getPackageManager();
@@ -156,8 +163,13 @@ public final class InstalledAppsManager {
 
             File sharedCache = new File(context.getCacheDir(), "shared");
             if (!sharedCache.exists()) sharedCache.mkdirs();
-            String safeName = packageName.trim().replaceAll("[^a-zA-Z0-9._-]", "_") + ".apk";
+            String safeBase = packageName.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+            String safeName = safeBase + ".apk";
             File staged = new File(sharedCache, safeName);
+            if (staged.exists()) {
+                safeName = safeBase + "_" + java.util.UUID.randomUUID().toString().substring(0, 8) + ".apk";
+                staged = new File(sharedCache, safeName);
+            }
             copyFile(srcApk, staged);
 
             String authority = context.getPackageName() + ".fileprovider";
@@ -175,14 +187,14 @@ public final class InstalledAppsManager {
             ok.put("stagedName", safeName);
             return ok;
         } catch (Exception e) {
-            return err(e.getMessage() != null ? e.getMessage() : "Unable to share installed APK.");
+            return err("Unable to share installed APK.");
         }
     }
 
     private static void copyFile(File src, File dst) throws IOException {
         try (FileInputStream in = new FileInputStream(src);
              FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[32768];
             int n;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);

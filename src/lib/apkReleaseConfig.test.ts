@@ -160,36 +160,71 @@ test('Android Gradle project, FileProvider paths, and manifest are configured fo
 
   const netSec = readFile('android/app/src/main/res/xml/network_security_config.xml');
   assert.match(netSec, /cleartextTrafficPermitted="false"/);
+  assert.doesNotMatch(
+    netSec,
+    /cleartextTrafficPermitted="true"/,
+    'Release network_security_config.xml must not contain any cleartextTrafficPermitted="true" exception'
+  );
+
+  const debugNetSec = readFile('android/app/src/debug/res/xml/network_security_config.xml');
+  assert.match(debugNetSec, /cleartextTrafficPermitted="false"/);
+  assert.match(debugNetSec, /10\.0\.2\.2/);
 });
 
-test('GitHub Actions workflow enforces lockfile, debug PR builds, and fail-fast signed production releases', () => {
-  const workflow = readFile('.github/workflows/android-apk-release.yml');
+test('GitHub Actions strictly separates CI verification (debug artifact only) from fail-closed signed tag Releases', () => {
+  const ciWorkflow = readFile('.github/workflows/ci.yml');
+  assert.match(ciWorkflow, /pull_request:/);
+  assert.match(ciWorkflow, /push:/);
+  assert.match(ciWorkflow, /npm ci/);
+  assert.match(ciWorkflow, /npm run lint/);
+  assert.match(ciWorkflow, /npm test/);
+  assert.match(ciWorkflow, /npx eslint firestore\.rules/);
+  assert.match(ciWorkflow, /npm run build/);
+  assert.match(ciWorkflow, /npx cap sync android/);
+  assert.match(ciWorkflow, /\.\/gradlew testDebugUnitTest assembleDebug --no-daemon/);
+  assert.match(ciWorkflow, /actions\/upload-artifact@v4/);
   assert.doesNotMatch(
-    workflow,
-    /cache:\s*['"]?npm['"]?/,
-    'setup-node must not use cache: npm because it crashes if lockfile is absent'
+    ciWorkflow,
+    /softprops\/action-gh-release/,
+    'CI workflow must NEVER publish a GitHub Release'
   );
-  assert.match(workflow, /pull_request:/);
-  assert.match(workflow, /if \[ -f package-lock\.json \]; then/);
-  assert.match(workflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
-  assert.match(workflow, /tags:\s*\n\s*-\s*'v\*'/);
-  assert.match(workflow, /workflow_dispatch:/);
-  assert.match(workflow, /contents:\s*write/);
-  assert.match(workflow, /android-actions\/setup-android@v3/);
-  assert.match(workflow, /npx cap sync android/);
-  assert.match(workflow, /\.\/gradlew assembleDebug --no-daemon/);
-  assert.match(workflow, /\.\/gradlew assembleRelease assembleDebug --no-daemon/);
-  assert.match(workflow, /apksigner/);
-  assert.match(workflow, /SHA256SUMS\.txt/);
-  assert.match(workflow, /softprops\/action-gh-release@v2/);
-  assert.match(workflow, /prerelease:\s*\$\{\{\s*inputs\.prerelease == true\s*\}\}/);
-  assert.match(workflow, /make_latest:/);
-  assert.match(workflow, /release-assets\/\*\.apk/);
-  assert.match(workflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
+
+  const releaseWorkflow = readFile('.github/workflows/android-apk-release.yml');
   assert.doesNotMatch(
-    workflow,
+    releaseWorkflow,
+    /publish-branch-release/,
+    'Release workflow must not contain legacy publish-branch-release job'
+  );
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /branches:\s*\n\s*-\s*main/,
+    'Release workflow must not trigger on pushes to main branch'
+  );
+  assert.match(releaseWorkflow, /tags:\s*\n\s*-\s*'v\*'/);
+  assert.match(releaseWorkflow, /workflow_dispatch:/);
+  assert.match(releaseWorkflow, /contents:\s*write/);
+  assert.match(releaseWorkflow, /android-actions\/setup-android@v3/);
+  assert.match(releaseWorkflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
+  assert.match(releaseWorkflow, /npm ci/);
+  assert.match(releaseWorkflow, /npx eslint firestore\.rules/);
+  assert.match(releaseWorkflow, /npx cap sync android/);
+  assert.match(releaseWorkflow, /\.\/gradlew testDebugUnitTest assembleRelease --no-daemon/);
+  assert.match(releaseWorkflow, /apksigner/);
+  assert.match(releaseWorkflow, /verify --verbose --print-certs/);
+  assert.match(releaseWorkflow, /SHA256SUMS\.txt/);
+  assert.match(releaseWorkflow, /CHANGELOG\.md/);
+  assert.match(releaseWorkflow, /README\.md/);
+  assert.match(releaseWorkflow, /softprops\/action-gh-release@v2/);
+  assert.match(releaseWorkflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /assembleDebug/,
+    'Release workflow must NEVER build or publish a debug APK as a GitHub Release'
+  );
+  assert.doesNotMatch(
+    releaseWorkflow,
     /keytool -genkeypair/,
-    'Production release workflow must fail fast rather than generating ephemeral release signing keys'
+    'Production release workflow must fail closed rather than generating ephemeral release signing keys'
   );
 });
 
@@ -207,12 +242,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 2.1.0 (versionCode 15) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, LanShareServer, Cloud Storage redesign, Tools & Utilities upgrade, and exceljs editors are configured', () => {
+test('Version bumped to 2.2.0 (versionCode 16) and hardened Android bridge, Keystore vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, LanShareServer, Cloud Storage, and Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.1.0');
+  assert.equal(pkg.version, '2.2.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -220,8 +255,8 @@ test('Version bumped to 2.1.0 (versionCode 15) and hardened Android bridge, Work
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.1\.0"/);
-  assert.match(buildGradle, /:\s*15\b/);
+  assert.match(buildGradle, /:\s*"2\.2\.0"/);
+  assert.match(buildGradle, /:\s*16\b/);
   assert.match(buildGradle, /androidx\.work:work-runtime/);
   assert.match(buildGradle, /androidx\.work:work-testing/);
   assert.doesNotMatch(
@@ -341,12 +376,14 @@ test('Version bumped to 2.1.0 (versionCode 15) and hardened Android bridge, Work
 
   const capConfig = readFile('capacitor.config.ts');
   assert.match(capConfig, /hostname:\s*'arched-axle-n6t0w\.web\.app'/);
-  assert.match(capConfig, /overrideUserAgent:/);
+  assert.match(capConfig, /androidScheme:\s*'https'/);
+  assert.match(capConfig, /cleartext:\s*isCapacitorDevMode/);
+  assert.match(capConfig, /allowMixedContent:\s*false/);
+  assert.match(capConfig, /webContentsDebuggingEnabled:\s*isCapacitorDevMode/);
   assert.match(capConfig, /allowNavigation/);
   assert.match(capConfig, /accounts\.google\.com/);
-  assert.match(capConfig, /\*\.google\.co\.\*/);
-  assert.match(capConfig, /accounts\.youtube\.com/);
-  assert.match(capConfig, /firebaseapp\.com/);
+  assert.match(capConfig, /arched-axle-n6t0w\.firebaseapp\.com/);
+  assert.doesNotMatch(capConfig, /accounts\.youtube\.com/);
 
   const firebaseCode = readFile('src/lib/firebase.ts');
   assert.match(firebaseCode, /signInWithRedirect/);

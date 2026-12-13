@@ -1,53 +1,123 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
+import type { Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import mime from 'mime-types';
+import type { LanShareStatus } from '../../src/types/fileManager';
 import { INTERNAL_ROOT, normalizeRelPath } from './storageService';
 import { assertRealPathWithinRoot, buildContentDisposition, resolveSafeSubpath } from './security';
 
-export interface LanShareStatus {
-  active: boolean;
-  folderPath: string | null;
-  port: number | null;
-  token: string | null;
-  urls: string[];
-  primaryUrl: string | null;
-  startedAt: number | null;
-  expiresAt: number | null;
-  downloadsCount: number;
-  requestsCount: number;
+export type { LanShareStatus };
+
+const MAX_URL_LENGTH = 2048;
+const MAX_HEADER_COUNT = 32;
+const MAX_HEADER_SIZE_BYTES = 8192;
+const MAX_CONCURRENT_CONNECTIONS = 6;
+const HEADER_READ_TIMEOUT_MS = 5000;
+const TRANSFER_IDLE_TIMEOUT_MS = 30000;
+const IDLE_EXPIRY_MS = 15 * 60 * 1000;
+const MAX_DOWNLOAD_FILE_BYTES = 512 * 1024 * 1024; // 512 MB cap
+const DIRECTORY_PAGE_SIZE = 100;
+const MAX_DIRECTORY_SCAN = 2000;
+
+const AUTH_FAIL_WINDOW_MS = 60 * 1000;
+const AUTH_FAIL_MAX_ATTEMPTS = 8;
+
+const EXCLUDED_IFACE_PREFIXES = [
+  'lo',
+  'rmnet',
+  'ccmni',
+  'pdp',
+  'wwan',
+  'seth_lte',
+  'tun',
+  'tap',
+  'ppp',
+  'wg',
+  'utun',
+  'ipsec',
+  'docker',
+  'veth',
+  'br-',
+  'virbr',
+  'cni',
+  'flannel',
+  'tailscale',
+];
+
+const PREFERRED_LAN_IFACE_PREFIXES = ['wlan', 'swlan', 'wifi', 'ap', 'eth', 'en'];
+
+const UNENCRYPTED_WARNING =
+  'HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi/LAN network. Read-only mode; access token rotates on every start and is revoked immediately on stop.';
+
+interface LanCandidateInterface {
+  name: string;
+  address: string;
+  priority: number;
 }
 
 interface ActiveShareState {
   server: http.Server;
+  sockets: Set<Socket>;
   folderRel: string;
   folderFull: string;
+  bindAddress: string;
+  activeInterface: string;
+  bindMode: 'interface_bound' | 'loopback_only';
   port: number;
   token: string;
   startedAt: number;
   expiresAt: number;
+  lastActivityAt: number;
   downloadsCount: number;
   requestsCount: number;
   expiryTimer: NodeJS.Timeout;
+  idleTimer: NodeJS.Timeout;
+  authFailures: Map<string, { count: number; windowStart: number }>;
 }
 
 let activeShare: ActiveShareState | null = null;
 
-function getLanIpv4Addresses(): string[] {
-  const interfaces = os.networkInterfaces();
-  const ips: string[] = [];
-  for (const entries of Object.values(interfaces)) {
-    if (!entries) continue;
+export function isPrivateRfc1918Ipv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+export function isExcludedInterfaceName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return EXCLUDED_IFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+export function selectEligibleLanInterfaces(
+  rawInterfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()
+): LanCandidateInterface[] {
+  const candidates: LanCandidateInterface[] = [];
+  for (const [ifaceName, entries] of Object.entries(rawInterfaces)) {
+    if (!entries || isExcludedInterfaceName(ifaceName)) continue;
+    const lower = ifaceName.toLowerCase();
+    const prefIdx = PREFERRED_LAN_IFACE_PREFIXES.findIndex((p) => lower.startsWith(p));
     for (const addr of entries) {
-      if (addr.family === 'IPv4' && !addr.internal) {
-        ips.push(addr.address);
-      }
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (!isPrivateRfc1918Ipv4(addr.address)) continue;
+      candidates.push({
+        name: ifaceName,
+        address: addr.address,
+        priority: prefIdx >= 0 ? prefIdx : 50,
+      });
     }
   }
-  return ips.length > 0 ? ips : ['127.0.0.1'];
+  candidates.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
+  return candidates;
 }
 
 function constantTimeTokenEquals(expected: string, provided: string): boolean {
@@ -66,6 +136,35 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function checkAuthRateLimit(state: ActiveShareState, clientIp: string): boolean {
+  const now = Date.now();
+  const entry = state.authFailures.get(clientIp);
+  if (!entry) return true;
+  if (now - entry.windowStart > AUTH_FAIL_WINDOW_MS) {
+    state.authFailures.delete(clientIp);
+    return true;
+  }
+  return entry.count < AUTH_FAIL_MAX_ATTEMPTS;
+}
+
+function recordAuthFailure(state: ActiveShareState, clientIp: string): void {
+  const now = Date.now();
+  const entry = state.authFailures.get(clientIp);
+  if (!entry || now - entry.windowStart > AUTH_FAIL_WINDOW_MS) {
+    state.authFailures.set(clientIp, { count: 1, windowStart: now });
+  } else {
+    entry.count += 1;
+  }
+  // Prevent unbounded map growth under rotating client IPs
+  if (state.authFailures.size > 256) {
+    for (const [k, v] of state.authFailures.entries()) {
+      if (now - v.windowStart > AUTH_FAIL_WINDOW_MS) {
+        state.authFailures.delete(k);
+      }
+    }
+  }
+}
+
 export function getLanShareStatus(): LanShareStatus {
   if (!activeShare) {
     return {
@@ -79,23 +178,71 @@ export function getLanShareStatus(): LanShareStatus {
       expiresAt: null,
       downloadsCount: 0,
       requestsCount: 0,
+      activeInterface: null,
+      bindAddress: null,
+      bindMode: 'stopped',
+      readOnly: true,
+      unencryptedWarning: UNENCRYPTED_WARNING,
+      idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
+      networkChanged: false,
+      activeConnections: 0,
     };
   }
-  const ips = getLanIpv4Addresses();
-  const urls = ips.map(
-    (ip) => `http://${ip}:${activeShare!.port}/?token=${encodeURIComponent(activeShare!.token)}`
-  );
+
+  // Detect if bound LAN interface disappeared (network changed/dropped)
+  if (activeShare.bindMode === 'interface_bound') {
+    const current = selectEligibleLanInterfaces();
+    const stillPresent = current.some(
+      (c) => c.address === activeShare!.bindAddress && c.name === activeShare!.activeInterface
+    );
+    if (!stillPresent) {
+      void stopLanShare();
+      return {
+        active: false,
+        folderPath: null,
+        port: null,
+        token: null,
+        urls: [],
+        primaryUrl: null,
+        startedAt: null,
+        expiresAt: null,
+        downloadsCount: 0,
+        requestsCount: 0,
+        activeInterface: null,
+        bindAddress: null,
+        bindMode: 'stopped',
+        readOnly: true,
+        unencryptedWarning: UNENCRYPTED_WARNING,
+        idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
+        networkChanged: true,
+        activeConnections: 0,
+      };
+    }
+  }
+
+  const primaryUrl = `http://${activeShare.bindAddress}:${activeShare.port}/?token=${encodeURIComponent(
+    activeShare.token
+  )}`;
   return {
     active: true,
-    folderPath: activeShare.folderRel || '/',
+    folderPath: activeShare.folderRel,
     port: activeShare.port,
     token: activeShare.token,
-    urls,
-    primaryUrl: urls[0] || null,
+    urls: [primaryUrl],
+    primaryUrl,
     startedAt: activeShare.startedAt,
     expiresAt: activeShare.expiresAt,
     downloadsCount: activeShare.downloadsCount,
     requestsCount: activeShare.requestsCount,
+    activeInterface: activeShare.activeInterface,
+    bindAddress: activeShare.bindAddress,
+    bindMode: activeShare.bindMode,
+    readOnly: true,
+    unencryptedWarning: UNENCRYPTED_WARNING,
+    lifecyclePolicy: 'foreground_session_with_ttl_and_idle_expiry',
+    idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
+    networkChanged: false,
+    activeConnections: activeShare.sockets.size,
   };
 }
 
@@ -104,6 +251,17 @@ export async function stopLanShare(): Promise<LanShareStatus> {
   activeShare = null;
   if (current) {
     clearTimeout(current.expiryTimer);
+    clearInterval(current.idleTimer);
+    // Immediately revoke token & destroy active sockets so no in-flight transfers linger
+    current.token = '';
+    for (const sock of current.sockets) {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    current.sockets.clear();
     await new Promise<void>((resolve) => {
       const fallbackTimer = setTimeout(resolve, 1500);
       fallbackTimer.unref?.();
@@ -121,15 +279,24 @@ export async function startLanShare(options: {
   folderRelPath: string;
   port?: number;
   ttlMinutes?: number;
+  bindHostOverride?: '127.0.0.1';
 }): Promise<LanShareStatus> {
   // Always stop any prior active share cleanly
   if (activeShare) {
     await stopLanShare();
   }
 
-  const folderRel = normalizeRelPath(options.folderRelPath || '');
+  const rawFolder = (options.folderRelPath || '').trim();
+  const folderRel = normalizeRelPath(rawFolder);
+  if (!folderRel || folderRel === '.' || folderRel === '/') {
+    throw new Error(
+      'LAN Sharing requires selecting a specific subfolder. Sharing the entire storage root is blocked for security.'
+    );
+  }
+
   const folderFull = resolveSafeSubpath(INTERNAL_ROOT, folderRel);
-  const stat = await fsp.stat(folderFull);
+  const realFolderRoot = await assertRealPathWithinRoot(INTERNAL_ROOT, folderFull);
+  const stat = await fsp.stat(realFolderRoot);
   if (!stat.isDirectory()) {
     throw new Error('LAN Sharing requires selecting an existing folder inside local storage.');
   }
@@ -139,29 +306,65 @@ export async function startLanShare(options: {
     throw new Error('LAN Share port must be 0 (auto) or between 1024 and 65535.');
   }
 
+  let bindAddress: string;
+  let activeInterface: string;
+  let bindMode: 'interface_bound' | 'loopback_only';
+
+  if (options.bindHostOverride === '127.0.0.1') {
+    bindAddress = '127.0.0.1';
+    activeInterface = 'lo';
+    bindMode = 'loopback_only';
+  } else {
+    const eligible = selectEligibleLanInterfaces();
+    if (eligible.length === 0) {
+      throw new Error(
+        'No eligible private Wi-Fi/Ethernet LAN interface found. LAN Share refuses to bind on 0.0.0.0, cellular, VPN, or public interfaces.'
+      );
+    }
+    bindAddress = eligible[0].address;
+    activeInterface = eligible[0].name;
+    bindMode = 'interface_bound';
+  }
+
   const ttlMinutes = Math.max(1, Math.min(120, Math.floor(Number(options.ttlMinutes || 15))));
   const token = crypto.randomBytes(24).toString('base64url');
   const startedAt = Date.now();
   const expiresAt = startedAt + ttlMinutes * 60 * 1000;
+  const sockets = new Set<Socket>();
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer({ maxHeaderSize: MAX_HEADER_SIZE_BYTES }, async (req, res) => {
     try {
-      if (!activeShare || Date.now() > activeShare.expiresAt) {
+      const state = activeShare;
+      if (!state || !state.token || Date.now() > state.expiresAt) {
         res.writeHead(410, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('LAN share session expired.');
         void stopLanShare();
         return;
       }
 
-      const urlObj = new URL(req.url || '/', 'http://localhost');
-      const queryToken = urlObj.searchParams.get('token') || '';
-      const authHeader = req.headers.authorization || '';
-      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const suppliedToken = queryToken || bearerToken;
+      if (Date.now() - state.lastActivityAt > IDLE_EXPIRY_MS) {
+        res.writeHead(410, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('LAN share session expired due to inactivity.');
+        void stopLanShare();
+        return;
+      }
 
-      if (!suppliedToken || !constantTimeTokenEquals(activeShare.token, suppliedToken)) {
-        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Unauthorized: valid LAN share token required.');
+      const rawUrl = req.url || '/';
+      if (rawUrl.length > MAX_URL_LENGTH) {
+        res.writeHead(414, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('URI Too Long');
+        return;
+      }
+
+      if (req.rawHeaders.length / 2 > MAX_HEADER_COUNT) {
+        res.writeHead(431, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Request Header Fields Too Large');
+        return;
+      }
+
+      if (req.headers['transfer-encoding'] && req.headers['content-length']) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Bad Request');
         return;
       }
 
@@ -175,9 +378,35 @@ export async function startLanShare(options: {
         return;
       }
 
-      activeShare.requestsCount++;
+      const clientIp = req.socket.remoteAddress || 'unknown';
+      if (!checkAuthRateLimit(state, clientIp)) {
+        res.writeHead(429, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Retry-After': '60',
+        });
+        res.end('Too Many Requests: token authentication temporarily throttled.');
+        return;
+      }
+
+      const urlObj = new URL(rawUrl, 'http://localhost');
+      const queryToken = urlObj.searchParams.get('token') || '';
+      const authHeader = req.headers.authorization || '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const suppliedToken = bearerToken || queryToken;
+
+      if (!suppliedToken || !constantTimeTokenEquals(state.token, suppliedToken)) {
+        recordAuthFailure(state, clientIp);
+        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Unauthorized: valid LAN share token required.');
+        return;
+      }
+
+      state.lastActivityAt = Date.now();
+      state.requestsCount++;
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Frame-Options', 'DENY');
 
       if (urlObj.pathname === '/download') {
         const relFile = normalizeRelPath(urlObj.searchParams.get('file') || '');
@@ -186,16 +415,27 @@ export async function startLanShare(options: {
           res.end('Missing file parameter.');
           return;
         }
-        const fullFile = resolveSafeSubpath(activeShare.folderFull, relFile);
-        const realFile = await assertRealPathWithinRoot(activeShare.folderFull, fullFile);
+        const fullFile = resolveSafeSubpath(state.folderFull, relFile);
+        const lstat = await fsp.lstat(fullFile);
+        if (lstat.isSymbolicLink()) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden.');
+          return;
+        }
+        const realFile = await assertRealPathWithinRoot(state.folderFull, fullFile);
         const st = await fsp.stat(realFile);
         if (!st.isFile()) {
           res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Requested entry is not a file.');
           return;
         }
+        if (st.size > MAX_DOWNLOAD_FILE_BYTES) {
+          res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('File exceeds maximum LAN share download cap (512 MB).');
+          return;
+        }
         if (method === 'GET') {
-          activeShare.downloadsCount++;
+          state.downloadsCount++;
         }
         const contentType = (mime.lookup(realFile) || 'application/octet-stream').toString();
         res.writeHead(200, {
@@ -207,54 +447,95 @@ export async function startLanShare(options: {
           res.end();
           return;
         }
-        const stream = fs.createReadStream(realFile);
+        const stream = fs.createReadStream(realFile, { highWaterMark: 32 * 1024 });
+        stream.on('data', () => {
+          if (activeShare === state) {
+            state.lastActivityAt = Date.now();
+          }
+        });
         stream.on('error', () => res.destroy());
+        res.on('close', () => stream.destroy());
         stream.pipe(res);
         return;
       }
 
-      // Directory index page (read-only)
+      // Directory index page (read-only, paginated)
       const subRel = normalizeRelPath(urlObj.searchParams.get('dir') || '');
-      const dirFull = resolveSafeSubpath(activeShare.folderFull, subRel);
-      const realDir = await assertRealPathWithinRoot(activeShare.folderFull, dirFull);
-      const entries = await fsp.readdir(realDir, { withFileTypes: true });
+      const dirFull = resolveSafeSubpath(state.folderFull, subRel);
+      const realDir = await assertRealPathWithinRoot(state.folderFull, dirFull);
+      const rawEntries = await fsp.readdir(realDir, { withFileTypes: true });
+
+      const visibleEntries = rawEntries
+        .filter((e) => !e.name.startsWith('.') && !e.isSymbolicLink())
+        .sort((a, b) => {
+          if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        })
+        .slice(0, MAX_DIRECTORY_SCAN);
+
+      const totalEntries = visibleEntries.length;
+      const totalPages = Math.max(1, Math.ceil(totalEntries / DIRECTORY_PAGE_SIZE));
+      const requestedPage = Math.max(1, Math.floor(Number(urlObj.searchParams.get('page') || 1)) || 1);
+      const currentPage = Math.min(requestedPage, totalPages);
+      const startIdx = (currentPage - 1) * DIRECTORY_PAGE_SIZE;
+      const pageSlice = visibleEntries.slice(startIdx, startIdx + DIRECTORY_PAGE_SIZE);
+
       const rows = (
         await Promise.all(
-          entries
-            .filter((e) => !e.name.startsWith('.') && !e.isSymbolicLink())
-            .sort((a, b) => {
-              if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-              return a.name.localeCompare(b.name);
-            })
-            .map(async (ent) => {
-              const itemRel = subRel ? `${subRel}/${ent.name}` : ent.name;
-              const st = await fsp.lstat(path.join(realDir, ent.name)).catch(() => null);
-              if (!st || st.isSymbolicLink()) return null;
-              const href = ent.isDirectory()
-                ? `/?dir=${encodeURIComponent(itemRel)}&token=${encodeURIComponent(activeShare!.token)}`
-                : `/download?file=${encodeURIComponent(itemRel)}&token=${encodeURIComponent(activeShare!.token)}`;
-              return `<li><a href="${href}">${escapeHtml(ent.name)}${ent.isDirectory() ? '/' : ''}</a><span>${
-                ent.isFile() ? `${st.size} bytes` : 'Folder'
-              }</span></li>`;
-            })
+          pageSlice.map(async (ent) => {
+            const itemRel = subRel ? `${subRel}/${ent.name}` : ent.name;
+            const candidatePath = path.join(realDir, ent.name);
+            const st = await fsp.lstat(candidatePath).catch(() => null);
+            if (!st || st.isSymbolicLink()) return null;
+            try {
+              await assertRealPathWithinRoot(state.folderFull, candidatePath);
+            } catch {
+              return null;
+            }
+            const href = ent.isDirectory()
+              ? `/?dir=${encodeURIComponent(itemRel)}&token=${encodeURIComponent(state.token)}`
+              : `/download?file=${encodeURIComponent(itemRel)}&token=${encodeURIComponent(state.token)}`;
+            return `<li><a href="${href}">${escapeHtml(ent.name)}${ent.isDirectory() ? '/' : ''}</a><span>${
+              ent.isFile() ? `${st.size} bytes` : 'Folder'
+            }</span></li>`;
+          })
         )
       ).filter((row): row is string => row !== null);
 
       const parentRel = subRel.includes('/') ? subRel.slice(0, subRel.lastIndexOf('/')) : '';
       const parentRow = subRel
-        ? `<li><a href="/?dir=${encodeURIComponent(parentRel)}&token=${encodeURIComponent(activeShare.token)}">../ (Parent Folder)</a><span>Up</span></li>`
+        ? `<li><a href="/?dir=${encodeURIComponent(parentRel)}&token=${encodeURIComponent(
+            state.token
+          )}">../ (Parent Folder)</a><span>Up</span></li>`
         : '';
+
+      const paginationControls =
+        totalPages > 1
+          ? `<nav style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-size:13px">${
+              currentPage > 1
+                ? `<a href="/?dir=${encodeURIComponent(subRel)}&page=${
+                    currentPage - 1
+                  }&token=${encodeURIComponent(state.token)}">&larr; Previous</a>`
+                : '<span></span>'
+            }<span>Page ${currentPage} of ${totalPages} (${totalEntries} items)</span>${
+              currentPage < totalPages
+                ? `<a href="/?dir=${encodeURIComponent(subRel)}&page=${
+                    currentPage + 1
+                  }&token=${encodeURIComponent(state.token)}">Next &rarr;</a>`
+                : '<span></span>'
+            }</nav>`
+          : '';
 
       const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Manager LAN Share</title>
+<title>ZManager LAN Share</title>
 <style>body{font-family:system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}
 h1{font-size:20px;margin-bottom:4px}p{color:#475569;font-size:13px}ul{list-style:none;padding:0;background:#fff;border:1px solid #e2e8f0;border-radius:12px}
 li{display:flex;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #f1f5f9}li:last-child{border-bottom:none}
 a{color:#2563eb;text-decoration:none;font-weight:600}span{color:#64748b;font-size:12px}</style></head>
-<body><h1>Manager LAN File Share</h1>
-<p>Shared folder: ${escapeHtml(activeShare.folderRel || '/')} ${subRel ? `/ ${escapeHtml(subRel)}` : ''} (read-only, token-protected)</p>
-<ul>${parentRow}${rows.join('') || '<li><span>This folder is empty.</span></li>'}</ul></body></html>`;
+<body><h1>ZManager LAN File Share</h1>
+<p>Shared folder: ${escapeHtml(state.folderRel)}${subRel ? ` / ${escapeHtml(subRel)}` : ''} (read-only, token-protected, unencrypted HTTP on local LAN)</p>
+<ul>${parentRow}${rows.join('') || '<li><span>This folder is empty.</span></li>'}</ul>${paginationControls}</body></html>`;
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(method === 'HEAD' ? undefined : html);
@@ -266,9 +547,24 @@ a{color:#2563eb;text-decoration:none;font-weight:600}span{color:#64748b;font-siz
     }
   });
 
+  server.headersTimeout = HEADER_READ_TIMEOUT_MS;
+  server.requestTimeout = TRANSFER_IDLE_TIMEOUT_MS;
+  server.keepAliveTimeout = HEADER_READ_TIMEOUT_MS;
+  server.maxConnections = MAX_CONCURRENT_CONNECTIONS;
+
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.setTimeout(TRANSFER_IDLE_TIMEOUT_MS, () => {
+      sock.destroy();
+    });
+    sock.on('close', () => {
+      sockets.delete(sock);
+    });
+  });
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(requestedPort, '0.0.0.0', () => {
+    server.listen(requestedPort, bindAddress, () => {
       server.off('error', reject);
       resolve();
     });
@@ -281,17 +577,31 @@ a{color:#2563eb;text-decoration:none;font-weight:600}span{color:#64748b;font-siz
   }, ttlMinutes * 60 * 1000);
   expiryTimer.unref?.();
 
+  const idleTimer = setInterval(() => {
+    if (activeShare && Date.now() - activeShare.lastActivityAt > IDLE_EXPIRY_MS) {
+      void stopLanShare();
+    }
+  }, 60 * 1000);
+  idleTimer.unref?.();
+
   activeShare = {
     server,
+    sockets,
     folderRel,
-    folderFull,
+    folderFull: realFolderRoot,
+    bindAddress,
+    activeInterface,
+    bindMode,
     port: actualPort,
     token,
     startedAt,
     expiresAt,
+    lastActivityAt: startedAt,
     downloadsCount: 0,
     requestsCount: 0,
     expiryTimer,
+    idleTimer,
+    authFailures: new Map(),
   };
 
   return getLanShareStatus();

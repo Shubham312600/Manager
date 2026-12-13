@@ -1,37 +1,41 @@
-# Known Limitations — ZManager v2.1.0 (`versionCode 15`)
+# Known Limitations — ZManager v2.2.0 (`versionCode 16`)
 
-1. **No Android SDK / JDK / Gradle in Workspace Container**
-   - This workspace container provides Node.js v22 only (no `java`, `javac`, `gradle`, or `ANDROID_HOME`).
-   - All native Android Java (`MainActivity.java`, `LanShareServer.java`, `ApkInspector.java`, `InstalledAppsManager.java`, `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MediaStoreIndexer.java`, `WorkManagerAndMediaStoreTest.java`), XML, Gradle, and GitHub Actions changes were validated via Node/static contract tests (`src/lib/apkReleaseConfig.test.ts`, `src/lib/androidNativeFeatures.test.ts`, `src/lib/standaloneBackendEngines.test.ts`), **not** compiled into an APK or executed on a physical Android device/emulator here.
-   - Physical device / emulator verification is required for: `LanShareServer` on-device Wi-Fi HTTP sharing, `ApkInspector` (`PackageManager.getPackageArchiveInfo`), `InstalledAppsManager` (Android 11+ `<queries>` app listing, launch, App Info settings, `FileProvider` APK sharing), AndroidX WorkManager background execution across process death/reboot, Scoped MediaStore permission dialogs (Android 13/14/15 including Partial Photo Access), SAF document tree picker, and `PackageManager` external app launch.
-   - To produce signed APKs, run `.github/workflows/android-apk-release.yml` with the 4 required repository signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) on a matching `v2.1.0` tag (or push to `main`), or build locally in Android Studio.
+1. **Android APK Build Deferred & No Android SDK / JDK / Gradle in Workspace Container**
+   - Per explicit user instruction, Android APK compilation (`./gradlew assembleDebug` / `assembleRelease` / `npm run android:apk:*`) was **intentionally not executed** because additional specification files will be applied before building the APK.
+   - In addition, this workspace container provides Node.js v22 only (no `java`, `javac`, `gradle`, or `ANDROID_HOME`).
+   - All native Android Java (`OriginValidator.java`, `SecureCredentialStore.java`, `MainActivity.java`, `LanShareServer.java`, `ApkInspector.java`, `InstalledAppsManager.java`, `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MediaStoreIndexer.java`, `OriginValidatorTest.java`, `LanShareServerSecurityTest.java`, `WorkManagerAndMediaStoreTest.java`), XML, Gradle, and GitHub Actions changes were validated via Node/static contract tests (`src/lib/apkReleaseConfig.test.ts`, `src/lib/nativeSecurityHardening.test.ts`, `src/lib/androidNativeFeatures.test.ts`, `src/lib/standaloneBackendEngines.test.ts`), **not** compiled into an APK or executed on a physical Android device/emulator here.
+   - Physical device / emulator verification is required once the APK is compiled for: `OriginValidator` & `OriginGuardingWebViewClient` WebView navigation blocking, hardware-backed `AndroidKeyStore` AES-256-GCM encryption & key-invalidation recovery (`REAUTH_REQUIRED`), `LanShareServer` direct Wi-Fi RFC 1918 binding and network-drop stop, Android 11–15 All Files Access & SAF grant/revocation transitions, removable SD/USB disconnect recovery, `ApkInspector`, `InstalledAppsManager`, WorkManager background execution, and Scoped MediaStore permission dialogs.
 
-2. **Backend Not Deployed (Local Web Development + Full On-Device Android Engines)**
-   - On Android APK builds, all file management, archive, crypto/vault, APK analysis, WebDAV cloud, and Wi-Fi LAN Share features execute natively on-device without requiring an external backend server.
-   - For desktop web development, the Express + SQLite backend is intentionally configured to run locally (`npm run dev` on `http://localhost:3000`) and is not deployed to any hosting provider. Production hosting configuration remains separated in `.env.example` (Section 2).
+2. **Manual GitHub Repository Settings Required (`main` Branch Protection & Signing Secrets)**
+   - GitHub Branch Protection / Rulesets and Actions Secrets cannot be modified from repository source files. Before publishing a production release, configure manually in GitHub:
+     - Protect `main`: require PR before merging, require CI status check **`Typecheck, Tests, Rules Lint, Web Build & Debug APK`** (`.github/workflows/ci.yml`), block force pushes and branch deletions.
+     - Protect `v*` release tags via a Tag Ruleset restricted to maintainers.
+     - Configure all 4 persistent signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) in **Settings → Secrets and variables → Actions** (`.github/workflows/android-apk-release.yml` intentionally fails closed if any secret is missing).
 
 3. **No `.git` Repository in Workspace Container**
-   - The app version was bumped cleanly from `2.0.0` (`versionCode 14`) to **`2.1.0` (`versionCode 15`)** across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/components/tools/CodeToolsWorkspace.tsx`, `BackgroundSyncWorker.java`, `.github/workflows/android-apk-release.yml`, automated version tests, `CHANGELOG.md`, and `KNOWN_LIMITATIONS.md`.
-   - Because `.git` is not initialized in this workspace container, creating the Git commit and annotated `v2.1.0` tag must be done from a cloned Git checkout.
+   - Canonical version `2.2.0` (`versionCode 16`) is synchronized across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `src/components/tools/CodeToolsWorkspace.tsx`, `BackgroundSyncWorker.java`, `.github/workflows/android-apk-release.yml`, automated version tests, and all 14 documentation files.
+   - Because `.git` is not initialized in `/app/applet`, no Git commit SHA exists in this container; creating the Git commit and annotated `v2.2.0` tag must be performed from a cloned Git repository.
 
-4. **Tools & Utilities Partial / Codec / Native Scope (See `TOOL_IMPLEMENTATION_STATUS.md`)**
-   - **APK Signature Verification**: Both the desktop server and on-device standalone analyzer extract v1 JAR PKCS#7 X.509 certificates and check APK Signing Block v2/v3 markers; full cryptographic v2/v3/v4 Merkle signature verification requires Android `apksigner` or Android `PackageManager`.
+4. **LAN HTTP Share Transport & Container Network Constraints**
+   - LAN HTTP Share uses unencrypted HTTP over the local Wi-Fi/LAN network by design (requiring explicit user confirmation, subfolder scoping, 192-bit rotated tokens, read-only `GET`/`HEAD`, per-IP auth throttling, and a persistent top Stop banner). Do not use on untrusted public Wi-Fi.
+   - In single-interface or link-local-only container environments (such as this sandbox container, which exposes only `127.0.0.1` and `169.254.*`), `POST /api/tools/lan-share/start` intentionally fails closed (`400`) rather than binding `0.0.0.0` or link-local addresses.
+
+5. **WebDAV Credential Persistence in Browser-Only Mode**
+   - On native Android, WebDAV credentials are encrypted in hardware-backed `AndroidKeyStore` (AES-256-GCM + AAD) and persist across restarts until deleted or invalidated.
+   - In desktop/mobile browser-only standalone mode (without Android Keystore or local backend), WebDAV passwords are kept strictly in runtime memory (never written to `localStorage` or `sessionStorage`) and must be re-entered after a full browser tab reload.
+
+6. **Tools & Utilities Partial / Codec / Native Scope (See `TOOL_IMPLEMENTATION_STATUS.md`)**
+   - **APK Signature Verification**: Extracts v1 JAR PKCS#7 X.509 certificates and checks APK Signing Block v2/v3 markers; full cryptographic v2/v3/v4 Merkle proof verification requires Android `apksigner` or Android `PackageManager`.
    - **DEX Inspection**: Parses binary `classes*.dex` headers and counts; full Smali/Java bytecode decompilation is not bundled.
-   - **Video & Audio Processing**: Local browser tools support video metadata/PNG keyframe extraction and lossless PCM WAV trimming; full H.264/HEVC video compression or MP3/AAC audio transcoding requires FFmpeg or Android `MediaCodec`.
+   - **Video & Audio Processing**: Supports video metadata/PNG keyframe capture and lossless PCM WAV trimming; full H.264/HEVC or MP3/AAC transcoding requires FFmpeg or Android `MediaCodec`.
    - **App Manager**: Requires the native Android Capacitor runtime (`InstalledAppsManager.java`) and displays an honest Android-only notice in desktop web browsers.
-   - **Secure Deletion on Flash Storage**: Modern SSDs, eMMC/UFS flash storage, and Android File-Based Encryption do not guarantee multi-pass magnetic-disk wiping; ZManager discloses this honestly rather than faking DoD/Gutmann shredding.
+   - **Secure Deletion on Flash Storage**: Modern SSDs, eMMC/UFS flash storage, and Android File-Based Encryption do not guarantee multi-pass magnetic-disk wiping; ZManager discloses this honestly rather than faking shredding.
 
-5. **Legacy Binary Spreadsheet Formats (`.xls`, `.xlsb`, `.ods`)**
-   - After replacing the vulnerable `xlsx` package with `exceljs@4.4.0` (resolving all npm audit advisories), the built-in spreadsheet editor natively reads and writes `.xlsx`, `.csv`, and `.tsv`. Legacy binary `.xls`, `.xlsb`, and `.ods` files are explicitly rejected with a clear message instructing conversion to `.xlsx` or `.csv`.
+7. **Archive Formats (`7Z`, `RAR`, `BZIP2`, `XZ`) & Legacy Spreadsheets (`.xls`, `.xlsb`, `.ods`)**
+   - **ZIP**, **TAR**, **TAR.GZ**, and **GZIP (`.gz`)** are fully supported (`tar@8.1.8`, `strict: true`, decompression-bomb guard, atomic staging rollback). **7Z**, **RAR**, **BZIP2**, and **XZ** are explicitly reported as unsupported via `GET /api/archives/capabilities`.
+   - Built-in spreadsheet editor (`exceljs@4.4.0`) supports `.xlsx`, `.csv`, and `.tsv`; legacy `.xls`/`.xlsb`/`.ods` are rejected with a clear conversion prompt.
 
-6. **Archive Formats (`7Z`, `RAR`, `BZIP2`, `XZ`)**
-   - **ZIP**, **TAR**, **TAR.GZ**, and **GZIP (`.gz`)** are fully supported with patched `tar@8.1.8` (`strict: true`), streaming decompression-bomb guards, and atomic staging rollback.
-   - **7Z**, **RAR**, **BZIP2**, and **XZ** are not supported because native codec binaries/WASM decoders are not bundled; they are explicitly reported as unsupported via `GET /api/archives/capabilities` and the Archive Tools UI.
-
-7. **Third-Party Cloud & Network Protocols**
-   - **Google Drive** (via Firebase Google Sign-In OAuth token) supports live quota reading (`storageQuota`), file browsing, upload with progress/cancel, search, and transfer with local/WebDAV storage.
-   - **WebDAV** supports full SSRF-safe CRUD (`PROPFIND`, `GET`, `PUT`, `MKCOL`, `MOVE`, `DELETE`), RFC 4331 quota queries (when supported by the remote server), bounded search, local↔WebDAV transfers, two-way SHA-256 folder sync, and optional LAN/NAS opt-in.
-   - **OneDrive**, **Dropbox**, **Amazon S3**, **SFTP**, **SMB**, **FTPS**, and **FTP** require external OAuth client registrations or native protocol drivers not provisioned in this workspace and are honestly labeled `Requires Setup` in both the Cloud Storage and Network Utilities screens. Obsolete `cloud_sandbox` remains permanently removed.
-
-8. **Optional Root Mode**
-   - Requires a rooted Android device with `su` accessible; on non-rooted devices or web runtimes, `checkRootAvailability()` honestly reports unavailable without interrupting normal storage features.
+8. **Third-Party Cloud Protocols & Optional Root Mode**
+   - **Google Drive** and **WebDAV** (HTTPS default, explicit per-connection HTTP opt-in) are live and supported.
+   - **OneDrive**, **Dropbox**, **Amazon S3**, **SFTP**, **SMB**, **FTPS**, and **FTP** require external OAuth registrations or native protocol drivers and are honestly labeled `Requires Setup` without simulation. Obsolete `cloud_sandbox` is permanently removed.
+   - Optional Root Mode requires a rooted Android device with `su` accessible; non-rooted devices report unavailable cleanly.

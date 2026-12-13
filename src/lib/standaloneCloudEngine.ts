@@ -29,6 +29,13 @@ import {
   standaloneWriteBytes,
 } from './standaloneStorage';
 
+import {
+  deleteNativeCloudCredential,
+  getNativeCloudCredential,
+  hasNativeCredentialStore,
+  saveNativeCloudCredential,
+} from './capacitorNative';
+
 const CLOUD_STATE_KEY = 'zmanager_standalone_cloud_v1';
 const OFFLINE_CACHE_DIR = '.zmanager_offline_cache';
 
@@ -43,7 +50,8 @@ interface StandaloneCloudPersistedState {
   offlineCache: Array<OfflineCacheEntry & { localCachePath: string }>;
 }
 
-// Security: WebDAV passwords are kept strictly in runtime memory (never persisted to localStorage).
+// Security: In browser-only mode, WebDAV passwords are kept strictly in runtime memory (never persisted to localStorage or sessionStorage).
+// On native Android, secrets are persisted encrypted in Android Keystore (AES-256-GCM) via NexusNative.
 const runtimePasswordStore = new Map<string, string>();
 const memoryFallback = new Map<string, string>();
 
@@ -109,13 +117,16 @@ function sanitizeAccountForClient(acc: StandaloneCloudAccountRecord): CloudAccou
     isDefaultUpload: acc.isDefaultUpload,
     isEncryptedTransport: acc.isEncryptedTransport,
     allowLocalNetwork: acc.allowLocalNetwork,
+    allowInsecureHttp: acc.allowInsecureHttp,
+    credentialStorage: acc.credentialStorage,
+    reauthRequired: Boolean(acc.reauthRequired),
     hostKeyFingerprint: acc.hostKeyFingerprint,
     lastSyncedAt: acc.lastSyncedAt,
     createdAt: acc.createdAt,
   };
 }
 
-function validateEndpointUrl(rawUrl: string): URL {
+function validateEndpointUrl(rawUrl: string, allowInsecureHttp = false): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -125,7 +136,78 @@ function validateEndpointUrl(rawUrl: string): URL {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('WebDAV endpoint must use https:// or http:// protocol.');
   }
+  if (parsed.protocol === 'http:' && !allowInsecureHttp) {
+    throw new Error(
+      'Unencrypted HTTP WebDAV is blocked by default. Use HTTPS, or explicitly opt in to unencrypted HTTP for this connection.'
+    );
+  }
   return parsed;
+}
+
+function persistAccountSecret(
+  accountId: string,
+  username: string | undefined,
+  password: string | undefined
+): 'android_keystore' | 'session_memory' {
+  if (password !== undefined) {
+    runtimePasswordStore.set(accountId, password);
+  }
+  if (hasNativeCredentialStore() && (username || password)) {
+    const payload = JSON.stringify({ username: username || '', password: password || '' });
+    const res = saveNativeCloudCredential('cloud_webdav', accountId, payload, false);
+    if (!res.ok) {
+      throw new Error(res.error || 'Failed to store WebDAV credentials in Android Keystore.');
+    }
+    return 'android_keystore';
+  }
+  return 'session_memory';
+}
+
+function markAccountReauthRequired(accountId: string, reason: string): void {
+  runtimePasswordStore.delete(accountId);
+  const state = loadCloudState();
+  const target = state.accounts.find((a) => a.id === accountId);
+  if (target) {
+    target.status = 'error';
+    target.reauthRequired = true;
+    target.statusDetail = reason;
+    saveCloudState(state);
+  }
+}
+
+function resolveAccountCredentials(account: StandaloneCloudAccountRecord): {
+  username: string;
+  password: string;
+} {
+  const cachedPassword = runtimePasswordStore.get(account.id);
+  if (cachedPassword !== undefined) {
+    return { username: account.username || '', password: cachedPassword };
+  }
+  if (hasNativeCredentialStore()) {
+    const nativeRes = getNativeCloudCredential('cloud_webdav', account.id);
+    if (nativeRes.ok && typeof nativeRes.secret === 'string') {
+      try {
+        const parsed = JSON.parse(nativeRes.secret) as { username?: string; password?: string };
+        const username = parsed.username || account.username || '';
+        const password = parsed.password || '';
+        runtimePasswordStore.set(account.id, password);
+        return { username, password };
+      } catch {
+        const reason =
+          'Stored WebDAV credentials could not be decoded from Android Keystore. Please re-authenticate.';
+        markAccountReauthRequired(account.id, reason);
+        throw new Error(reason);
+      }
+    }
+    if (nativeRes.errorCode === 'REAUTH_REQUIRED' || nativeRes.errorCode === 'DECRYPT_FAILED') {
+      const reason =
+        nativeRes.error ||
+        'Stored credentials were invalidated by Android Keystore. Please re-authenticate this account.';
+      markAccountReauthRequired(account.id, reason);
+      throw new Error(reason);
+    }
+  }
+  return { username: account.username || '', password: '' };
 }
 
 function buildWebDavUrl(baseUrl: string, relPath: string, isDir = false): string {
@@ -152,9 +234,9 @@ function encodeBasicAuth(username: string, password: string): string {
 
 function buildAuthHeadersForAccount(account: StandaloneCloudAccountRecord): Record<string, string> {
   const headers: Record<string, string> = {};
-  const password = runtimePasswordStore.get(account.id) || '';
-  if (account.username) {
-    headers['Authorization'] = encodeBasicAuth(account.username, password);
+  const creds = resolveAccountCredentials(account);
+  if (creds.username) {
+    headers['Authorization'] = encodeBasicAuth(creds.username, creds.password);
   }
   return headers;
 }
@@ -428,7 +510,13 @@ export const standaloneCloudApi = {
     hostKeyFingerprint?: string;
     acknowledgeInsecureFtp?: boolean;
     allowLocalNetwork?: boolean;
+    allowInsecureHttp?: boolean;
   }): Promise<{ account: CloudAccount }> {
+    if ((payload.providerId as string) === 'cloud_sandbox') {
+      throw new Error(
+        'Legacy sandbox cloud connections are unsupported and disabled. Connect a real HTTPS WebDAV server or Google Drive account.'
+      );
+    }
     if (payload.providerId !== 'cloud_webdav') {
       throw new Error(
         payload.providerId === 'cloud_gdrive'
@@ -439,37 +527,46 @@ export const standaloneCloudApi = {
 
     const displayName = (payload.displayName || '').trim();
     if (!displayName) throw new Error('Account display name is required.');
-    const endpoint = validateEndpointUrl(payload.endpointUrl || '');
+    const allowInsecureHttp = Boolean(payload.allowInsecureHttp);
+    const endpoint = validateEndpointUrl(payload.endpointUrl || '', allowInsecureHttp);
     const cleanEndpoint = endpoint.toString().replace(/\/+$/, '');
     const id = makeCloudId('acc');
+    const cleanUsername = (payload.username || '').trim() || undefined;
+
+    const credentialStorage = persistAccountSecret(id, cleanUsername, payload.password);
 
     const candidate: StandaloneCloudAccountRecord = {
       id,
       providerId: 'cloud_webdav',
       providerName: 'WebDAV',
       displayName,
-      accountIdentity: (payload.accountIdentity || payload.username || endpoint.host).trim(),
+      accountIdentity: (payload.accountIdentity || cleanUsername || endpoint.host).trim(),
       endpointUrl: cleanEndpoint,
-      username: (payload.username || '').trim() || undefined,
+      username: cleanUsername,
       status: 'connected',
-      statusDetail: 'Connected directly via WebDAV',
+      statusDetail:
+        endpoint.protocol === 'https:'
+          ? 'Connected directly via HTTPS WebDAV'
+          : 'Connected via unencrypted HTTP WebDAV (explicit user opt-in)',
       isDefaultUpload: false,
       isEncryptedTransport: endpoint.protocol === 'https:',
       allowLocalNetwork: Boolean(payload.allowLocalNetwork),
+      allowInsecureHttp: endpoint.protocol === 'http:' ? allowInsecureHttp : false,
+      credentialStorage,
+      reauthRequired: false,
       hostKeyFingerprint: payload.hostKeyFingerprint || null,
       lastSyncedAt: Date.now(),
       createdAt: Date.now(),
     };
-
-    if (payload.password) {
-      runtimePasswordStore.set(id, payload.password);
-    }
 
     // Verify connectivity right away (real HTTP PROPFIND)
     try {
       await webDavPropfind(candidate, '', '0');
     } catch (err) {
       runtimePasswordStore.delete(id);
+      if (hasNativeCredentialStore()) {
+        deleteNativeCloudCredential('cloud_webdav', id);
+      }
       throw new Error(
         err instanceof Error
           ? `Could not connect to WebDAV server: ${err.message}`
@@ -496,6 +593,7 @@ export const standaloneCloudApi = {
       username?: string;
       password?: string;
       allowLocalNetwork?: boolean;
+      allowInsecureHttp?: boolean;
     }
   ): Promise<{ account: CloudAccount }> {
     const state = loadCloudState();
@@ -507,14 +605,29 @@ export const standaloneCloudApi = {
       acc.accountIdentity = patch.accountIdentity.trim() || acc.accountIdentity;
     }
     if (patch.endpointUrl !== undefined) {
-      const parsed = validateEndpointUrl(patch.endpointUrl);
+      const wasHttps = Boolean(acc.isEncryptedTransport || acc.endpointUrl?.toLowerCase().startsWith('https://'));
+      const wantsHttp = patch.endpointUrl.trim().toLowerCase().startsWith('http://');
+      if (wasHttps && wantsHttp && patch.allowInsecureHttp !== true) {
+        throw new Error(
+          'Downgrading an HTTPS WebDAV account to unencrypted HTTP requires explicit per-connection opt-in.'
+        );
+      }
+      const effectiveAllowHttp =
+        patch.allowInsecureHttp !== undefined ? Boolean(patch.allowInsecureHttp) : Boolean(acc.allowInsecureHttp);
+      const parsed = validateEndpointUrl(patch.endpointUrl, effectiveAllowHttp);
       acc.endpointUrl = parsed.toString().replace(/\/+$/, '');
       acc.isEncryptedTransport = parsed.protocol === 'https:';
+      acc.allowInsecureHttp = parsed.protocol === 'http:' ? effectiveAllowHttp : false;
     }
     if (patch.username !== undefined) acc.username = patch.username.trim() || undefined;
     if (patch.allowLocalNetwork !== undefined) acc.allowLocalNetwork = Boolean(patch.allowLocalNetwork);
-    if (patch.password) {
-      runtimePasswordStore.set(id, patch.password);
+    if (patch.password !== undefined && patch.password !== '') {
+      acc.credentialStorage = persistAccountSecret(id, acc.username, patch.password);
+      acc.reauthRequired = false;
+      if (acc.status === 'error') {
+        acc.status = 'connected';
+        acc.statusDetail = 'Credentials updated.';
+      }
     }
 
     saveCloudState(state);
@@ -528,9 +641,16 @@ export const standaloneCloudApi = {
     try {
       await webDavPropfind(acc, '', '0');
       acc.status = 'connected';
+      acc.reauthRequired = false;
       acc.statusDetail = `Verified WebDAV connection at ${new Date().toLocaleTimeString()}`;
       acc.lastSyncedAt = Date.now();
     } catch (err) {
+      // Reload state in case Keystore marked reauthRequired
+      const latestState = loadCloudState();
+      const latestAcc = latestState.accounts.find((a) => a.id === id);
+      if (latestAcc?.reauthRequired) {
+        return { account: sanitizeAccountForClient(latestAcc) };
+      }
       acc.status = 'error';
       acc.statusDetail = err instanceof Error ? err.message : 'Connection failed.';
     }
@@ -550,6 +670,9 @@ export const standaloneCloudApi = {
     state.accounts = state.accounts.filter((a) => a.id !== id);
     state.syncPairs = state.syncPairs.filter((p) => p.remoteAccountId !== id);
     runtimePasswordStore.delete(id);
+    if (hasNativeCredentialStore()) {
+      deleteNativeCloudCredential('cloud_webdav', id);
+    }
     saveCloudState(state);
     return { ok: true };
   },

@@ -252,9 +252,34 @@ export interface CloudAccount {
   isDefaultUpload: boolean;
   isEncryptedTransport: boolean;
   allowLocalNetwork?: boolean;
+  allowInsecureHttp?: boolean;
+  credentialStorage?: 'android_keystore' | 'session_memory' | 'server_vault';
+  reauthRequired?: boolean;
   hostKeyFingerprint?: string | null;
   lastSyncedAt?: number | null;
   createdAt: number;
+}
+
+export interface LanShareStatus {
+  active: boolean;
+  folderPath: string | null;
+  port: number | null;
+  token: string | null;
+  urls: string[];
+  primaryUrl: string | null;
+  startedAt: number | null;
+  expiresAt: number | null;
+  downloadsCount: number;
+  requestsCount: number;
+  activeInterface?: string | null;
+  bindAddress?: string | null;
+  bindMode?: string;
+  readOnly?: boolean;
+  unencryptedWarning?: string;
+  lifecyclePolicy?: string;
+  idleTimeoutMinutes?: number;
+  networkChanged?: boolean;
+  activeConnections?: number;
 }
 
 export type SyncDirection = 'upload' | 'download' | 'two_way';

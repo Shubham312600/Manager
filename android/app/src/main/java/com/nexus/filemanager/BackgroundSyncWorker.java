@@ -163,7 +163,7 @@ public class BackgroundSyncWorker extends Worker {
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("PROPFIND");
                 conn.setRequestProperty("Depth", "0");
-                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.1.0");
+                conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.2.0");
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(10_000);
                 conn.setReadTimeout(15_000);
@@ -208,14 +208,14 @@ public class BackgroundSyncWorker extends Worker {
                 }
                 if (getRunAttemptCount() < MAX_RETRY_ATTEMPTS) {
                     recordAudit(jobId, providerId, "RETRYING", ERROR_NETWORK_TRANSIENT,
-                        "Transient network error: " + ioEx.getMessage(), scannedLocalItems);
+                        "Transient network error contacting WebDAV endpoint.", scannedLocalItems);
                     return Result.retry();
                 }
                 return failAndRecord(
                     jobId,
                     providerId,
                     ERROR_NETWORK_TRANSIENT,
-                    "Network error persisted after retries: " + ioEx.getMessage(),
+                    "Network error persisted after " + MAX_RETRY_ATTEMPTS + " retries.",
                     scannedLocalItems
                 );
             } catch (Exception ex) {
@@ -223,7 +223,7 @@ public class BackgroundSyncWorker extends Worker {
                     jobId,
                     providerId,
                     ERROR_INVALID_CONFIG,
-                    ex.getMessage() != null ? ex.getMessage() : "WebDAV sync failed.",
+                    "WebDAV background sync failed due to configuration or transport error.",
                     scannedLocalItems
                 );
             } finally {

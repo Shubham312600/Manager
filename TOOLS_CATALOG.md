@@ -1,4 +1,4 @@
-# Manager Tools & Utilities Catalog — v1.6.0 (`versionCode 13`)
+# Manager Tools & Utilities Catalog — v2.2.0 (`versionCode 16`)
 
 Every tool listed below is dynamically registered in `src/lib/toolsRegistry.ts` (`TOOL_REGISTRY.length === 70`). The Tools & Utilities hub computes its header badge (`70 Tools`) and every category count (`<N> Tools >`) directly from `TOOL_REGISTRY` at runtime — no counts are hardcoded.
 
@@ -76,7 +76,7 @@ Every tool listed below is dynamically registered in `src/lib/toolsRegistry.ts` 
 | Tool ID | Name | Status | Workspace / Target | Key Capabilities |
 | --- | --- | --- | --- | --- |
 | `webdav_tools` | WebDAV Tools | Fully Implemented | `navigate -> cloud` | Full SSRF-safe WebDAV account management, connection testing, browsing, upload/download, and two-way sync |
-| `lan_http_share` | LAN Sharing & QR | Fully Implemented | `network_suite` (`lan_share`) | Explicit Start/Stop token-authenticated read-only LAN HTTP file server (`crypto.timingSafeEqual`, auto-expiry TTL, offline ISO/IEC 18004 QR matrix) |
+| `lan_http_share` | LAN Sharing & QR | Fully Implemented | `network_suite` (`lan_share`) | Explicit subfolder-only Start/Stop read-only LAN HTTP server (direct RFC 1918 Wi-Fi/Ethernet bind, `timingSafeEqual`/`MessageDigest.isEqual` 192-bit token, bounded connections/headers, per-IP `429` throttling, 15m idle expiry, paginated HTML, symlink filter, persistent top Stop banner, offline ISO/IEC 18004 QR) |
 | `cloud_manager` | Cloud Manager | Fully Implemented | `navigate -> cloud` | Live Firebase/Google Drive & WebDAV dashboard, quota gauge, multi-provider search, backup & restore |
 | `ftp_sftp_smb` | FTP / SFTP / SMB | Requires Configuration | `network_suite` (`protocols`) | Honest protocol availability & security guidance for unbundled FTP/SFTP/SMB drivers |
 | `connection_diagnostics` | Connection Diagnostics | Fully Implemented | `network_suite` (`diagnostics`) | Live backend `/api/health` latency test, browser online/offline status, and WebDAV server reachability checks |

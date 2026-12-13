@@ -7,10 +7,19 @@ import {
   changeNativeFilePermissions,
   checkNativeRootAvailability,
   getNativeDetailedProperties,
+  getNativeSafTrees,
   getNativeStorageStats,
+  hasNativeAllFilesAccess,
+  isNativeAndroid,
   modifyNativeFileTime,
+  requestNativeAllFilesAccess,
   type NativeStorageStats,
 } from './capacitorNative';
+import {
+  StoragePermissionManager,
+  isStoragePermissionError,
+  type ActiveStorageRootKind,
+} from './storagePermissionManager';
 import { formatPosixSymbolic, normalizeOctalModeString } from './posixUtils';
 import type {
   AppAssociationMode,
@@ -439,6 +448,81 @@ function isNativeFilesystemAvailable(): boolean {
   return Capacitor.isNativePlatform();
 }
 
+export function invalidateNativeStorageCache(): void {
+  resolvedNativeDirectory = null;
+}
+
+export function getCachedNativeDirectoryKind(): ActiveStorageRootKind {
+  if (!isNativeFilesystemAvailable()) return 'local_backend';
+  if (resolvedNativeDirectory === Directory.ExternalStorage) return 'external_storage';
+  if (resolvedNativeDirectory === Directory.Documents) return 'documents';
+  return 'app_private_data';
+}
+
+export async function probeNativeBaseDirectory(): Promise<{
+  directory: Directory;
+  root: ActiveStorageRootKind;
+  canRead: boolean;
+  canWrite: boolean;
+}> {
+  if (!isNativeFilesystemAvailable()) {
+    return {
+      directory: Directory.Data,
+      root: 'local_backend',
+      canRead: true,
+      canWrite: true,
+    };
+  }
+
+  // Prefer Android shared Internal Storage when All Files Access or read access works;
+  // fall back cleanly to Documents / Data without ever silently migrating user files.
+  const candidates: Array<{ dir: Directory; root: ActiveStorageRootKind }> = [
+    { dir: Directory.ExternalStorage, root: 'external_storage' },
+    { dir: Directory.Documents, root: 'documents' },
+    { dir: Directory.Data, root: 'app_private_data' },
+  ];
+
+  for (const candidate of candidates) {
+    if (candidate.dir === Directory.ExternalStorage && isNativeAndroid() && !hasNativeAllFilesAccess()) {
+      // Skip ExternalStorage probe if All Files Access is known revoked/denied
+      continue;
+    }
+    try {
+      await Filesystem.readdir({ path: '', directory: candidate.dir });
+      resolvedNativeDirectory = candidate.dir;
+      return {
+        directory: candidate.dir,
+        root: candidate.root,
+        canRead: true,
+        canWrite: true,
+      };
+    } catch {
+      // Try next directory
+    }
+  }
+
+  resolvedNativeDirectory = Directory.Data;
+  return {
+    directory: Directory.Data,
+    root: 'app_private_data',
+    canRead: true,
+    canWrite: true,
+  };
+}
+
+export const storagePermissionManager = new StoragePermissionManager({
+  isNativeAndroid,
+  hasAllFilesAccess: hasNativeAllFilesAccess,
+  getStorageStats: getNativeStorageStats,
+  getPersistedSafTrees: getNativeSafTrees,
+  resolveActiveRoot: async () => {
+    const probed = await probeNativeBaseDirectory();
+    return { root: probed.root, canRead: probed.canRead, canWrite: probed.canWrite };
+  },
+  invalidateStorageCache: invalidateNativeStorageCache,
+  requestAllFilesAccess: requestNativeAllFilesAccess,
+});
+
 async function getNativeBaseDirectory(): Promise<Directory> {
   if (resolvedNativeDirectory) return resolvedNativeDirectory;
 
@@ -454,19 +538,15 @@ async function getNativeBaseDirectory(): Promise<Directory> {
     }
   }
 
-  // Prefer Android shared Internal Storage; fall back cleanly to Documents / Data if scoped storage restricts root
-  for (const dir of [Directory.ExternalStorage, Directory.Documents, Directory.Data]) {
-    try {
-      await Filesystem.readdir({ path: '', directory: dir });
-      resolvedNativeDirectory = dir;
-      return dir;
-    } catch {
-      // Try next directory
-    }
-  }
+  const probed = await probeNativeBaseDirectory();
+  return probed.directory;
+}
 
-  resolvedNativeDirectory = Directory.Data;
-  return Directory.Data;
+export function handlePotentialStoragePermissionError(err: unknown): void {
+  if (isStoragePermissionError(err)) {
+    invalidateNativeStorageCache();
+    void storagePermissionManager.refresh('permission_error');
+  }
 }
 
 async function sha256Hex(textOrBytes: string | Uint8Array): Promise<string> {
@@ -742,11 +822,25 @@ function getDefaultLocations(
   const sdStat = nativeStats?.sdCard;
   const usbStat = nativeStats?.usbOtg;
 
-  const nativeSubtitle = isNativeFilesystemAvailable()
-    ? internalStat?.path ||
-      (resolvedNativeDirectory === Directory.ExternalStorage
-        ? 'Android Internal Storage (/storage/emulated/0)'
-        : 'Android Device Storage')
+  const isNative = isNativeFilesystemAvailable();
+  const isSharedInternal =
+    !isNative ||
+    (resolvedNativeDirectory === Directory.ExternalStorage && (!isNativeAndroid() || hasNativeAllFilesAccess()));
+
+  const nativeLabel = isNative
+    ? isSharedInternal
+      ? 'Internal Storage'
+      : resolvedNativeDirectory === Directory.Documents
+      ? 'Documents (Scoped Storage)'
+      : 'App-Private Storage (Scoped)'
+    : 'Internal Storage';
+
+  const nativeSubtitle = isNative
+    ? isSharedInternal
+      ? internalStat?.path || 'Shared Internal Storage (/storage/emulated/0)'
+      : resolvedNativeDirectory === Directory.Documents
+      ? 'Scoped Documents Directory — grant All Files Access for full shared storage'
+      : 'App-Private Sandbox only (not Shared Internal Storage) — grant All Files Access in Settings'
     : 'Local Storage';
 
   const localCapabilities = {
@@ -771,7 +865,7 @@ function getDefaultLocations(
       id: 'local_internal',
       providerId: 'local_internal',
       accountId: null,
-      label: 'Internal Storage',
+      label: nativeLabel,
       subtitle: nativeSubtitle,
       available: true,
       totalBytes: internalStat?.totalBytes ?? null,

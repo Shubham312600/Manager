@@ -1,47 +1,40 @@
-# Bug & Security Audit Report
+# Bug & Security Audit Report — ZManager v2.2.0 (`versionCode 16`)
 
-> Conducted via direct code inspection, automated security integration testing (`server/lib/securityHardening.test.ts`), static & bridge unit testing (`src/lib/apkReleaseConfig.test.ts`, `src/lib/spreadsheetWorkbook.test.ts`, `src/lib/androidNativeFeatures.test.ts`), `npm audit --omit=dev`, and live browser verification on `http://localhost:3000`.
->
-> **Release:** `v1.4.0` (`versionCode 11`)
+> Verified via direct code inspection, automated security & reliability tests (`npm test` — 151/151 passing), Firestore rules linting (`npx eslint firestore.rules` — exit 0), dependency audit (`npm audit --omit=dev` — 0 vulnerabilities), and headless Chromium browser checks on `http://localhost:3000`.
 
 ---
 
-## 1. Security Vulnerabilities — Remediation Status
+## 1. Security Vulnerabilities & Hardening Controls (Cumulative through `v2.2.0`)
 
-| ID | Severity | Location | Finding | Status (v1.4.0) | Verification Evidence |
+| ID | Severity | Location | Finding / Requirement | Status (`v2.2.0`) | Verification Evidence |
 |---|---|---|---|---|---|
-| **SEC-01** | **CRITICAL** | `server.ts`, `server/lib/authMiddleware.ts` | **Unauthenticated Destructive & Privileged API** | **IMPLEMENTED AND TESTED** | HMAC-SHA256 signed session tokens, constant-time `ADMIN_PASSCODE`, Firebase RS256 ID token verification, token revocation, `requireAuth`, `requireAdmin`, sliding-window rate limiters (`429` + `Retry-After`). Verified in `securityHardening.test.ts` and live `401` PoC. |
-| **SEC-02** | **CRITICAL** | `android/app/src/main/java/com/nexus/filemanager/MainActivity.java` | **Unrestricted Native JavaScript Bridge** | **IMPLEMENTED, NOT DEVICE-TESTED** | `isTrustedWebViewOrigin()` guards every `@JavascriptInterface` (including new WorkManager & MediaStore methods), hardened WebView flags, canonical approved-root enforcement. Statically verified by `apkReleaseConfig.test.ts`. |
-| **SEC-03** | **CRITICAL** | `android/app/src/main/res/xml/file_paths.xml` | **Global Filesystem FileProvider Exposure** | **IMPLEMENTED, NOT DEVICE-TESTED** | Removed `<root-path>`; narrowly scoped FileProvider paths with temporary URI read grants. Verified by `apkReleaseConfig.test.ts`. |
-| **SEC-04** | **HIGH** | `server/lib/archiveService.ts`, `package.json` | **Decompression Bomb & Vulnerable `tar <=8.0.1` Advisories** | **IMPLEMENTED AND TESTED** | Upgraded `tar` to `8.1.8` (plus `"tar": "$tar"` override), enabled `strict: true` on `tar.t`/`tar.x`, streaming decompression guard, `AbortSignal` cancellation, ZIP Slip & symlink rejection, and isolated staging rollback leaving zero partial files. Verified by `securityHardening.test.ts` and `npm audit --omit=dev` (0 advisories). |
-| **SEC-05** | **HIGH** | `package.json`, `src/lib/spreadsheetWorkbook.ts`, `OfficeDocumentEditors.tsx`, `AppBuilderView.tsx` | **Unmaintained Vulnerable `xlsx` Dependency (Prototype Pollution / ReDoS)** | **IMPLEMENTED AND TESTED** | Completely removed `xlsx` from `package.json` & `package-lock.json`; migrated all `.xlsx`/`.csv`/`.tsv` parsing and writing to `exceljs@4.4.0` with workbook byte/sheet/row/column bounds and patched transitive overrides (`unzipper@^0.12.5`, `glob@^14.0.9`, `uuid@^11.1.1`). Verified by `spreadsheetWorkbook.test.ts` and `npm audit --omit=dev` (0 advisories). |
-| **SEC-06** | **HIGH** | `server/lib/security.ts`, `server/lib/cloudAndBackupService.ts`, `BackgroundSyncWorker.java` | **WebDAV & Background Sync SSRF / DNS Rebinding** | **IMPLEMENTED AND TESTED** | Async DNS-resolved `safeOutboundFetch` blocking loopback, metadata, link-local, RFC1918, IPv6, and `::ffff:` mapped addresses across manual redirects; mirrored HTTPS + InetAddress SSRF checks in `BackgroundSyncWorker.java`. Verified in `securityHardening.test.ts` and `androidNativeFeatures.test.ts`. |
-| **SEC-07** | **HIGH** | `server.ts` | **Upload Memory Exhaustion DoS** | **IMPLEMENTED AND TESTED** | Streaming `multer.diskStorage` with per-file/total/count limits, `fs.statfs` quota enforcement, filename sanitization, and `finally` temp cleanup. |
-| **SEC-08** | **HIGH** | `.github/workflows/android-apk-release.yml`, `android/app/build.gradle` | **Ephemeral Release Signing Key Fallback** | **IMPLEMENTED AND TESTED** (Config) | Split PR/debug vs. tag-only fail-fast signed release pipeline, removed debug signing fallback for release, added `apksigner verify` and `SHA256SUMS.txt`. |
-| **SEC-09** | **MEDIUM** | `android/app/src/main/AndroidManifest.xml`, `network_security_config.xml` | **Insecure Manifest Defaults** | **IMPLEMENTED, NOT DEVICE-TESTED** | `allowBackup="false"`, global cleartext disabled, `@xml/network_security_config`, `<queries>`, `READ_MEDIA_VISUAL_USER_SELECTED`. |
-| **SEC-10** | **MEDIUM** | `server/lib/storageService.ts`, `server/lib/cloudAndBackupService.ts`, `src/types/fileManager.ts`, `src/components/CloudStorageView.tsx` | **Obsolete `cloud_sandbox` & `DEV_CLOUD_ROOT` Dead Code** | **IMPLEMENTED AND TESTED** | Removed `DEV_CLOUD_ROOT`, `dev_cloud` folder initialization, `cloud_sandbox` provider union types, and obsolete filters while keeping explicit runtime rejection of raw `cloud_sandbox` requests in both dev and prod. Verified in `securityHardening.test.ts`. |
+| **SEC-01** | **CRITICAL** | `server.ts`, `server/lib/authMiddleware.ts` | Unauthenticated API & Missing RBAC / Rate Limits | **FIXED & TESTED** | HMAC-SHA256 session tokens, constant-time `ADMIN_PASSCODE`, Firebase RS256 verification, revocation, `requireAuth`/`requireAdmin`, per-IP sliding-window rate limits (`429` + `Retry-After`). |
+| **SEC-02** | **CRITICAL** | `OriginValidator.java`, `MainActivity.java` | Loose WebView Origin Check & Unprotected Bridge / Navigation | **FIXED & TESTED (Static/JUnit); NOT DEVICE-TESTED** | Centralized `OriginValidator` strict `(scheme, host, effectivePort)` tuple matching; strict prod vs `BuildConfig.DEBUG` allowlist split; `OriginGuardingWebViewClient` on Capacitor WebView; `MIXED_CONTENT_NEVER_ALLOW`; every `@JavascriptInterface` method origin-gated. |
+| **SEC-03** | **CRITICAL** | `android/app/src/main/res/xml/file_paths.xml`, `MainActivity.java` | Unrestricted FileProvider & Overwriting External Staging | **FIXED (Static); NOT DEVICE-TESTED** | Removed `<root-path>`; `stageBase64ForExternalOpen` writes non-overwriting unique staged files and returns scoped `FileProvider` `content://` URIs. |
+| **SEC-04** | **HIGH** | `server/lib/archiveService.ts`, `package.json` | Decompression Bomb & Vulnerable `tar` Advisories | **FIXED & TESTED** | Patched `tar@8.1.8` (`strict: true`), streaming decompression bomb guard, `AbortSignal` cancellation, ZIP Slip & symlink rejection, atomic staging rollback. |
+| **SEC-05** | **HIGH** | `package.json`, `src/lib/spreadsheetWorkbook.ts` | Vulnerable `xlsx` Dependency | **FIXED & TESTED** | Removed `xlsx` completely; migrated to `exceljs@4.4.0`; `npm audit --omit=dev` = 0 vulnerabilities. |
+| **SEC-06** | **HIGH** | `server/lib/security.ts`, `cloudAndBackupService.ts`, `BackgroundSyncWorker.java` | SSRF / DNS Rebinding on WebDAV & Background Sync | **FIXED & TESTED** | Async DNS-resolved `safeOutboundFetch` blocking private/loopback/metadata/link-local/IPv6-mapped ranges across redirects; mirrored checks in `BackgroundSyncWorker.java`. |
+| **SEC-07** | **HIGH** | `server.ts` | Upload Memory Exhaustion DoS | **FIXED & TESTED** | Streaming `multer.diskStorage`, per-file/total/count caps, `fs.statfs` quota checks, guaranteed temp cleanup. |
+| **SEC-08** | **HIGH** | `.github/workflows/ci.yml`, `.github/workflows/android-apk-release.yml`, `build.gradle` | Branch-Triggered Releases & Ephemeral Signing Fallbacks | **FIXED & TESTED (Config)** | Removed `publish-branch-release`; separated CI (debug artifact only) from tag-only fail-closed signed releases (`apksigner verify --verbose --print-certs`, `SHA256SUMS.txt`, cross-file version verification). |
+| **SEC-09** | **HIGH** | `capacitor.config.ts`, `main/res/xml/network_security_config.xml`, `debug/res/xml/network_security_config.xml` | Cleartext Traffic & Mixed Content in Release Config | **FIXED & TESTED (Static); NOT DEVICE-TESTED** | Production `network_security_config.xml` sets `cleartextTrafficPermitted="false"` with zero cleartext exceptions; dev loopback isolated to `debug/res/xml/network_security_config.xml`; `capacitor.config.ts` defaults to `cleartext: false`, `allowMixedContent: false`, `webContentsDebuggingEnabled: false`. |
+| **SEC-10** | **HIGH** | `SecureCredentialStore.java`, `standaloneCloudEngine.ts`, `cloudAndBackupService.ts`, `ConnectedProvidersSection.tsx` | Unencrypted Credential Storage & Silent HTTP WebDAV Downgrade | **FIXED & TESTED (TS/Static); NOT DEVICE-TESTED (Android Keystore)** | Hardware-backed `AndroidKeyStore` AES-256-GCM vault with unique 12-byte IVs and `(providerId, accountId)` AAD; explicit `REAUTH_REQUIRED` on invalidation; browser-only secrets never written to `localStorage`/`sessionStorage`; HTTP WebDAV blocked by default unless user explicitly opts in (`allowInsecureHttp: true`), and silent HTTPS→HTTP downgrade is blocked. |
+| **SEC-11** | **HIGH** | `LanShareServer.java`, `server/lib/lanShareService.ts`, `NetworkToolsWorkspace.tsx`, `App.tsx` | Broad `0.0.0.0` Bind, Root Sharing & Unbounded HTTP Parsing on LAN Share | **FIXED & TESTED (Node Live HTTP/Static); NOT DEVICE-TESTED (Java)** | Blocks root/empty sharing; binds directly to private RFC1918 Wi-Fi/Ethernet interface (excludes cellular/VPN/Docker/loopback/link-local); bounded concurrency (`503`); request-line (`2048` → `414`) & header (`32`/`8192` → `431`) limits; `GET`/`HEAD` only (`405`); per-IP token failure throttling (`8/60s` → `429`); 15m idle timeout; paginated HTML (`100/page`); symlink filtering; 512 MB cap (`413`); immediate socket cleanup + persistent active-share Stop banner. |
+| **SEC-12** | **MEDIUM** | `MainActivity.java`, `ApkInspector.java`, `InstalledAppsManager.java` | Missing SAF Write-Grant Checks, Loose Package Names & Raw Path Leaks | **FIXED & TESTED (Static); NOT DEVICE-TESTED** | Enforces `isPersistedSafContentUri(uri, requireWrite)`, `MAX_SAF_ITEMS = 5000`, `VALID_PACKAGE_NAME`/`VALID_ACTIVITY_NAME` regex validation, and sanitized structured errors without raw stack/path leakage. |
+| **SEC-13** | **MEDIUM** | `firestore.rules`, `firebase-blueprint.json`, `firestoreSyncService.ts` | Obsolete `cloud_sandbox` Allowed in Firestore Rules | **FIXED, TESTED & DEPLOYED** | Removed `cloud_sandbox` from Firestore rules & blueprint; `npx eslint firestore.rules` exit 0; rules deployed; legacy records safely normalized as `legacy_unsupported`. |
 
 ---
 
 ## 2. Third-Party Dependency Audit (`npm audit --omit=dev`)
 
-Executed directly against `package-lock.json` after upgrading `tar` to `8.1.8`, replacing `xlsx` with `exceljs@4.4.0`, and pinning patched transitive overrides (`tar`, `unzipper@^0.12.5`, `glob@^14.0.9`, `uuid@^11.1.1`):
-
-- **Critical:** `0`
-- **High:** `0`
-- **Moderate:** `0`
-- **Low:** `0`
-- **Total:** **`found 0 vulnerabilities`**
+- **Command:** `npm audit --omit=dev`
+- **Exit Code:** `0`
+- **Result:** **`found 0 vulnerabilities`** (0 critical, 0 high, 0 moderate, 0 low)
 
 ---
 
-## 3. Functional Bugs — Resolution Status
+## 3. Reliability Bugs Resolved in `v2.2.0`
 
-| ID | Severity | Location | Bug Description | Status (v1.4.0) |
-|---|---|---|---|---|
-| **BUG-01** | **HIGH** | Root / `package-lock.json` | Missing/stale `package-lock.json` broke reproducible CI installs. | **IMPLEMENTED AND TESTED** (synced for v1.4.0) |
-| **BUG-02** | **HIGH** | `src/lib/api.ts`, `src/App.tsx` | Web frontend silently fell back to mock `localStorage` when local backend was stopped. | **IMPLEMENTED AND TESTED** (displays `BackendConnectionError` + Retry) |
-| **BUG-03** | **HIGH** | `src/App.tsx` | SD Card / USB OTG always rendered `UnavailableRemovableStorageView` even when mounted. | **IMPLEMENTED AND TESTED** |
-| **BUG-04** | **MEDIUM** | `server/lib/storageService.ts`, `src/components/CloudStorageView.tsx` | Obsolete `cloud_sandbox` / `DEV_CLOUD_ROOT` code remained after v1.3.1 cleanup. | **IMPLEMENTED AND TESTED** (removed cleanly; `standaloneStorage.ts` preserved) |
-| **BUG-05** | **MEDIUM** | `MainActivity.java`, `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MediaStoreIndexer.java` | Native Android WorkManager background sync and MediaStore indexing were missing. | **IMPLEMENTED, NOT DEVICE-TESTED** |
-| **BUG-06** | **LOW** | `src/components/SettingsView.tsx`, docs | Version strings and docs lagged behind releases. | **IMPLEMENTED AND TESTED** (synchronized to `v1.4.0` / `versionCode 11`) |
+| ID | Location | Issue Fixed | Status |
+|---|---|---|---|
+| **BUG-07** | `src/lib/standaloneStorage.ts`, `src/lib/storagePermissionManager.ts`, `src/App.tsx`, `src/components/SettingsView.tsx` | Cached native storage directory root stayed stale after All Files Access grant/revocation or SAF revoke, and `Directory.Data` was mislabeled as device shared storage. | **FIXED & TESTED** — Added `StoragePermissionManager`, cache invalidation on resume/SAF/error, denial cooldown, revoked SAF detection, SD/USB disconnect recovery, honest `App-Private Storage (Scoped)` labeling, and **Settings → Storage Access** UI. |
+| **BUG-08** | `package-lock.json` | Missing `package-lock.json` caused `apkReleaseConfig.test.ts` failure and blocked reproducible `npm ci`. | **FIXED & TESTED** — Generated synchronized `package-lock.json` for `v2.2.0`. |

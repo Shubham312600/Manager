@@ -18,8 +18,10 @@ import {
   Moon,
   PieChart,
   MemoryStick,
+  Radio,
   Search,
   Settings,
+  Square,
   Star,
   Sun,
   Trash2,
@@ -63,11 +65,17 @@ import type {
   AppAssociationMode,
   AppAssociationRecord,
   HandlerApp,
+  LanShareStatus,
   NavSection,
   StorageItem,
   StorageProviderId,
   UserPreferences,
 } from './types/fileManager';
+import {
+  invalidateNativeStorageCache,
+  storagePermissionManager,
+} from './lib/standaloneStorage';
+import { LAN_SHARE_STATUS_EVENT } from './components/tools/NetworkToolsWorkspace';
 import { HomeView } from './components/HomeView';
 import { FileBrowserPane, type ClipboardState } from './components/FileBrowserPane';
 import { BuiltInViewersModal, type ViewerKind } from './components/BuiltInViewersModal';
@@ -182,6 +190,8 @@ export const App: React.FC = () => {
     right: '',
   });
   const [safTrees, setSafTrees] = useState<NativeSafTree[]>(() => getNativeSafTrees());
+  const [activeLanShare, setActiveLanShare] = useState<LanShareStatus | null>(null);
+  const [stoppingLanShare, setStoppingLanShare] = useState(false);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const viewerCloseGuardRef = useRef<(() => boolean) | null>(null);
@@ -263,15 +273,65 @@ export const App: React.FC = () => {
     refreshOverview();
   }, [refreshOverview]);
 
-  // Refresh real Android storage stats & files when returning from system settings (e.g. All Files Access)
+  // Poll/sync active LAN HTTP Share status so a persistent banner with Stop Sharing stays visible everywhere
+  useEffect(() => {
+    let cancelled = false;
+    const syncLan = async () => {
+      try {
+        const res = await api.toolsLanShareStatus();
+        if (!cancelled) {
+          setActiveLanShare(res.status);
+        }
+      } catch {
+        // ignore if unreachable
+      }
+    };
+    void syncLan();
+    const onLanEvent = (ev: Event) => {
+      const custom = ev as CustomEvent<LanShareStatus>;
+      if (custom.detail && typeof custom.detail.active === 'boolean') {
+        setActiveLanShare(custom.detail);
+      }
+    };
+    window.addEventListener(LAN_SHARE_STATUS_EVENT, onLanEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(LAN_SHARE_STATUS_EVENT, onLanEvent);
+    };
+  }, []);
+
+  const handleStopActiveLanShare = useCallback(async () => {
+    setStoppingLanShare(true);
+    try {
+      const res = await api.toolsLanShareStop();
+      setActiveLanShare(res.status);
+      window.dispatchEvent(new CustomEvent(LAN_SHARE_STATUS_EVENT, { detail: res.status }));
+      notify('LAN share server stopped and access token revoked.', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to stop LAN share.', 'error');
+    } finally {
+      setStoppingLanShare(false);
+    }
+  }, [notify]);
+
+  // Refresh real Android storage stats, invalidate cached handles & detect revocations when returning from system settings
   useEffect(() => {
     const offResume = onNativeResume(() => {
-      setSafTrees(getNativeSafTrees());
+      invalidateNativeStorageCache();
+      void storagePermissionManager.refresh('resume').then((snap) => {
+        setSafTrees(snap.safTrees);
+        if (snap.recoveryMessage && (snap.permissionState === 'revoked' || snap.revokedSafUris.length > 0)) {
+          notify(snap.recoveryMessage, 'error');
+        }
+      });
       void refreshOverview();
       setBrowserRefreshTick((t) => t + 1);
     });
     const offSaf = onNativeSafTreeGranted(() => {
-      setSafTrees(getNativeSafTrees());
+      invalidateNativeStorageCache();
+      void storagePermissionManager.refresh('saf_grant').then((snap) => {
+        setSafTrees(snap.safTrees);
+      });
       notify('Folder access granted via Android Storage Access Framework', 'success');
       void refreshOverview();
     });
@@ -915,6 +975,36 @@ export const App: React.FC = () => {
             retrying={retryingConnection}
             onRetry={handleRetryBackendConnection}
           />
+        )}
+
+        {/* Persistent Active LAN HTTP Share Indicator Banner (Visible across all screens with 1-click Stop) */}
+        {activeLanShare?.active && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="bg-amber-500/15 dark:bg-amber-950/70 border-b border-amber-300 dark:border-amber-500/40 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Radio className="w-4 h-4 text-emerald-600 dark:text-emerald-400 animate-pulse shrink-0" />
+              <span className="font-bold">LAN HTTP Share Active (Unencrypted · Read-Only):</span>
+              <span className="font-mono truncate">
+                /{activeLanShare.folderPath}
+                {activeLanShare.activeInterface ? ` · ${activeLanShare.activeInterface}` : ''}
+                {activeLanShare.bindAddress && activeLanShare.port
+                  ? ` (${activeLanShare.bindAddress}:${activeLanShare.port})`
+                  : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={stoppingLanShare}
+              onClick={() => void handleStopActiveLanShare()}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <Square className="w-3 h-3" />
+              {stoppingLanShare ? 'Stopping…' : 'Stop Sharing'}
+            </button>
+          </div>
         )}
 
         {/* Active Screen Viewport */}

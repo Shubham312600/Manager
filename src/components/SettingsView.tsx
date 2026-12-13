@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Cloud,
   CloudDownload,
   CloudUpload,
   DatabaseBackup,
+  FolderKey,
   FolderX,
+  HardDrive,
   Layers,
   LogOut,
   Mail,
   Moon,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
@@ -19,7 +23,13 @@ import {
 } from 'lucide-react';
 import { useFirebase } from '../context/FirebaseContext';
 import { api } from '../lib/api';
-import { checkNativeRootAvailability } from '../lib/capacitorNative';
+import {
+  checkNativeRootAvailability,
+  releaseNativeSafTree,
+  requestNativeSafTree,
+} from '../lib/capacitorNative';
+import { storagePermissionManager } from '../lib/standaloneStorage';
+import type { StorageAccessSnapshot } from '../lib/storagePermissionManager';
 import {
   AVAILABLE_HANDLERS,
   buildFileTypeKey,
@@ -49,7 +59,13 @@ interface SettingsViewProps {
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type SettingsTab = 'general' | 'cloud_sync' | 'app_associations' | 'backup' | 'root_security';
+type SettingsTab =
+  | 'general'
+  | 'storage_access'
+  | 'cloud_sync'
+  | 'app_associations'
+  | 'backup'
+  | 'root_security';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   preferences,
@@ -102,6 +118,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmRootEnable, setConfirmRootEnable] = useState(false);
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [newExcluded, setNewExcluded] = useState('');
+  const [storageAccess, setStorageAccess] = useState<StorageAccessSnapshot>(() =>
+    storagePermissionManager.getSnapshot()
+  );
+  const [refreshingStorage, setRefreshingStorage] = useState(false);
+
+  useEffect(() => {
+    const unsub = storagePermissionManager.subscribe((snap) => setStorageAccess(snap));
+    void storagePermissionManager.refresh('manual');
+    return unsub;
+  }, []);
 
   const loadAux = useCallback(async () => {
     try {
@@ -308,6 +334,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {(
           [
             { id: 'general', label: 'General & Theme', icon: SlidersHorizontal },
+            { id: 'storage_access', label: 'Storage Access', icon: HardDrive },
             { id: 'cloud_sync', label: 'Firebase Sync', icon: Cloud },
             { id: 'app_associations', label: 'App Associations', icon: Layers },
             { id: 'backup', label: 'Backup & Restore', icon: DatabaseBackup },
@@ -344,7 +371,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch seamlessly between Light, Dark, or System appearance (v2.1.0).
+                Switch seamlessly between Light, Dark, or System appearance (v2.2.0).
               </div>
             </div>
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">
@@ -473,6 +500,181 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </select>
           </div>
         </section>
+      )}
+
+      {/* TAB: STORAGE ACCESS & PERMISSIONS */}
+      {tab === 'storage_access' && (
+        <div className="space-y-5">
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                  Active Storage Location &amp; Permissions
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Inspect your active storage scope, read/write access, and persisted Android SAF grants.
+                  Switching storage permissions never automatically moves or deletes your files.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={refreshingStorage}
+                onClick={async () => {
+                  setRefreshingStorage(true);
+                  try {
+                    const snap = await storagePermissionManager.refresh('manual');
+                    setStorageAccess(snap);
+                    onNotify(`Storage access refreshed: ${snap.activeLocationLabel}`, 'success');
+                  } finally {
+                    setRefreshingStorage(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingStorage ? 'animate-spin' : ''}`} />
+                Refresh Permissions
+              </button>
+            </div>
+
+            {storageAccess.recoveryMessage && (
+              <div
+                role="alert"
+                className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>{storageAccess.recoveryMessage}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5">
+                <div className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                  Active Storage Root
+                </div>
+                <div className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                  {storageAccess.activeLocationLabel}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                  {storageAccess.activeLocationDescription}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5">
+                <div className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                  Read / Write Capability
+                </div>
+                <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+                  {storageAccess.readWriteCapability === 'read_write'
+                    ? 'Read & Write'
+                    : storageAccess.readWriteCapability === 'read_only'
+                    ? 'Read-Only'
+                    : 'Restricted'}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Last checked {formatRelativeTime(storageAccess.lastCheckedAt)} ({storageAccess.lastRefreshReason.replace(/_/g, ' ')})
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3.5">
+                <div className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 font-semibold">
+                  Permission Status
+                </div>
+                <div className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                  {storageAccess.permissionState === 'granted_all_files'
+                    ? 'All Files Access Granted'
+                    : storageAccess.permissionState === 'scoped_documents'
+                    ? 'Scoped Documents Access'
+                    : storageAccess.permissionState === 'revoked'
+                    ? 'Revoked — Re-grant Required'
+                    : storageAccess.permissionState === 'app_private_only'
+                    ? 'App-Private Only (Scoped)'
+                    : 'Local Workspace Active'}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  SD Card: {storageAccess.sdCardAvailable ? 'Mounted' : 'Not detected'} · USB OTG:{' '}
+                  {storageAccess.usbOtgAvailable ? 'Mounted' : 'Not detected'}
+                </p>
+              </div>
+            </div>
+
+            {storageAccess.isNativeAndroid && (
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                {!storageAccess.hasAllFilesAccess && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = storagePermissionManager.requestAllFilesAccess(true);
+                      if (!res.prompted) {
+                        onNotify(res.reason || 'Unable to open Android All Files Access settings.', 'error');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <FolderKey className="w-3.5 h-3.5" />
+                    Grant / Re-grant All Files Access
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const launched = requestNativeSafTree();
+                    if (!launched) {
+                      onNotify('Android SAF folder picker is unavailable on this platform.', 'error');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Grant Folder via Android SAF
+                </button>
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Persisted SAF Folder Grants ({storageAccess.safTrees.length})
+              </span>
+            </div>
+            {storageAccess.safTrees.length === 0 ? (
+              <div className="p-6 text-xs text-slate-500 dark:text-slate-400">
+                {storageAccess.isNativeAndroid
+                  ? 'No Storage Access Framework (SAF) folder trees persisted yet. Use "Grant Folder via Android SAF" above to grant scoped access to external SD cards, USB drives, or specific folders.'
+                  : 'Persisted Android SAF grants appear here when running inside the native Android APK.'}
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                {storageAccess.safTrees.map((tree) => (
+                  <li key={tree.uri} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {tree.label}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                        {tree.canRead ? 'Read' : 'No Read'} · {tree.canWrite ? 'Write' : 'Read-Only'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = releaseNativeSafTree(tree.uri);
+                        if (ok) {
+                          const snap = await storagePermissionManager.refresh('saf_revoke');
+                          setStorageAccess(snap);
+                          onNotify(`Released SAF grant for "${tree.label}"`, 'info');
+                        } else {
+                          onNotify('Unable to release SAF folder grant.', 'error');
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 font-semibold hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                    >
+                      Release Grant
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
       )}
 
       {/* TAB 2: FIREBASE CLOUD SYNC */}
@@ -605,15 +807,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <li key={bm.id} className="px-5 py-3 flex items-center justify-between gap-2 text-xs">
                         <button
                           type="button"
+                          disabled={bm.isLegacyUnsupported}
                           onClick={() => {
+                            if (bm.isLegacyUnsupported) {
+                              onNotify(
+                                `Legacy bookmark provider "${bm.legacyProviderId || 'unknown'}" is no longer supported. You can delete this bookmark safely.`,
+                                'info'
+                              );
+                              return;
+                            }
                             if (bm.providerId === 'cloud_gdrive' && bm.driveFolderId && onOpenGoogleDriveFolder) {
                               onOpenGoogleDriveFolder(bm.driveFolderId, bm.label);
                             }
                           }}
-                          className="text-left min-w-0 flex-1 hover:text-blue-600 dark:hover:text-blue-400"
+                          className="text-left min-w-0 flex-1 hover:text-blue-600 dark:hover:text-blue-400 disabled:opacity-60"
                         >
-                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                            {bm.label}
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate flex items-center gap-1.5">
+                            <span>{bm.label}</span>
+                            {bm.isLegacyUnsupported && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
+                                Legacy Unsupported
+                              </span>
+                            )}
                           </div>
                           <div className="text-slate-500 font-mono truncate">{bm.targetPath}</div>
                         </button>

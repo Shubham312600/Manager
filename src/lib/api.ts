@@ -13,6 +13,7 @@ import type {
   FavoriteEntry,
   FileCompareResult,
   FolderViewConfig,
+  LanShareStatus,
   ManualOrderRecord,
   OfflineCacheEntry,
   OperationRecord,
@@ -355,7 +356,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.1.0' };
+      return { ok: true, version: '2.2.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -1269,6 +1270,7 @@ export const api = {
     hostKeyFingerprint?: string;
     acknowledgeInsecureFtp?: boolean;
     allowLocalNetwork?: boolean;
+    allowInsecureHttp?: boolean;
   }) =>
     withFallback(
       () =>
@@ -1287,6 +1289,7 @@ export const api = {
       username?: string;
       password?: string;
       allowLocalNetwork?: boolean;
+      allowInsecureHttp?: boolean;
     }
   ) =>
     withFallback(
@@ -2146,41 +2149,14 @@ export const api = {
 
   toolsLanShareStatus: () =>
     withFallback(
-      () =>
-        request<{
-          status: {
-            active: boolean;
-            folderPath: string | null;
-            port: number | null;
-            token: string | null;
-            urls: string[];
-            primaryUrl: string | null;
-            startedAt: number | null;
-            expiresAt: number | null;
-            downloadsCount: number;
-            requestsCount: number;
-          };
-        }>('/api/tools/lan-share/status'),
+      () => request<{ status: LanShareStatus }>('/api/tools/lan-share/status'),
       () => standaloneToolsApi.toolsLanShareStatus()
     ),
 
   toolsLanShareStart: (payload: { folderPath: string; port?: number; ttlMinutes?: number }) =>
     withFallback(
       () =>
-        request<{
-          status: {
-            active: boolean;
-            folderPath: string | null;
-            port: number | null;
-            token: string | null;
-            urls: string[];
-            primaryUrl: string | null;
-            startedAt: number | null;
-            expiresAt: number | null;
-            downloadsCount: number;
-            requestsCount: number;
-          };
-        }>('/api/tools/lan-share/start', {
+        request<{ status: LanShareStatus }>('/api/tools/lan-share/start', {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
@@ -2189,21 +2165,7 @@ export const api = {
 
   toolsLanShareStop: () =>
     withFallback(
-      () =>
-        request<{
-          status: {
-            active: boolean;
-            folderPath: string | null;
-            port: number | null;
-            token: string | null;
-            urls: string[];
-            primaryUrl: string | null;
-            startedAt: number | null;
-            expiresAt: number | null;
-            downloadsCount: number;
-            requestsCount: number;
-          };
-        }>('/api/tools/lan-share/stop', { method: 'POST' }),
+      () => request<{ status: LanShareStatus }>('/api/tools/lan-share/stop', { method: 'POST' }),
       () => standaloneToolsApi.toolsLanShareStop()
     ),
 };

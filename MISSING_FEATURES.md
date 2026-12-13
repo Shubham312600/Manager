@@ -1,30 +1,29 @@
-# Missing & Incomplete Features Analysis
+# Missing & Incomplete Features Analysis — ZManager v2.2.0 (`versionCode 16`)
 
-> Updated for **v1.3.0 (`versionCode 9`)** against `MASTER_SPECIFICATION_Android_File_Manager_Complete.md`.
-
----
-
-## 1. Completed in v1.3.0 (Previously Missing / Broken / Partial)
-
-All high-priority audit targets for `v1.3.0` have been implemented and verified:
-
-1. **Backend Authentication, RBAC & Rate Limiting** (`server/lib/authMiddleware.ts`, `server.ts`, `src/lib/api.ts`) — **DONE**
-2. **Streaming Disk-Backed Uploads & Storage Quota Checks** (`server.ts`) — **DONE**
-3. **SSRF-Safe Full WebDAV Client (`PROPFIND`/`GET`/`PUT`/`MKCOL`/`MOVE`/`DELETE`) & UI** (`server/lib/security.ts`, `server/lib/cloudAndBackupService.ts`, `src/components/CloudStorageView.tsx`) — **DONE**
-4. **Streaming Decompression Bomb Protection, Atomic Staging, Cancellation & Native GZIP (`.gz`)** (`server/lib/archiveService.ts`, `src/components/ArchiveTools.tsx`) — **DONE**
-5. **Hardened Native Android JS Bridge, Scoped FileProvider, Network Security Config, SAF & Real `PackageManager` App Associations** (`MainActivity.java`, `file_paths.xml`, `AndroidManifest.xml`, `network_security_config.xml`, `capacitorNative.ts`, `appAssociationEngine.ts`, `OpenWithModal.tsx`, `AdvancedToolsViews.tsx`, `SettingsView.tsx`, `App.tsx`) — **DONE** *(Android on-device QA pending JDK/Android SDK)*
-6. **Recent Files Clear Action, Root Risk Confirmation Modal, Removable Storage Browsing & Version Bump (`1.3.0` / `versionCode 9`)** — **DONE**
-7. **Hardened Production Android Release CI Workflow & Reproducible `package-lock.json`** (`.github/workflows/android-apk-release.yml`, `android/app/build.gradle`) — **DONE**
+> Updated for **`v2.2.0` (`versionCode 16`)** following completion of Master File 1 (Security, Native Android Hardening, Reliability, Documentation & Release Engineering).
 
 ---
 
-## 2. Remaining Unimplemented or Environment-Blocked Features
+## 1. Completed in v2.2.0 (Master File 1)
 
-| Feature | Status | Reason / Blocker | Current Honest Handling |
+1. **Strict Native WebView Origin Validation & Navigation Guard** (`OriginValidator.java`, `MainActivity.java`, `capacitor.config.ts`, release & debug `network_security_config.xml`) — **DONE**
+2. **Android Keystore AES-256-GCM Credential Vault & Explicit WebDAV HTTP Opt-In / Downgrade Prevention** (`SecureCredentialStore.java`, `standaloneCloudEngine.ts`, `cloudAndBackupService.ts`, `ConnectedProvidersSection.tsx`) — **DONE**
+3. **Hardened Native & Node LAN HTTP Share Server + Persistent Active-Share UI Banner** (`LanShareServer.java`, `server/lib/lanShareService.ts`, `NetworkToolsWorkspace.tsx`, `App.tsx`) — **DONE**
+4. **Native Bridge SAF Write-Grant Enforcement, Package/Activity Validation & Non-Overwriting FileProvider Staging** (`MainActivity.java`, `ApkInspector.java`, `InstalledAppsManager.java`, `BackgroundSyncWorker.java`) — **DONE**
+5. **Complete `cloud_sandbox` Removal, Deployed Firestore Rules & Legacy Bookmark Compatibility** (`firestore.rules`, `firebase-blueprint.json`, `firestoreSyncService.ts`, `FirebaseContext.tsx`) — **DONE**
+6. **Storage Permission Lifecycle Manager, Cache Invalidation & Settings → Storage Access UI** (`storagePermissionManager.ts`, `standaloneStorage.ts`, `SettingsView.tsx`, `App.tsx`) — **DONE**
+7. **Canonical `v2.2.0` (`versionCode 16`) Synchronization, `package-lock.json` Generation & Strict CI vs. Signed Release Workflow Separation** (`.github/workflows/ci.yml`, `.github/workflows/android-apk-release.yml`) — **DONE**
+
+---
+
+## 2. Remaining Unimplemented, Deferred, or Environment-Blocked Items
+
+| Item | Status | Reason / Blocker | Honest Handling |
 |---|---|---|---|
-| **7Z / RAR / BZIP2 / XZ Archive Codecs** | BLOCKED BY ENVIRONMENT | Container and APK runtime lack `7z`, `unrar`, `bzip2`, and `xz` native CLI binaries or pure-JS/WASM decoders. | Explicitly reported as unsupported in `GET /api/archives/capabilities` and `ArchiveTools.tsx` (never simulated). |
-| **OneDrive / Dropbox / Amazon S3 / SFTP / SMB / FTPS / FTP Live Protocol Clients** | BLOCKED BY EXTERNAL CREDENTIALS / DRIVERS | Requires external OAuth client IDs (Azure AD, Dropbox) and native protocol drivers (`@aws-sdk/client-s3`, `ssh2`, SMB2/3). | Honestly labeled in Cloud Storage Provider Status matrix; `cloud_sandbox` blocked in production. |
-| **Google Drive Direct File Tree Browsing** | BLOCKED BY EXTERNAL CREDENTIALS | Requires user-configured Google Workspace OAuth Drive scopes. | Firebase Email/Password + Google Sign-In works; Drive file browser remains explicitly labeled pending OAuth Drive scope authorization. |
-| **Android Background WorkManager Sync & Native MediaStore Indexing** | NOT IMPLEMENTED | Requires native Kotlin/Java background service classes compiled and tested with Android SDK. | Foreground sync, duplicate scan, and storage analysis operate reliably in the Capacitor WebView + backend/standalone engines. |
-| **Local Android APK Build & Physical Device Testing** | BLOCKED BY ENVIRONMENT | No JDK (`java`/`javac`), `gradle`, or Android SDK (`ANDROID_HOME`) installed in this workspace container. | Statically validated via `apkReleaseConfig.test.ts`; ready to compile via GitHub Actions `.github/workflows/android-apk-release.yml` or local Android Studio. |
-| **Replace Unmaintained `xlsx` Dependency & Upgrade `tar`** | RECOMMENDED FOLLOW-UP | `npm audit --omit=dev` flags `tar <=8.0.1` (fixable) and `xlsx *` (no upstream npm fix). | Mitigated at runtime by server-side TAR pre-validation and avoiding untrusted server-side `.xlsx` parsing; recommended to swap `xlsx` for `exceljs` and upgrade `tar`. |
+| **Android APK Compilation (`assembleDebug` / `assembleRelease`)** | **INTENTIONALLY DEFERRED + NO SDK IN CONTAINER** | User explicitly instructed not to build the APK yet (`there are two more files to be sent then build the app`); container also has no JDK/Gradle/Android SDK. | All Java, Gradle, XML, and workflow changes are validated by static/unit tests and ready for compilation once remaining files arrive and build runs in CI/Android Studio. |
+| **Physical Android Device / Emulator QA** | **BLOCKED BY ENVIRONMENT** | Container provides Node.js + headless Chromium only (no Android emulator/device). | Native `OriginValidator`, `SecureCredentialStore`, `LanShareServer`, SAF/All Files Access transitions, WorkManager, and MediaStore must be verified on a real Android 11–15 device once APK is built. |
+| **GitHub Repository Branch Protection (`main`) & Signing Secrets** | **MANUAL REPO ADMIN ACTION** | GitHub branch rulesets and Actions secrets cannot be modified from local files. | Exact checklist documented in `README.md` and `KNOWN_LIMITATIONS.md`. |
+| **Git Commit & Release Tag (`v2.2.0`)** | **BLOCKED BY ENVIRONMENT** | `.git` is not initialized in `/app/applet`. | Version `2.2.0` (`versionCode 16`) is synchronized across all files ready for commit/tag in a Git clone. |
+| **7Z / RAR / BZIP2 / XZ Archive Codecs** | **BLOCKED BY CODECS** | No `7z`, `unrar`, `bzip2`, or `xz` binaries/WASM decoders bundled. | Reported honestly via `GET /api/archives/capabilities` and Archive UI. |
+| **OneDrive / Dropbox / Amazon S3 / SFTP / SMB / FTPS / FTP Live Clients** | **BLOCKED BY EXTERNAL CREDENTIALS / DRIVERS** | External OAuth apps and native protocol drivers not provisioned. | Honestly labeled `Requires Setup` without simulation; Google Drive + WebDAV are live. |
+| **Full APK v2/v3/v4 Cryptographic Verification & DEX Decompilation / FFmpeg Transcoding** | **PARTIAL BY DESIGN** | Browser/Node runtime parses v1 PKCS#7 certs, v2/v3 block markers, DEX headers, video thumbs, and lossless WAV trim without bundling FFmpeg or decompilers. | Disclosed honestly in `TOOL_IMPLEMENTATION_STATUS.md` and UI workspaces. |

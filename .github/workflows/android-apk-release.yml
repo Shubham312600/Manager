@@ -1,24 +1,17 @@
-name: Build & Release Android APK
+name: Release Signed Android APK
 
 on:
-  pull_request:
-    branches:
-      - main
-      - master
   push:
     tags:
       - 'v*'
-    branches:
-      - main
-      - master
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'GitHub Release tag (e.g. v2.1.0). Must match package.json version.'
-        required: false
-        default: ''
+        description: 'Semantic version tag (e.g. v2.2.0). Must match package.json, package-lock.json, build.gradle, CHANGELOG.md, and README.md.'
+        required: true
+        default: 'v2.2.0'
       prerelease:
-        description: 'Mark GitHub Release as a pre-release'
+        description: 'Mark GitHub Release as a pre-release (never marked latest)'
         required: false
         type: boolean
         default: false
@@ -27,257 +20,8 @@ permissions:
   contents: read
 
 jobs:
-  verify-and-debug-apk:
-    name: Lint, Test & Build Debug APK
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
-
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Install npm dependencies
-        shell: bash
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            echo "Error: package-lock.json is required for reproducible CI builds." >&2
-            exit 1
-          fi
-
-      - name: Type-check and run automated test suite
-        shell: bash
-        run: |
-          npm run lint
-          npm test
-
-      - name: Build production web bundle
-        env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
-        run: npm run build
-
-      - name: Sync Capacitor Android project
-        shell: bash
-        run: npx cap sync android
-
-      - name: Build Android Debug APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          fi
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: zmanager-android-debug-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/*.apk
-          retention-days: 14
-
-  publish-branch-release:
-    name: Publish Main Branch Release to GitHub Releases
-    needs: verify-and-debug-apk
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
-
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Install npm dependencies
-        shell: bash
-        run: npm ci --no-audit --no-fund
-
-      - name: Resolve version and signing mode
-        id: version
-        shell: bash
-        env:
-          SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          PKG_VERSION=$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('./package.json','utf8')).version);")
-          GRADLE_CODE=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionCode[\s\S]*?:\s*(\d+)/); console.log(m ? Number(m[1]) : 1);")
-          RUN_CODE="${GITHUB_RUN_NUMBER}"
-          VERSION_CODE=$(( RUN_CODE > GRADLE_CODE ? RUN_CODE : GRADLE_CODE ))
-
-          HAS_SECRETS="false"
-          if [[ -n "${SECRET_KEYSTORE_BASE64}" && -n "${SECRET_KEYSTORE_PASSWORD}" && -n "${SECRET_KEY_ALIAS}" && -n "${SECRET_KEY_PASSWORD}" ]]; then
-            HAS_SECRETS="true"
-          fi
-
-          echo "tag_name=v${PKG_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "has_signing_secrets=${HAS_SECRETS}" >> "$GITHUB_OUTPUT"
-
-      - name: Build production web bundle and sync Capacitor
-        env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
-        run: |
-          npm run build
-          npx cap sync android
-
-      - name: Build Android APK(s)
-        shell: bash
-        env:
-          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version_name }}
-          ANDROID_VERSION_CODE: ${{ steps.version.outputs.version_code }}
-          HAS_SIGNING_SECRETS: ${{ steps.version.outputs.has_signing_secrets }}
-          SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          fi
-
-          if [[ "${HAS_SIGNING_SECRETS}" == "true" ]]; then
-            KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/release-keystore.jks"
-            trap 'rm -f "${KEYSTORE_PATH}"' EXIT
-            printf '%s' "${SECRET_KEYSTORE_BASE64}" | tr -d ' \n\r\t' | base64 --decode > "${KEYSTORE_PATH}"
-            export ANDROID_KEYSTORE_PATH="${KEYSTORE_PATH}"
-            export ANDROID_KEYSTORE_PASSWORD="${SECRET_KEYSTORE_PASSWORD}"
-            export ANDROID_KEY_ALIAS="${SECRET_KEY_ALIAS}"
-            export ANDROID_KEY_PASSWORD="${SECRET_KEY_PASSWORD}"
-            cd android
-            chmod +x gradlew
-            ./gradlew assembleRelease assembleDebug --no-daemon
-          else
-            cd android
-            chmod +x gradlew
-            ./gradlew assembleDebug --no-daemon
-          fi
-
-      - name: Package release assets and generate SHA-256 checksums
-        shell: bash
-        env:
-          VER: ${{ steps.version.outputs.version_name }}
-          HAS_SIGNING_SECRETS: ${{ steps.version.outputs.has_signing_secrets }}
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-
-          DEBUG_APK=$(find android/app/build/outputs/apk/debug -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
-          if [[ -z "${DEBUG_APK}" ]]; then
-            echo "Error: Debug APK was not produced." >&2
-            exit 1
-          fi
-          cp "${DEBUG_APK}" "release-assets/zmanager-${VER}-debug.apk"
-
-          if [[ "${HAS_SIGNING_SECRETS}" == "true" ]]; then
-            RELEASE_APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n 1 || true)
-            if [[ -z "${RELEASE_APK}" ]]; then
-              echo "Error: Signed release APK was not produced." >&2
-              exit 1
-            fi
-            APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
-            if [[ -x "${APKSIGNER}" ]]; then
-              "${APKSIGNER}" verify --print-certs "${RELEASE_APK}"
-            else
-              echo "Error: apksigner not found at ${APKSIGNER}." >&2
-              exit 1
-            fi
-            cp "${RELEASE_APK}" "release-assets/zmanager-${VER}-release.apk"
-          fi
-
-          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
-          cat release-assets/SHA256SUMS.txt
-
-      - name: Upload APK release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: zmanager-android-main-${{ steps.version.outputs.version_name }}
-          path: release-assets/*
-          retention-days: 30
-
-      - name: Publish Signed Release to GitHub Releases
-        if: steps.version.outputs.has_signing_secrets == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: ZManager ${{ steps.version.outputs.tag_name }}
-          generate_release_notes: true
-          make_latest: true
-          files: |
-            release-assets/*.apk
-            release-assets/SHA256SUMS.txt
-          body: |
-            ## ZManager Android APK (${{ steps.version.outputs.tag_name }})
-
-            - **Release APK**: `zmanager-${{ steps.version.outputs.version_name }}-release.apk` (signed with production release keystore and verified via `apksigner`)
-            - **Debug APK**: `zmanager-${{ steps.version.outputs.version_name }}-debug.apk`
-            - **Checksums**: Verified in `SHA256SUMS.txt`
-
-      - name: Publish Debug APK Release to GitHub Releases
-        if: steps.version.outputs.has_signing_secrets != 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: ZManager ${{ steps.version.outputs.tag_name }}
-          generate_release_notes: true
-          make_latest: true
-          files: |
-            release-assets/*.apk
-            release-assets/SHA256SUMS.txt
-          body: |
-            ## ZManager Android APK (${{ steps.version.outputs.tag_name }})
-
-            - **Debug APK (Installable)**: `zmanager-${{ steps.version.outputs.version_name }}-debug.apk`
-            - **Checksums**: Verified in `SHA256SUMS.txt`
-            - **Signing Note**: Production release keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are not yet configured in GitHub repository secrets, so only the installable Debug APK is attached. Add those 4 secrets in **Settings → Secrets and variables → Actions** to automatically include a verified production-signed Release APK.
-
   release-signed-apk:
-    name: Build Signed Release APK & Publish GitHub Release
-    needs: verify-and-debug-apk
+    name: Verify, Build Signed Release APK & Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -291,6 +35,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -306,46 +51,7 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Install npm dependencies
-        shell: bash
-        run: npm ci --no-audit --no-fund
-
-      - name: Validate release version consistency
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          PKG_VERSION=$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('./package.json','utf8')).version);")
-          GRADLE_CODE=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionCode[\s\S]*?:\s*(\d+)/); console.log(m ? Number(m[1]) : 1);")
-          RUN_CODE="${GITHUB_RUN_NUMBER}"
-          VERSION_CODE=$(( RUN_CODE > GRADLE_CODE ? RUN_CODE : GRADLE_CODE ))
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_NAME="${GITHUB_REF_NAME}"
-            VERSION_NAME="${TAG_NAME#v}"
-          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
-            TAG_NAME="${{ github.event.inputs.release_tag }}"
-            VERSION_NAME="${TAG_NAME#v}"
-          else
-            TAG_NAME="v${PKG_VERSION}"
-            VERSION_NAME="${PKG_VERSION}"
-          fi
-
-          if [[ "${VERSION_NAME}" != "${PKG_VERSION}" ]]; then
-            echo "Error: Release tag version (${VERSION_NAME}) does not match package.json version (${PKG_VERSION})." >&2
-            exit 1
-          fi
-
-          if ! grep -q "\"${PKG_VERSION}\"" android/app/build.gradle; then
-            echo "Error: android/app/build.gradle default versionName does not match package.json (${PKG_VERSION})." >&2
-            exit 1
-          fi
-
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify production signing secrets are configured (fail fast)
+      - name: Verify production signing secrets are configured (fail closed)
         shell: bash
         env:
           SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -360,9 +66,78 @@ jobs:
           [[ -z "${SECRET_KEY_ALIAS}" ]] && missing+=("ANDROID_KEY_ALIAS")
           [[ -z "${SECRET_KEY_PASSWORD}" ]] && missing+=("ANDROID_KEY_PASSWORD")
           if (( ${#missing[@]} > 0 )); then
-            echo "Error: Production release signing secrets missing: ${missing[*]}. Refusing to generate an ephemeral key for a production release." >&2
+            echo "Error: Production release signing secrets missing: ${missing[*]}. Release workflow fails closed and will NEVER publish a debug APK or ephemeral-key build as a GitHub Release." >&2
             exit 1
           fi
+
+      - name: Install npm dependencies (reproducible npm ci)
+        shell: bash
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "Error: package-lock.json is required for reproducible release builds." >&2
+            exit 1
+          fi
+          npm ci --no-audit --no-fund
+
+      - name: Verify canonical version consistency across tag, manifests, Gradle, CHANGELOG, and README
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          else
+            TAG_NAME="${{ github.event.inputs.release_tag }}"
+          fi
+
+          if [[ ! "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Release tag '${TAG_NAME}' is not a valid semantic version tag (expected vX.Y.Z or vX.Y.Z-rc.1)." >&2
+            exit 1
+          fi
+
+          VERSION_NAME="${TAG_NAME#v}"
+          IS_PRERELEASE="false"
+          if [[ "${VERSION_NAME}" == *-* ]] || [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          PKG_VERSION=$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('./package.json','utf8')).version);")
+          LOCK_VERSION=$(node -e "const fs=require('node:fs'); const l=JSON.parse(fs.readFileSync('./package-lock.json','utf8')); console.log(l.version || l.packages?.['']?.version || '');")
+          GRADLE_VERSION=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionName[\s\S]*?:\s*\"([^\"]+)\"/); console.log(m ? m[1] : '');")
+          GRADLE_CODE=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionCode[\s\S]*?:\s*(\d+)/); console.log(m ? Number(m[1]) : 0);")
+
+          if [[ "${VERSION_NAME}" != "${PKG_VERSION}" ]]; then
+            echo "Error: Tag (${VERSION_NAME}) != package.json (${PKG_VERSION})." >&2
+            exit 1
+          fi
+          if [[ "${LOCK_VERSION}" != "${PKG_VERSION}" ]]; then
+            echo "Error: package-lock.json (${LOCK_VERSION}) != package.json (${PKG_VERSION})." >&2
+            exit 1
+          fi
+          if [[ "${GRADLE_VERSION}" != "${PKG_VERSION}" ]]; then
+            echo "Error: android/app/build.gradle versionName (${GRADLE_VERSION}) != package.json (${PKG_VERSION})." >&2
+            exit 1
+          fi
+          if ! grep -q "## \[${PKG_VERSION}\]" CHANGELOG.md; then
+            echo "Error: CHANGELOG.md is missing section '## [${PKG_VERSION}]'." >&2
+            exit 1
+          fi
+          if ! grep -q "v${PKG_VERSION}" README.md; then
+            echo "Error: README.md does not reference canonical version v${PKG_VERSION}." >&2
+            exit 1
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${GRADLE_CODE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run full verification suite before building release
+        shell: bash
+        run: |
+          npm run lint
+          npm test
+          npx eslint firestore.rules
 
       - name: Build production web bundle and sync Capacitor
         env:
@@ -371,8 +146,7 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Build signed Release APK
-        id: build
+      - name: Run Android unit tests & build signed Release APK
         shell: bash
         env:
           ANDROID_VERSION_NAME: ${{ steps.version.outputs.version_name }}
@@ -398,16 +172,16 @@ jobs:
 
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Verify APK signature and generate SHA-256 checksums
+      - name: Verify Release APK signature with apksigner and generate SHA-256 checksums
         shell: bash
+        env:
+          VER: ${{ steps.version.outputs.version_name }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          VER="${{ steps.version.outputs.version_name }}"
           RELEASE_APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n 1 || true)
-          DEBUG_APK=$(find android/app/build/outputs/apk/debug -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
 
           if [[ -z "${RELEASE_APK}" ]]; then
             echo "Error: Signed release APK was not produced." >&2
@@ -415,42 +189,64 @@ jobs:
           fi
 
           APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
-          if [[ -x "${APKSIGNER}" ]]; then
-            "${APKSIGNER}" verify --print-certs "${RELEASE_APK}"
-          else
+          if [[ ! -x "${APKSIGNER}" ]]; then
             echo "Error: apksigner not found at ${APKSIGNER}." >&2
             exit 1
           fi
 
+          "${APKSIGNER}" verify --verbose --print-certs "${RELEASE_APK}"
           cp "${RELEASE_APK}" "release-assets/zmanager-${VER}-release.apk"
-          if [[ -n "${DEBUG_APK}" ]]; then
-            cp "${DEBUG_APK}" "release-assets/zmanager-${VER}-debug.apk"
-          fi
-
-          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+          (cd release-assets && sha256sum "zmanager-${VER}-release.apk" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
-      - name: Upload signed APK release artifacts
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VER: ${{ steps.version.outputs.version_name }}
+          TAG: ${{ steps.version.outputs.tag_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.VER;
+            const tag = process.env.TAG;
+            const md = fs.readFileSync("CHANGELOG.md", "utf8");
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`## \\[${escaped}\\][\\s\\S]*?(?=\\n## \\[|$)`);
+            const match = md.match(re);
+            const notes = match ? match[0].trim() : `## ZManager ${tag}`;
+            const checksums = fs.readFileSync("release-assets/SHA256SUMS.txt", "utf8").trim();
+            const body = [
+              `# ZManager Android Release (${tag})`,
+              "",
+              "- **Signed Release APK**: `zmanager-" + ver + "-release.apk` (verified with `apksigner verify --verbose --print-certs`)",
+              "- **Checksums**: `SHA256SUMS.txt`",
+              "",
+              "```",
+              checksums,
+              "```",
+              "",
+              notes,
+            ].join("\n");
+            fs.writeFileSync("release-assets/RELEASE_NOTES.md", body);
+          '
+
+      - name: Upload signed Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zmanager-android-release-${{ steps.version.outputs.version_name }}
-          path: release-assets/*
+          name: zmanager-android-signed-release-${{ steps.version.outputs.version_name }}
+          path: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publish signed APK to GitHub Releases
+      - name: Publish verified signed Release APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag_name }}
           name: ZManager ${{ steps.version.outputs.tag_name }}
-          generate_release_notes: true
-          prerelease: ${{ inputs.prerelease == true }}
-          make_latest: ${{ inputs.prerelease != true && 'true' || 'false' }}
+          body_path: release-assets/RELEASE_NOTES.md
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: |
-            release-assets/*.apk
+            release-assets/zmanager-${{ steps.version.outputs.version_name }}-release.apk
             release-assets/SHA256SUMS.txt
-          body: |
-            ## ZManager Android APK (${{ steps.version.outputs.tag_name }})
-
-            - **Release APK**: `zmanager-${{ steps.version.outputs.version_name }}-release.apk` (signed with production release keystore and verified via `apksigner`)
-            - **Debug APK**: `zmanager-${{ steps.version.outputs.version_name }}-debug.apk`
-            - **Checksums**: Verified in `SHA256SUMS.txt`

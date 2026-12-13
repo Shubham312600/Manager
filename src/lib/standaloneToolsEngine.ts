@@ -1514,12 +1514,24 @@ export const standaloneToolsApi = {
         expiresAt: null,
         downloadsCount: 0,
         requestsCount: 0,
+        activeInterface: null,
+        bindAddress: null,
+        bindMode: 'stopped',
+        readOnly: true,
+        idleTimeoutMinutes: 15,
+        networkChanged: false,
       },
     };
   },
 
   async toolsLanShareStart(payload: { folderPath: string; port?: number; ttlMinutes?: number }) {
-    const res = startNativeLanShare(payload.folderPath || '', payload.port || 8095, payload.ttlMinutes || 30);
+    const trimmed = (payload.folderPath || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!trimmed || trimmed === '.') {
+      throw new Error(
+        'LAN Sharing requires selecting a specific subfolder. Sharing the entire storage root is blocked.'
+      );
+    }
+    const res = startNativeLanShare(trimmed, payload.port || 8095, payload.ttlMinutes || 30);
     if (!res.ok || !res.status) {
       throw new Error(res.error || 'LAN HTTP Share requires the native Android APK or local Node backend.');
     }
@@ -1543,6 +1555,12 @@ export const standaloneToolsApi = {
         expiresAt: null,
         downloadsCount: 0,
         requestsCount: 0,
+        activeInterface: null,
+        bindAddress: null,
+        bindMode: 'stopped',
+        readOnly: true,
+        idleTimeoutMinutes: 15,
+        networkChanged: false,
       },
     };
   },

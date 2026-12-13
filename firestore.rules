@@ -127,7 +127,7 @@ service cloud.firestore {
         && data.label.size() <= 120
         && data.providerId is string
         && data.providerId.size() <= 32
-        && data.providerId in ['local_internal', 'cloud_gdrive', 'cloud_webdav', 'cloud_sandbox']
+        && data.providerId in ['local_internal', 'cloud_gdrive', 'cloud_webdav']
         && data.targetPath is string
         && data.targetPath.size() <= 512
         && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 128))

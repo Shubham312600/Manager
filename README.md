@@ -1,12 +1,12 @@
-# ZManager (Manager Android File Manager)
+# ZManager (Manager Android File Manager) — v2.2.0 (`versionCode 16`)
 
-A Material 3 full-stack file manager built against `MASTER_SPECIFICATION_Android_File_Manager_Complete.md`, featuring persistent user-controlled manual ordering, a streaming ZIP/TAR/TAR.GZ/GZIP archive engine with decompression-bomb and ZIP Slip protection, dual-pane explorer, built-in text/code/media/PDF viewers, recoverable Recycle Bin, SHA-256 duplicate finder, file comparison, selective App Associations ("Open With"), encrypted-vault WebDAV & Firebase/Google Drive integration, and hardened authentication.
+A Material 3 full-stack file manager built against the Manager Master Specifications, featuring persistent user-controlled manual ordering, a streaming ZIP/TAR/TAR.GZ/GZIP archive engine with decompression-bomb and ZIP Slip protection, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, 70-tool Tools & Utilities hub, SHA-256 duplicate finder, selective App Associations ("Open With"), hardware-backed Android Keystore WebDAV & Google Drive integration, hardened LAN HTTP sharing, Storage Access lifecycle controls, and authenticated Express + SQLite local development.
 
 ---
 
 ## Beginner-Friendly Local Development Setup
 
-You do **not** need Render, Railway, Vercel, a hosting account, or even a `.env` file to run and develop this project locally. The frontend and authenticated local backend run together on your own machine (or in AI Studio).
+You do **not** need Render, Railway, Vercel, a hosting account, or a `.env` file to run and develop this project locally. The frontend and authenticated local backend run together on your own machine (or in AI Studio).
 
 ### Prerequisites
 - **Node.js 22+** (includes `npm` and built-in `node:sqlite`)
@@ -15,7 +15,7 @@ You do **not** need Render, Railway, Vercel, a hosting account, or even a `.env`
 
 1. **Install dependencies** (only needed the first time or after package updates):
    ```bash
-   npm install
+   npm ci
    ```
 2. **Start the local frontend + backend server:**
    ```bash
@@ -26,14 +26,15 @@ You do **not** need Render, Railway, Vercel, a hosting account, or even a `.env`
    - Both the React UI and the authenticated Express API (`/api/*`) run together on port `3000`.
    - Managed local files and the SQLite database are stored locally inside `workspace_data/`.
 
-### How Local Development Works (Important Notes)
+### How Local Development Works
 - **No production backend URL required:** `VITE_API_BASE_URL` stays empty in development so the frontend calls your local backend directly at `/api/*`.
-- **Authentication stays enabled locally:** All `/api/*` endpoints remain protected by HMAC-SHA256 signed session tokens, role checks, and rate limiting. The web app performs the session handshake automatically—no API keys or extra setup needed.
-- **No fake fallbacks or mock cloud servers:** If the local backend is stopped, the app clearly displays a **Local Backend Server Not Running** error screen with a **Retry Connection** button instead of pretending file operations succeeded. Fake sandbox cloud connections are disabled.
-- **Optional separate Vite dev server:** If you ever run `npx vite` separately on port `5173`, `vite.config.ts` automatically proxies `/api/*` to `http://127.0.0.1:3000`.
+- **Authentication stays enabled locally:** All `/api/*` endpoints remain protected by HMAC-SHA256 signed session tokens, role checks, and rate limiting. The web app performs the session handshake automatically.
+- **No fake fallbacks or mock cloud servers:** If the local backend is stopped in desktop web mode, the app displays a **Local Backend Server Not Running** error screen with a **Retry Connection** button. Obsolete `cloud_sandbox` connections are permanently removed and rejected across Firestore rules, backend, and client.
+- **On-device Android standalone mode:** Inside the Capacitor Android APK, file operations, tools, WebDAV (with Android Keystore AES-256-GCM credentials), and LAN HTTP Share run natively on-device without requiring a hosted backend.
+- **Optional separate Vite dev server:** If you run `npx vite` separately on port `5173`, `vite.config.ts` automatically proxies `/api/*` to `http://127.0.0.1:3000`.
 
 ### Troubleshooting Local Development
-- **Seeing "Local Backend Server Not Running"?** Make sure `npm run dev` is running in your terminal and listening on port `3000`, then click **Retry Connection**.
+- **Seeing "Local Backend Server Not Running"?** Make sure `npm run dev` is running on port `3000`, then click **Retry Connection**.
 - **Port 3000 already in use?** Run with another port:
   ```bash
   PORT=3001 npm run dev
@@ -44,34 +45,54 @@ You do **not** need Render, Railway, Vercel, a hosting account, or even a `.env`
 ## Running Automated Tests & Checks
 
 ```bash
-npm test          # Runs full unit & security integration test suite
-npm run lint      # Runs TypeScript type-checking (tsc --noEmit)
-npm run build     # Builds production frontend assets into dist/
+npm run lint                  # TypeScript strict type-checking (tsc --noEmit)
+npm test                      # Full automated Node/TypeScript security & unit test suite (151 tests)
+npx eslint firestore.rules    # Lint Firestore security rules
+npm run build                 # Builds production frontend assets into dist/
+npm audit --omit=dev          # Production dependency vulnerability check (0 vulnerabilities)
 ```
 
 ---
 
 ## Production Deployment (Later, When Ready)
 
-Production settings are intentionally kept separate from local development so you don't need them now. When you are ready to deploy later:
-1. Copy `.env.example` to `.env` and fill in Section 2 (`API_SESSION_SECRET`, `CORS_ALLOWED_ORIGINS`, optional `ADMIN_PASSCODE`, and `VITE_API_BASE_URL` only if frontend and backend are hosted on different domains).
+Production settings remain separated from local development:
+1. Copy `.env.example` to `.env` and configure Section 2 (`API_SESSION_SECRET`, `CORS_ALLOWED_ORIGINS`, optional `ADMIN_PASSCODE`, and `VITE_API_BASE_URL` only if frontend and backend are hosted on different domains).
 2. Run `NODE_ENV=production npm run build && NODE_ENV=production npm start`.
 
 ---
 
-## Android APK & GitHub Actions
+## Android CI, Signed Releases & Manual GitHub Branch Protection
 
-This repository includes Capacitor (`@capacitor/android`) and `.github/workflows/android-apk-release.yml`:
-- Pull requests and pushes to `main` verify tests/lint and build a **debug APK artifact** only.
-- Tagged releases (`v*`, e.g. `v1.4.0`) build a **signed release APK** verified with `apksigner verify` and publish `SHA256SUMS.txt` once your 4 signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured in GitHub repository secrets.
+ZManager strictly separates CI verification from signed production releases:
+
+1. **CI Verification & Debug Build (`.github/workflows/ci.yml`)**:
+   - Triggered on pull requests and pushes to `main`/`master`.
+   - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, and `./gradlew testDebugUnitTest assembleDebug`.
+   - Uploads a clearly labeled debug APK workflow artifact only — **never** publishes a GitHub Release.
+2. **Release Signed Android APK (`.github/workflows/android-apk-release.yml`)**:
+   - Triggered **only** by semantic version tags (`v*`, e.g., `v2.2.0`) or manual `workflow_dispatch`.
+   - Verifies canonical version consistency across the tag, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
+   - **Fails closed** if any of the 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are missing — never falls back to debug signing or ephemeral keystores.
+   - Runs `apksigner verify --verbose --print-certs`, generates `SHA256SUMS.txt`, extracts release notes from `CHANGELOG.md`, and publishes the verified signed release APK to GitHub Releases.
+
+### Required Manual GitHub Repository Settings (Branch Protection for `main`)
+Because repository settings live outside Git, configure the following manually in **GitHub → Settings → Branches → Branch protection rules** (or **Rulesets**) for `main`:
+- [ ] **Require a pull request before merging** (with at least 1 approval where collaborators exist; dismiss stale approvals on new commits).
+- [ ] **Require status checks to pass before merging**: select **`Typecheck, Tests, Rules Lint, Web Build & Debug APK`** (from `.github/workflows/ci.yml`) and require branches to be up to date before merging.
+- [ ] **Block force pushes** and **block branch deletions** on `main`.
+- [ ] **Protect release tags (`v*`)** via a GitHub Tag Ruleset restricting tag creation/deletion to repository maintainers.
+- [ ] **Configure the 4 Android signing secrets** in **Settings → Secrets and variables → Actions**: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
 
 ---
 
-## Documentation
-- `IMPLEMENTATION_AUDIT.md` — Feature-by-feature comparison against the master specification.
-- `BUG_AND_SECURITY_AUDIT.md` — Security remediations, bug fixes, and `npm audit` findings (`0` vulnerabilities).
-- `IMPLEMENTATION_STATUS.md` — Current verified status by feature area (`v1.4.0` / `versionCode 11`).
-- `ARCHITECTURE.md` — System layers, security middleware, database schema, WorkManager, MediaStore, and Android bridge.
-- `TEST_REPORT.md` — Exact executed test, build, and browser verification evidence.
-- `KNOWN_LIMITATIONS.md` — Honest runtime, codec, cloud driver, and Android SDK limitations.
-- `CHANGELOG.md` — Release history (`v1.4.0` / `versionCode 11`).
+## Documentation (`v2.2.0` / `versionCode 16`)
+- `CHANGELOG.md` — Full release history up to `v2.2.0` (`versionCode 16`).
+- `IMPLEMENTATION_STATUS.md` — Master File 1 implementation matrix and verified feature status.
+- `IMPLEMENTATION_AUDIT.md` — Feature-by-feature specification audit.
+- `BUG_AND_SECURITY_AUDIT.md` — Security vulnerability remediations, hardening controls, and `npm audit` findings.
+- `ARCHITECTURE.md` — System layers, native Android hardening, Keystore vault, StoragePermissionManager, and CI/release pipeline.
+- `TEST_REPORT.md` — Exact executed commands, actual test results, and unexecuted environment checks.
+- `KNOWN_LIMITATIONS.md` — Honest container, Android device QA, protocol, codec, and manual GitHub setup limitations.
+- `MISSING_FEATURES.md` — Remaining environment-blocked or external-credential items.
+- `TOOLS_CATALOG.md`, `TOOL_IMPLEMENTATION_STATUS.md`, `TOOL_ARCHITECTURE.md`, `TOOL_SECURITY_AUDIT.md`, `TOOL_TEST_REPORT.md` — Tools & Utilities subsystem documentation.

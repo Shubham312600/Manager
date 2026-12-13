@@ -1,4 +1,4 @@
-# Tools & Utilities Security Audit — Manager v1.6.0 (`versionCode 13`)
+# Tools & Utilities Security Audit — Manager v2.2.0 (`versionCode 16`)
 
 ## Threat Model & Implemented Defenses
 
@@ -24,20 +24,21 @@
 - **Zero Passphrase Storage**: Passphrases are never written to SQLite, logs, or metadata; wrong passphrases fail GCM authentication immediately without corrupting or writing partial output files.
 - **Vault Isolation**: Encrypted vault blobs are stored under `STORAGE_BASE/secure_vault` outside user-browsable `INTERNAL_ROOT`.
 
-### 4. Local LAN HTTP File Sharing Hardening (`server/lib/lanShareService.ts`)
-- **Explicit Start/Stop**: Disabled by default; only binds when explicitly started by an admin user.
-- **Constant-Time Token Authentication**: Every share generates a cryptographically random 192-bit URL-safe token checked via `crypto.timingSafeEqual` on every request (`?token=...` or `X-Share-Token`). Requests without a valid token receive `401 Unauthorized`.
-- **Read-Only & Folder-Confined**: Only `GET`/`HEAD` requests are accepted; all paths are confined strictly inside the chosen share root folder; `Content-Security-Policy` and `X-Content-Type-Options: nosniff` headers are set on responses.
-- **Automatic Expiry**: Enforces configurable auto-shutdown TTL (5–180 minutes, default 30 minutes) with automatic server close timer.
+### 4. Local LAN HTTP File Sharing Hardening (`server/lib/lanShareService.ts`, `LanShareServer.java`, `NetworkToolsWorkspace.tsx`, `App.tsx`)
+- **Explicit Subfolder & Opt-In Warning**: Disabled by default; blocks sharing the storage root/empty path; requires user confirmation of the unencrypted HTTP LAN warning; displays a persistent top **Active LAN HTTP Share Banner** with 1-click **Stop Sharing** across all screens.
+- **Direct Private Interface Binding**: Binds directly to an active private RFC 1918 Wi-Fi/Ethernet IPv4 interface — refuses `0.0.0.0`, cellular (`rmnet*`/`wwan*`), VPN (`tun*`/`wg*`/`utun*`), Docker/bridge, loopback, and link-local (`169.254.*`) interfaces, and stops cleanly if the bound network interface drops.
+- **Constant-Time Token Auth & Rate Limiting**: Rotates a 192-bit random token on every start, compares in constant time (`crypto.timingSafeEqual` / `MessageDigest.isEqual`), throttles repeated failed auth attempts per IP (`8/60s` → `429 Retry-After: 60`), and immediately revokes the token and destroys active sockets on Stop or `MainActivity.onDestroy()`.
+- **Bounded Parsing, Concurrency & Transfers**: Strictly read-only (`GET`/`HEAD` only, `405` otherwise); caps concurrent connections (`6`, `503` on saturation), URL length (`2048` → `414`), header count/size (`32` / `8192` → `431`), directory pagination (`100/page`, `2000` scan cap), file downloads (`512 MB` → `413`), symlink escape filtering, and 15-minute idle expiry + configurable TTL.
 - **Offline QR Generation**: Share URL QR codes are rendered locally via `generateQrMatrix()` in `src/lib/exifAndMediaEngine.ts` — the secret share token is never sent to any third-party QR image API.
 
 ### 5. Archive & APK Analysis Safety (`server/lib/apkAnalyzerService.ts`, `server/lib/archiveService.ts`)
 - APK/XAPK/APKS uploads stream to disk (`multer.diskStorage`, bounded to `UPLOAD_MAX_FILE_BYTES`) and temporary files are unconditionally deleted in `finally`.
 - Archive batch extraction reuses `extractArchive()` with streaming decompression bomb, ZIP Slip, symlink rejection, and atomic staging rollback.
 
-### 6. Android Native Bridge Hardening (`MainActivity.java`, `InstalledAppsManager.java`, `AndroidManifest.xml`)
-- Every new `@JavascriptInterface` method (`inspectLocalApk`, `listInstalledApps`, `launchInstalledApp`, `openAppSystemSettings`, `shareInstalledAppApk`) calls `isTrustedWebViewOrigin()` before executing.
-- `InstalledAppsManager` declares only the narrow `<queries><intent><action MAIN /><category LAUNCHER /></intent></queries>` filter (avoiding broad `QUERY_ALL_PACKAGES` Play Store policy violations) and copies shared APKs into app cache shared via `FileProvider` with `FLAG_GRANT_READ_URI_PERMISSION`.
+### 6. Android Native Bridge Hardening (`OriginValidator.java`, `MainActivity.java`, `InstalledAppsManager.java`, `ApkInspector.java`, `AndroidManifest.xml`)
+- Every `@JavascriptInterface` method calls `isTrustedWebViewOrigin()`, backed by `OriginValidator.isTrustedOrigin(urlStr, BuildConfig.DEBUG)` enforcing exact `(scheme, host, effectivePort)` tuple matching and separating production vs debug origins.
+- `OriginGuardingWebViewClient` blocks navigation to untrusted origins and `MIXED_CONTENT_NEVER_ALLOW` prevents mixed content.
+- `InstalledAppsManager` validates package/activity names by strict regex, declares only the narrow `<queries><intent><action MAIN /><category LAUNCHER /></intent></queries>` filter, and copies shared APKs to non-overwriting app cache files shared via `FileProvider` with `FLAG_GRANT_READ_URI_PERMISSION`.
 
 ### 7. Honest Security & Flash-Storage Disclosure
 - The Privacy Cleaner workspace explicitly notifies users that modern flash/SSD/Android FBE storage does not support guaranteed multi-pass magnetic-disk wiping, so ZManager never claims fake DoD/Gutmann shredding.

@@ -1,4 +1,4 @@
-# Tool Implementation Status — Manager v1.6.0 (`versionCode 13`)
+# Tool Implementation Status — Manager v2.2.0 (`versionCode 16`)
 
 Status figures below match `getRegistryCounts()` in `src/lib/toolsRegistry.ts` verbatim.
 

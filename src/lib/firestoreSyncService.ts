@@ -39,15 +39,60 @@ export interface CloudProfileDoc {
   updatedAt?: Timestamp;
 }
 
+export const SUPPORTED_CLOUD_BOOKMARK_PROVIDERS = [
+  'local_internal',
+  'cloud_gdrive',
+  'cloud_webdav',
+] as const;
+
+export type SupportedCloudBookmarkProvider = (typeof SUPPORTED_CLOUD_BOOKMARK_PROVIDERS)[number];
+
 export interface CloudBookmarkDoc {
   id: string;
   ownerId: string;
   label: string;
-  providerId: 'local_internal' | 'cloud_gdrive' | 'cloud_webdav';
+  providerId: SupportedCloudBookmarkProvider | 'legacy_unsupported';
   targetPath: string;
   driveFolderId?: string;
+  isLegacyUnsupported?: boolean;
+  legacyProviderId?: string;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export function isSupportedCloudBookmarkProvider(
+  providerId: unknown
+): providerId is SupportedCloudBookmarkProvider {
+  return (
+    typeof providerId === 'string' &&
+    (SUPPORTED_CLOUD_BOOKMARK_PROVIDERS as readonly string[]).includes(providerId)
+  );
+}
+
+/**
+ * Safely normalizes stored Firestore bookmark records.
+ * Existing legacy records (for example obsolete `cloud_sandbox` bookmarks) are flagged
+ * explicitly as `legacy_unsupported` without crashing or silently remapping to real providers.
+ */
+export function normalizeCloudBookmarkRecord(
+  id: string,
+  data: Record<string, unknown>
+): CloudBookmarkDoc {
+  const rawProvider = typeof data.providerId === 'string' ? data.providerId : '';
+  const supported = isSupportedCloudBookmarkProvider(rawProvider);
+  return {
+    id,
+    ownerId: String(data.ownerId || ''),
+    label: String(data.label || 'Bookmark'),
+    providerId: supported ? rawProvider : 'legacy_unsupported',
+    targetPath: String(data.targetPath || ''),
+    driveFolderId: typeof data.driveFolderId === 'string' ? data.driveFolderId : undefined,
+    ...(supported
+      ? { isLegacyUnsupported: false }
+      : { isLegacyUnsupported: true, legacyProviderId: rawProvider || 'unknown' }),
+    createdAtMs: tsToMillis(data.createdAt),
+    updatedAtMs: tsToMillis(data.updatedAt),
+  };
 }
 
 export interface DriveFavoriteDoc {
@@ -157,19 +202,7 @@ export async function listCloudBookmarks(uid: string): Promise<CloudBookmarkDoc[
       limit(50)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        ownerId: String(data.ownerId),
-        label: String(data.label),
-        providerId: data.providerId as CloudBookmarkDoc['providerId'],
-        targetPath: String(data.targetPath || ''),
-        driveFolderId: typeof data.driveFolderId === 'string' ? data.driveFolderId : undefined,
-        createdAtMs: tsToMillis(data.createdAt),
-        updatedAtMs: tsToMillis(data.updatedAt),
-      };
-    });
+    return snap.docs.map((d) => normalizeCloudBookmarkRecord(d.id, d.data() as Record<string, unknown>));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -179,11 +212,16 @@ export async function createCloudBookmark(
   uid: string,
   input: {
     label: string;
-    providerId: CloudBookmarkDoc['providerId'];
+    providerId: SupportedCloudBookmarkProvider;
     targetPath: string;
     driveFolderId?: string;
   }
 ): Promise<string> {
+  if (!isSupportedCloudBookmarkProvider(input.providerId)) {
+    throw new Error(
+      `Unsupported bookmark provider "${String(input.providerId)}". Only local_internal, cloud_gdrive, and cloud_webdav are allowed.`
+    );
+  }
   const bookmarkId = sanitizeFirestoreId(`bm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
   const path = `users/${uid}/bookmarks/${bookmarkId}`;
   const cleanLabel = truncateString(input.label.trim() || 'Folder', BLUEPRINT_LIMITS.bookmarkLabelMaxLength);
