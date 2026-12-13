@@ -371,7 +371,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch seamlessly between Light, Dark, or System appearance (v2.4.0).
+                Switch seamlessly between Light, Dark, or System appearance (v2.4.1).
               </div>
             </div>
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">

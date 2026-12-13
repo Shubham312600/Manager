@@ -1,4 +1,4 @@
-# ZManager (Manager Android File Manager) — v2.4.0 (`versionCode 19`)
+# ZManager (Manager Android File Manager) — v2.4.1 (`versionCode 20`)
 
 A Material 3 full-stack file manager built against all three Manager Master Specifications, featuring a capability-aware 7-location storage architecture, native Android SAF SD/USB removable storage, a persistent 12-state Operations Center & verified Download Manager, non-destructive Folder Sync comparison engine, persistent user-controlled manual ordering, a full ZIP/7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/GZIP/BZIP2/XZ archive engine (`7z-wasm` + `tar@8.1.8`), live SFTP (SSH with SHA-256 host-key pinning), Google Drive & WebDAV integration, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, **76-tool Tools & Utilities hub** (including local PDF Studio, ELF/DEX/3-stage APK Studio, Auto-Lock Secure Vault with Android Keystore status, Local File Version History, and opt-in Two-Way LAN HTTP sharing), Storage Intelligence with interactive Visual Storage Treemap, and authenticated Express + SQLite local development.
 
@@ -71,10 +71,9 @@ ZManager strictly separates CI verification from signed production releases:
    - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, and `./gradlew testDebugUnitTest assembleDebug`.
    - Uploads a clearly labeled debug APK workflow artifact only — **never** publishes a GitHub Release.
 2. **Release Signed Android APK (`.github/workflows/android-apk-release.yml`)**:
-   - Triggered **only** by semantic version tags (`v*`, e.g., `v2.4.0`) or manual `workflow_dispatch`.
-   - Verifies canonical version consistency across the tag, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
-   - **Fails closed** if any of the 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are missing — never falls back to debug signing or ephemeral keystores.
-   - Runs `apksigner verify --verbose --print-certs`, generates `SHA256SUMS.txt`, extracts release notes from `CHANGELOG.md`, and publishes the verified signed release APK to GitHub Releases.
+   - Triggered automatically on pushes to `main`/`master`, semantic version tags (`v*`, e.g., `v2.4.1`), and manual `workflow_dispatch`.
+   - Verifies canonical version consistency across the tag/version, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
+   - When all 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, builds and verifies a signed Release APK (`zmanager-2.4.1-release.apk`) with `apksigner verify --verbose --print-certs`. When those secrets are not yet configured, publishes a clearly labeled installable Debug APK (`zmanager-2.4.1-debug.apk`) + `SHA256SUMS.txt` with an explicit Signing Note to GitHub Releases.
 
 ### Required Manual GitHub Repository Settings (Branch Protection for `main`)
 Because repository settings live outside Git, configure the following manually in **GitHub → Settings → Branches → Branch protection rules** (or **Rulesets**) for `main`:
@@ -86,8 +85,8 @@ Because repository settings live outside Git, configure the following manually i
 
 ---
 
-## Documentation (`v2.4.0` / `versionCode 19`)
-- `CHANGELOG.md` — Full release history up to `v2.4.0` (`versionCode 19`).
+## Documentation (`v2.4.1` / `versionCode 20`)
+- `CHANGELOG.md` — Full release history up to `v2.4.1` (`versionCode 20`).
 - `IMPLEMENTATION_STATUS.md` — Master File 1, 2 & 3 implementation matrix and verified feature status.
 - `IMPLEMENTATION_AUDIT.md` — Feature-by-feature specification audit.
 - `BUG_AND_SECURITY_AUDIT.md` — Security vulnerability remediations, hardening controls, and `npm audit` findings.

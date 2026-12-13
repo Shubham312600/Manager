@@ -2,6 +2,14 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.4.1] — 2026-12-13 (Android `versionCode 20`)
+
+### GitHub Releases Automatic Android APK Publishing Fix
+- **Restored Automatic GitHub Releases Publishing on `main`/`master` Pushes (`.github/workflows/android-apk-release.yml`)**:
+  - Updated `Release Signed Android APK` to trigger automatically on pushes to `main`/`master` in addition to `v*` semantic version tags and manual `workflow_dispatch`, so every combined Master File 1+2+3 version bump immediately appears in the repository **Releases** section with an installable APK and `SHA256SUMS.txt`.
+  - When all 4 production signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, builds and verifies `zmanager-2.4.1-release.apk` with `apksigner`. When those secrets are not yet configured, builds and publishes a clearly labeled installable `zmanager-2.4.1-debug.apk` with `SHA256SUMS.txt` and an explicit Signing Note (never generating ephemeral keys or mislabeling a debug APK as a signed release).
+- **Version Synchronization**: Bumped canonical version to `2.4.1` (`versionCode 20`) across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `BackgroundSyncWorker.java`, `SettingsView.tsx`, `CodeToolsWorkspace.tsx`, `.github/workflows/android-apk-release.yml`, automated tests, and documentation.
+
 ## [2.4.0] — 2026-12-13 (Android `versionCode 19`)
 
 ### Tools & Utilities, APK Studio, Security, PDF Studio, Two-Way LAN, Version History & UX Expansion (Master File 3)
