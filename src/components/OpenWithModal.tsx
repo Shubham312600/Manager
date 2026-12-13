@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
-import { AlertTriangle, Check, Layers, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Check, Layers, Smartphone, X } from 'lucide-react';
 import {
+  AVAILABLE_HANDLERS,
   buildFileTypeKey,
+  buildNativeAndroidHandlers,
   getCompatibleHandlers,
   normalizeExtension,
   resolveEffectiveMimeType,
 } from '../lib/appAssociationEngine';
+import { isNativeAndroid, queryNativeCompatibleApps } from '../lib/capacitorNative';
 import { formatBytes } from '../lib/format';
 import type {
   AppAssociationMode,
@@ -35,7 +38,25 @@ export const OpenWithModal: React.FC<OpenWithModalProps> = ({
   const normExt = normalizeExtension(item.extension || item.name);
   const effectiveMime = resolveEffectiveMimeType(normExt, item.mimeType);
   const fileTypeKey = buildFileTypeKey(normExt, effectiveMime);
-  const compatibleHandlers = getCompatibleHandlers(normExt, effectiveMime);
+  const [nativeHandlers, setNativeHandlers] = useState<HandlerApp[]>([]);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) {
+      setNativeHandlers([]);
+      return;
+    }
+    const res = queryNativeCompatibleApps(item.path, effectiveMime);
+    if (res.ok && res.apps.length > 0) {
+      setNativeHandlers(buildNativeAndroidHandlers(res.apps, normExt, effectiveMime));
+    } else {
+      setNativeHandlers([]);
+    }
+  }, [item.path, normExt, effectiveMime]);
+
+  const compatibleHandlers = useMemo(() => {
+    const builtIns = getCompatibleHandlers(normExt, effectiveMime, AVAILABLE_HANDLERS);
+    return [...builtIns, ...nativeHandlers];
+  }, [normExt, effectiveMime, nativeHandlers]);
 
   const initialSelectedId =
     (existingAssociation?.handlerId &&
@@ -45,6 +66,18 @@ export const OpenWithModal: React.FC<OpenWithModalProps> = ({
     '';
 
   const [selectedId, setSelectedId] = useState<string>(initialSelectedId);
+
+  useEffect(() => {
+    if (
+      existingAssociation?.handlerId &&
+      compatibleHandlers.some((h) => h.id === existingAssociation.handlerId)
+    ) {
+      setSelectedId(existingAssociation.handlerId);
+    } else if (!compatibleHandlers.some((h) => h.id === selectedId) && compatibleHandlers[0]) {
+      setSelectedId(compatibleHandlers[0].id);
+    }
+  }, [compatibleHandlers, existingAssociation?.handlerId, selectedId]);
+
   const selectedHandler = compatibleHandlers.find((h) => h.id === selectedId) || null;
 
   return (
@@ -112,16 +145,35 @@ export const OpenWithModal: React.FC<OpenWithModalProps> = ({
                       : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50'
                   }`}
                 >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                      <span>{handler.label}</span>
-                      <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                        {handler.isBuiltIn ? 'Built-in' : 'External / Browser'}
-                      </span>
+                  <div className="flex items-start gap-3 min-w-0">
+                    {handler.category === 'android_app' && (
+                      handler.iconBase64 ? (
+                        <img
+                          src={`data:image/png;base64,${handler.iconBase64}`}
+                          alt=""
+                          className="w-8 h-8 rounded-lg object-contain shrink-0 mt-0.5"
+                        />
+                      ) : (
+                        <span className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 inline-flex items-center justify-center shrink-0 mt-0.5">
+                          <Smartphone className="w-4 h-4" />
+                        </span>
+                      )
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                        <span>{handler.label}</span>
+                        <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          {handler.isBuiltIn
+                            ? 'Built-in'
+                            : handler.category === 'android_app'
+                            ? 'Installed Android App'
+                            : 'External / Browser'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {handler.description}
+                      </p>
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {handler.description}
-                    </p>
                   </div>
                   <span
                     className={`w-5 h-5 rounded-full border shrink-0 mt-0.5 flex items-center justify-center ${

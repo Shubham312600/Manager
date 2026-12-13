@@ -1,50 +1,52 @@
-# Test Report
+# Test & Verification Report — ZManager v1.4.0 (`versionCode 11`)
 
-## Automated Unit Tests (`npx --yes tsx --test`)
+> All results below reflect commands and browser checks directly executed in this workspace after all `v1.4.0` edits were completed. No results are fabricated or inferred.
 
-Executed 20 automated tests across 4 suites — **20 passed, 0 failed**:
+---
 
-1. `src/lib/manualOrdering.test.ts` (7 tests)
-   - Mixing files and folders in manual order without auto-sorting
-   - Moving first item to last and last item to first with contiguous indices
-   - Deterministic appending of new unknown items without disturbing existing order
-   - Preserving exact position on rename
-   - Reconciling stale deleted entries without disturbing surviving relative order
-   - Switching to Auto Sort and restoring Manual Order intact
-   - Custom Grouping mode with ordered groups and manual ordering inside groups
-2. `src/lib/appAssociationEngine.test.ts` (4 tests)
-   - Case-insensitive extension normalization and isolated per-type preferences (PDF, TXT, DOCX, XLSX)
-   - Graceful stale/uninstalled handler detection
-   - Incompatible handler rejection
-   - Clean `no_handler` fallback
-3. `src/lib/diffEngine.test.ts` (2 tests)
-   - Identical text detection (0 added, 0 removed)
-   - Line additions, removals, and modifications with accurate line numbers
-4. `server/lib/security.test.ts` (7 tests)
-   - Path traversal and null-byte blocking
-   - ZIP Slip, absolute path, and Windows drive prefix blocking
-   - Decompression bomb limits (entry count, expanded bytes, ratio)
-   - Credential/token log redaction
-   - AES-256-GCM vault encryption round-trip
-   - Real ZIP creation, listing, integrity verification, extraction, and malicious ZIP Slip archive rejection
-   - SQLite manual ordering persistence and rename position preservation
+## 1. Automated Build, Type Check, Audit & Unit/Integration Tests
 
-## Build & Type Check
+| Check | Command / Tool | Result | Details |
+|---|---|---|---|
+| **TypeScript Type Check** | `lint_applet` (`tsc --noEmit`) | **PASS** | 0 errors across frontend, server, and test suites. |
+| **Production Web Build** | `compile_applet` (`vite build`) | **PASS** | Clean production bundle generated (`dist/`), bundling `exceljs` browser build cleanly. |
+| **Automated Test Suite** | `npm test` (`node:test`) | **PASS (98 / 98)** | 98 tests executed, 98 passed, 0 failed. |
+| **Dependency Security Audit** | `npm audit --omit=dev` | **PASS (0 vulnerabilities)** | 0 critical, 0 high, 0 moderate, 0 low (`xlsx` removed, `tar@8.1.8`, patched transitive overrides). |
 
-- `npm run lint` (`tsc --noEmit`): Passed with 0 errors.
-- `npm run build` (`vite build`): Passed cleanly.
+### Test Coverage Breakdown (`npm test` — 98 Tests)
 
-## Browser End-to-End Verification (Headless Chromium via Playwright)
+- **`src/lib/spreadsheetWorkbook.test.ts` (New in v1.4.0 — 4 tests)**:
+  - Multi-sheet `.xlsx` round-trip via `exceljs@4.4.0` preserving sheet names, strings, numbers, booleans, and formulas (`=SUM(...)`).
+  - `createStarterXlsxBytes` valid workbook generation.
+  - RFC-4180 `.csv` and `.tsv` parsing/export preserving quoted commas, escaped quotes, and evaluated formula outputs.
+  - Safe rejection of malformed `.xlsx`, oversized workbooks, and unsupported legacy binary formats (`.xls`, `.xlsb`, `.ods`), plus worksheet name sanitization.
+- **`src/lib/androidNativeFeatures.test.ts` (New in v1.4.0 — 4 tests)**:
+  - WorkManager config validation: rejects unavailable cloud providers (`cloud_gdrive`), non-HTTPS WebDAV, loopback/metadata SSRF URLs, and clamps intervals `< 15m` to `15m`.
+  - WorkManager bridge contract: honest unavailable error on web browser; scheduling, unique work deduplication, immediate run, status listing, and cancellation on simulated `NexusNative` bridge.
+  - MediaStore bridge contract: permission states (`granted`, `partial`, `denied`), pagination (`hasMore`, `offset`), URI deduplication, and `StorageItem` mapping.
+  - Native `standaloneStorage.ts` regression guard confirming Capacitor offline storage remains intact with zero `cloud_sandbox` references.
+- **`server/lib/securityHardening.test.ts` (Expanded in v1.4.0 — 7 tests)**:
+  - Unauthenticated `/api/*` → `401 Unauthorized`; RBAC non-admin → `403 Forbidden`; `ADMIN_PASSCODE` enforcement; logout token revocation; sliding-window `429` + `Retry-After`.
+  - SSRF protection blocking loopback, metadata, IPv4-mapped IPv6, DNS rebinding, and malicious 3xx redirects.
+  - Complete `cloud_sandbox` & `DEV_CLOUD_ROOT` removal check (`dev_cloud` never created, rejected in both `development` and `production`).
+  - Streaming ZIP/GZIP bomb, ZIP Slip, symlink, and `AbortSignal` cancellation tests.
+  - **New TAR / TAR.GZ security & rollback suite (`tar@8.1.8`)**: valid TAR/TAR.GZ create → list → integrity → extract round-trip; corrupt/malformed TAR rejection; crafted `../../escaped_tar.txt` traversal rejection with zero partial files; crafted symlink TAR rejection with zero partial files; oversized TAR.GZ bomb rejection with zero partial files; `AbortSignal` cancellation.
+  - **New WebDAV CRUD test**: verifies authenticated `PROPFIND`, `MKCOL`, `PUT`, and `DELETE` over validated public HTTPS via `safeOutboundFetch`.
+- **`src/lib/apkReleaseConfig.test.ts` (Updated for v1.4.0)**:
+  - Validates `package.json` & `package-lock.json` (`1.4.0`), `exceljs` present, `xlsx` absent, `tar >= 8.1.8`, `android/app/build.gradle` (`versionCode 11`, `versionName "1.4.0"`, `work-runtime`, `work-testing`), `android/variables.gradle`, `AndroidManifest.xml` (`READ_MEDIA_VISUAL_USER_SELECTED`), `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MediaStoreIndexer.java`, `WorkManagerAndMediaStoreTest.java`, `MainActivity.java` bridge methods, and fail-fast CI workflow rules.
+- **All Existing Suites** (`runtimeConfig.test.ts`, `appAssociationEngine.test.ts`, `manualOrdering.test.ts`, `fileCapabilityRegistry.test.ts`, `standaloneStorage.test.ts`, `server/lib/security.test.ts`, `firestore.rules.test.ts`, etc.): All passing with zero regressions.
 
-- **Desktop (`1440x900`) & Mobile (`390x844`)**: 0 console errors, 0 warnings, 0 horizontal overflow.
-- **Persistent Manual Ordering**: Verified reordering `Report_v2.md` above `Report_v1.md` in `Documents`, switching `Auto Sort` -> `Manual Order`, and surviving a full page reload (`page.reload()`) backed by SQLite.
-- **Archive Engine**: Verified opening `Archives/Release_Bundle.zip` in the Archive Explorer and running `Test Integrity` (5 entries verified, no ZIP Slip or corruption).
-- **Duplicate Finder & File Comparison**: Verified SHA-256 duplicate scanning (silent on mount, explicit scan toast on click) and side-by-side metadata + LCS line-level diff.
-- **Responsive Theme & Notifications**: Verified Light and Dark Material 3 theme toggling and mobile toast bounding-box containment inside the 390px viewport.
+---
 
-## Not Run (Device / External Service Required)
+## 2. Live Runtime & Browser Verification (`http://localhost:3000`)
 
-- Android Instrumented / Espresso / Compose UI tests (requires Android SDK + emulator/device).
-- Live Google Drive / OneDrive / Dropbox OAuth 2.0 PKCE flows (requires registered cloud OAuth client credentials).
-- Physical SD Card / USB OTG disconnection tests (requires physical Android hardware).
-- Rooted device `su` tests (requires rooted Android hardware).
+- `GET http://localhost:3000/api/health` → `200 OK` (`{"ok":true,"version":"1.4.0"}`)
+- Unauthenticated `GET http://localhost:3000/api/files?providerId=local_internal` → `401 Unauthorized`
+- Headless Chromium (`playwright-cli`) live verification across Home, Cloud Storage (including Android Background Sync / WorkManager card and clean WebDAV/Provider catalog with zero `cloud_sandbox`), and Settings (`v1.4.0`): `0 console errors`, `0 page errors`.
+
+---
+
+## 3. Verification Not Executed (Environment Constraints)
+
+- **Android Gradle APK Build (`./gradlew assembleDebug` / `assembleRelease`), Android JUnit (`./gradlew testDebugUnitTest`), & On-Device Android Testing**: Not executed locally because this container does not have a JDK (`java`/`javac`), Gradle, or Android SDK (`ANDROID_HOME`). Execute via GitHub Actions `.github/workflows/android-apk-release.yml` or local Android Studio.
+- **Git Commit / Tag Verification**: Not executed because `.git` is not initialized in this workspace container.

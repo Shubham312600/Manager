@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useFirebase } from '../context/FirebaseContext';
 import { api } from '../lib/api';
+import { checkNativeRootAvailability } from '../lib/capacitorNative';
 import {
   AVAILABLE_HANDLERS,
   buildFileTypeKey,
@@ -98,6 +99,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     enabledByUser: boolean;
     reason: string;
   } | null>(null);
+  const [confirmRootEnable, setConfirmRootEnable] = useState(false);
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [newExcluded, setNewExcluded] = useState('');
 
@@ -108,9 +110,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       api.getExcludedFolders(),
     ]);
     setBackups(bRes.backups);
-    setRootStatus(rRes);
+    const nativeRoot = checkNativeRootAvailability();
+    setRootStatus(
+      nativeRoot
+        ? {
+            available: nativeRoot.available,
+            enabledByUser: preferences.rootModeEnabled,
+            reason: nativeRoot.reason,
+          }
+        : rRes
+    );
     setExcludedFolders(exRes.folders);
-  }, []);
+  }, [preferences.rootModeEnabled]);
 
   useEffect(() => {
     loadAux();
@@ -321,7 +332,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Color Theme
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                Switch seamlessly between Light, Dark, or System appearance (v1.2.3).
+                Switch seamlessly between Light, Dark, or System appearance (v1.4.0).
               </div>
             </div>
             <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 gap-1">
@@ -920,8 +931,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="checkbox"
                 aria-label="Enable optional root mode preference"
                 checked={preferences.rootModeEnabled}
-                onChange={(e) => onUpdatePreferences({ rootModeEnabled: e.target.checked })}
-                className="w-5 h-5 rounded text-blue-600"
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    setConfirmRootEnable(true);
+                  } else {
+                    void onUpdatePreferences({ rootModeEnabled: false });
+                  }
+                }}
+                className="w-5 h-5 rounded text-blue-600 cursor-pointer"
               />
             </div>
 
@@ -931,6 +948,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Runtime Status: {rootStatus.available ? 'Root Available' : 'Unavailable (Normal Mode)'}
                 </div>
                 <p>{rootStatus.reason}</p>
+              </div>
+            )}
+
+            {confirmRootEnable && (
+              <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Confirm Optional Root Mode"
+                  className="w-full max-w-md rounded-2xl bg-white dark:bg-[#161d2d] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+                >
+                  <div className="flex items-start gap-3">
+                    <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+                        Enable Optional Root Mode?
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                        Root mode is only active on rooted Android devices when explicitly granted
+                        by your superuser manager. Modifying protected system files can cause data
+                        loss or prevent the device from booting. Ordinary file management never
+                        requires root access.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRootEnable(false)}
+                      className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setConfirmRootEnable(false);
+                        await onUpdatePreferences({ rootModeEnabled: true });
+                      }}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 cursor-pointer"
+                    >
+                      I Understand, Enable Preference
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
           </section>

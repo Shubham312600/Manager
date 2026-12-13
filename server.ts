@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import mime from 'mime-types';
@@ -62,6 +64,7 @@ import {
   getRootDirForProvider,
   getStorageLocations,
   hashFileSha256,
+  INTERNAL_ROOT,
   listLocalDirectory,
   moveToRecycleBin,
   normalizeRelPath,
@@ -73,6 +76,7 @@ import {
   searchFiles,
 } from './server/lib/storageService';
 import {
+  ARCHIVE_FORMAT_CAPABILITIES,
   createArchive,
   extractArchive,
   listArchiveEntries,
@@ -86,9 +90,14 @@ import {
   CLOUD_PROVIDER_CATALOG,
   configureCloudAccount,
   createVersionedBackup,
+  createWebDavFolder,
   deleteBackup,
+  deleteWebDavItem,
+  downloadWebDavFile,
   listWebDavDirectory,
+  moveWebDavItem,
   runSyncPair,
+  uploadWebDavFile,
   verifyAndRestoreBackup,
 } from './server/lib/cloudAndBackupService';
 import {
@@ -97,35 +106,118 @@ import {
   resolveSafeSubpath,
   validateSingleName,
 } from './server/lib/security';
+import {
+  clearSessionCookie,
+  createRateLimiter,
+  isAdminPasscodeConfigured,
+  issueSessionToken,
+  requireAdmin,
+  requireAuth,
+  revokeSessionToken,
+  setSessionCookie,
+  verifyAdminPasscode,
+  verifyFirebaseIdToken,
+} from './server/lib/authMiddleware';
 
 const PORT = Number(process.env.PORT) || 3000;
+const APP_VERSION = '1.4.0';
 
-async function startServer() {
+const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
+const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
+const UPLOAD_MAX_FILES = Number(process.env.UPLOAD_MAX_FILES) || 20;
+const STORAGE_QUOTA_BYTES = Number(process.env.STORAGE_QUOTA_BYTES) || 2 * 1024 * 1024 * 1024; // 2 GB
+
+const TEMP_UPLOAD_DIR = path.join(os.tmpdir(), 'zmanager_uploads');
+const activeOperationControllers = new Map<string, AbortController>();
+
+function safeError(err: unknown): string {
+  return redactSensitiveForLogs(err instanceof Error ? err.message : String(err));
+}
+
+async function computeDirectoryBytes(dirPath: string): Promise<number> {
+  let total = 0;
+  let visited = 0;
+  async function walk(cur: string, depth: number) {
+    if (depth > 20 || visited > 25000) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (visited > 25000) break;
+      visited++;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const st = await fsp.lstat(full).catch(() => null);
+        if (st) total += st.size;
+      }
+    }
+  }
+  await walk(dirPath, 0);
+  return total;
+}
+
+async function moveTempFileToDest(tempPath: string, destPath: string): Promise<void> {
+  try {
+    await fsp.rename(tempPath, destPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+      await fsp.copyFile(tempPath, destPath);
+      await fsp.unlink(tempPath).catch(() => {});
+    } else {
+      throw err;
+    }
+  }
+}
+
+export async function createApp(options?: { skipVite?: boolean }): Promise<express.Express> {
   await ensureStorageInitialized();
+  await fsp.mkdir(TEMP_UPLOAD_DIR, { recursive: true });
   const db = getDb();
 
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '50mb' }));
 
-  const defaultAllowedOrigins = new Set([
-    'https://localhost',
-    'https://arched-axle-n6t0w.web.app',
-    'http://localhost',
-    'capacitor://localhost',
-    'http://localhost:3000',
-    ...(process.env.CORS_ALLOWED_ORIGINS || '')
-      .split(',')
-      .map((o) => o.trim())
-      .filter(Boolean),
-  ]);
+  const isProduction = process.env.NODE_ENV === 'production';
+  const configuredOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
 
+  // Keep development and production CORS policies cleanly separated
+  const defaultAllowedOrigins = new Set(
+    isProduction
+      ? ['https://localhost', 'capacitor://localhost', ...configuredOrigins]
+      : [
+          'https://localhost',
+          'http://localhost',
+          'capacitor://localhost',
+          'http://localhost:3000',
+          'http://127.0.0.1:3000',
+          'http://localhost:5173',
+          'http://127.0.0.1:5173',
+          ...configuredOrigins,
+        ]
+  );
+
+  // Security headers + CORS for /api
   app.use('/api', (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+
     const origin = req.headers.origin;
     if (origin && defaultAllowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-ZManager-Client');
     }
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
@@ -133,20 +225,180 @@ async function startServer() {
     next();
   });
 
-  const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 50 * 1024 * 1024 },
+  // Rate limiters
+  const authRateLimiter = createRateLimiter({ bucket: 'auth', windowMs: 60_000, maxRequests: 30 });
+  const generalRateLimiter = createRateLimiter({ bucket: 'api', windowMs: 60_000, maxRequests: 600 });
+  const uploadRateLimiter = createRateLimiter({ bucket: 'upload', windowMs: 60_000, maxRequests: 30 });
+  const archiveRateLimiter = createRateLimiter({ bucket: 'archive', windowMs: 60_000, maxRequests: 25 });
+  const scanRateLimiter = createRateLimiter({ bucket: 'scan', windowMs: 60_000, maxRequests: 20 });
+
+  /* ==================== Public Health & Authentication Routes ==================== */
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, version: APP_VERSION });
   });
+
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({
+      authRequired: true,
+      adminPasscodeRequired: isAdminPasscodeConfigured(),
+      version: APP_VERSION,
+    });
+  });
+
+  app.post('/api/auth/session', authRateLimiter, async (req, res) => {
+    try {
+      const { firebaseIdToken, passcode, requestedRole } = (req.body || {}) as {
+        firebaseIdToken?: string;
+        passcode?: string;
+        requestedRole?: 'user' | 'admin';
+      };
+
+      const hasWebClientHeader = req.headers['x-zmanager-client'] === 'web-app';
+      const passcodeRequired = isAdminPasscodeConfigured();
+
+      if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+        const fbPrincipal = await verifyFirebaseIdToken(firebaseIdToken.trim());
+        if (!fbPrincipal) {
+          return res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
+        }
+        let role = fbPrincipal.role;
+        if (passcodeRequired && typeof passcode === 'string' && passcode.trim()) {
+          if (!verifyAdminPasscode(passcode.trim())) {
+            return res.status(401).json({ error: 'Invalid administrator passcode.' });
+          }
+          role = 'admin';
+        }
+        if (requestedRole === 'user') {
+          role = 'user';
+        }
+        const issued = issueSessionToken(fbPrincipal.sub, role, { email: fbPrincipal.email });
+        setSessionCookie(res, issued.token);
+        return res.json({
+          token: issued.token,
+          role,
+          sub: fbPrincipal.sub,
+          email: fbPrincipal.email ?? null,
+          expiresAt: issued.expiresAt,
+        });
+      }
+
+      if (typeof passcode === 'string' && passcode.trim()) {
+        if (!passcodeRequired) {
+          return res.status(400).json({ error: 'ADMIN_PASSCODE is not configured on this server.' });
+        }
+        if (!verifyAdminPasscode(passcode.trim())) {
+          return res.status(401).json({ error: 'Invalid administrator passcode.' });
+        }
+        const issued = issueSessionToken('local_admin', 'admin');
+        setSessionCookie(res, issued.token);
+        return res.json({
+          token: issued.token,
+          role: 'admin',
+          sub: 'local_admin',
+          expiresAt: issued.expiresAt,
+        });
+      }
+
+      if (!hasWebClientHeader) {
+        return res.status(401).json({
+          error: 'Authentication credentials or trusted client handshake required.',
+        });
+      }
+
+      if (passcodeRequired) {
+        if (requestedRole === 'admin') {
+          return res.status(403).json({
+            error: 'Administrator passcode required to elevate session to admin role.',
+          });
+        }
+        const issued = issueSessionToken('workspace_user', 'user');
+        setSessionCookie(res, issued.token);
+        return res.json({
+          token: issued.token,
+          role: 'user',
+          sub: 'workspace_user',
+          expiresAt: issued.expiresAt,
+        });
+      }
+
+      // Single-user local workspace / preview mode without ADMIN_PASSCODE
+      const allowAutoAdmin =
+        process.env.NODE_ENV !== 'production' || process.env.API_ALLOW_AUTO_ADMIN === 'true';
+      const role =
+        requestedRole === 'user' ? 'user' : allowAutoAdmin ? 'admin' : 'user';
+      const issued = issueSessionToken(role === 'admin' ? 'workspace_owner' : 'workspace_user', role);
+      setSessionCookie(res, issued.token);
+      return res.json({
+        token: issued.token,
+        role,
+        sub: role === 'admin' ? 'workspace_owner' : 'workspace_user',
+        expiresAt: issued.expiresAt,
+      });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      revokeSessionToken(authHeader.slice('Bearer '.length).trim());
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  // All remaining /api routes strictly require authentication & rate limiting
+  app.use('/api', generalRateLimiter, requireAuth);
+
+  // Streaming disk-backed upload handler (never buffers large uploads in RAM)
+  const uploadStorage = multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdir(TEMP_UPLOAD_DIR, { recursive: true }, (err) => cb(err, TEMP_UPLOAD_DIR));
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `upload_${Date.now()}_${crypto.randomUUID()}`);
+    },
+  });
+
+  const upload = multer({
+    storage: uploadStorage,
+    limits: {
+      fileSize: UPLOAD_MAX_FILE_BYTES,
+      files: UPLOAD_MAX_FILES,
+    },
+  });
+
+  function cleanupMulterTempFiles(files: Express.Multer.File[] | undefined): Promise<void[]> {
+    if (!files || files.length === 0) return Promise.resolve([]);
+    return Promise.all(
+      files.map((f) => (f.path ? fsp.unlink(f.path).catch(() => {}) : Promise.resolve()))
+    );
+  }
+
+  function findWebDavAccount(accountId: string | null) {
+    if (!accountId) return null;
+    return listCloudAccounts(db).find(
+      (a) => a.id === accountId && a.providerId === 'cloud_webdav'
+    ) ?? null;
+  }
 
   /* ==================== Overview & Locations ==================== */
 
   app.get('/api/overview', async (_req, res) => {
     try {
-      const [locations, recentFiles, analysis] = await Promise.all([
+      const prefs = getUserPreferences(db);
+      const [locations, rawRecent, analysis] = await Promise.all([
         getStorageLocations(),
-        getRecentFiles(12),
+        getRecentFiles(20),
         analyzeStorage(),
       ]);
+      const clearedAt = Number(prefs.recentClearedAt || 0);
+      const recentFiles = clearedAt > 0
+        ? rawRecent.filter((f) => f.modifiedAt > clearedAt).slice(0, 12)
+        : rawRecent.slice(0, 12);
+
       res.json({
         locations,
         recentFiles,
@@ -155,11 +407,20 @@ async function startServer() {
         cloudAccounts: listCloudAccounts(db),
         operations: listOperations(db, 20),
         recycleBinCount: listRecycleBin(db).length,
-        preferences: getUserPreferences(db),
+        preferences: prefs,
         analysis,
       });
     } catch (err) {
-      res.status(500).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(500).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/recent/clear', (_req, res) => {
+    try {
+      const prefs = updateUserPreferences(db, { recentClearedAt: Date.now() });
+      res.json({ ok: true, recentClearedAt: prefs.recentClearedAt });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -168,7 +429,7 @@ async function startServer() {
       const locations = await getStorageLocations();
       res.json({ locations });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      res.status(500).json({ error: safeError(err) });
     }
   });
 
@@ -187,7 +448,7 @@ async function startServer() {
 
       let items;
       if (providerId === 'cloud_webdav') {
-        const account = listCloudAccounts(db).find((a) => a.id === accountId);
+        const account = findWebDavAccount(accountId);
         if (!account) {
           return res.status(404).json({ error: 'WebDAV account not found.' });
         }
@@ -219,7 +480,7 @@ async function startServer() {
         viewConfig,
       });
     } catch (err) {
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -236,10 +497,19 @@ async function startServer() {
         parentPath?: string;
         name: string;
       };
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Folder name is required.' });
+      }
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const createdPath = await createWebDavFolder(account, parentPath, name);
+        return res.json({ path: createdPath });
+      }
       const createdPath = await createFolderOnDisk(providerId, accountId, parentPath, name);
       res.json({ path: createdPath });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -258,68 +528,133 @@ async function startServer() {
         name: string;
         content?: string;
       };
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'File name is required.' });
+      }
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const createdPath = await uploadWebDavFile(
+          account,
+          parentPath,
+          name,
+          typeof content === 'string' ? content : '',
+          (mime.lookup(name) || 'text/plain; charset=utf-8').toString()
+        );
+        return res.json({ path: createdPath });
+      }
       const createdPath = await createFileOnDisk(providerId, accountId, parentPath, name, content);
       res.json({ path: createdPath });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/files/upload', upload.array('files', 20), async (req, res) => {
-    try {
-      const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
-      const accountId = req.body.accountId ? String(req.body.accountId) : null;
-      const parentPath = normalizeRelPath(String(req.body.parentPath || ''));
-      const rootDir = getRootDirForProvider(providerId, accountId);
-      const destDir = resolveSafeSubpath(rootDir, parentPath);
-      await fsp.mkdir(destDir, { recursive: true });
-
+  app.post('/api/files/upload', uploadRateLimiter, (req, res) => {
+    upload.array('files', UPLOAD_MAX_FILES)(req, res, async (multerErr) => {
       const uploadedFiles = (req.files as Express.Multer.File[]) || [];
-      if (uploadedFiles.length === 0) {
-        return res.status(400).json({ error: 'No files provided for upload.' });
+      if (multerErr) {
+        await cleanupMulterTempFiles(uploadedFiles);
+        const status =
+          multerErr instanceof multer.MulterError && multerErr.code === 'LIMIT_FILE_SIZE'
+            ? 413
+            : 400;
+        return res.status(status).json({ error: safeError(multerErr) });
       }
 
-      const saved: string[] = [];
-      let totalBytes = 0;
-      for (const file of uploadedFiles) {
-        const safeName = validateSingleName(file.originalname);
-        let finalName = safeName;
-        let destFull = resolveSafeSubpath(destDir, finalName);
-        if (fs.existsSync(destFull)) {
-          const lower = safeName.toLowerCase();
-          const doubleExt = ['.tar.gz', '.tar.bz2', '.tar.xz'].find((e) => lower.endsWith(e));
-          const ext = doubleExt || path.extname(safeName);
-          const base = ext ? safeName.slice(0, safeName.length - ext.length) : safeName;
-          let counter = 1;
-          while (fs.existsSync(destFull)) {
-            finalName = `${base} (${counter})${ext}`;
-            destFull = resolveSafeSubpath(destDir, finalName);
-            counter++;
-          }
+      try {
+        const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
+        const accountId = req.body.accountId ? String(req.body.accountId) : null;
+        const parentPath = normalizeRelPath(String(req.body.parentPath || ''));
+
+        if (uploadedFiles.length === 0) {
+          return res.status(400).json({ error: 'No files provided for upload.' });
         }
-        await fsp.writeFile(destFull, file.buffer);
-        saved.push(parentPath ? `${parentPath}/${finalName}` : finalName);
-        totalBytes += file.size;
+
+        const totalIncomingBytes = uploadedFiles.reduce((sum, f) => sum + (f.size || 0), 0);
+        if (totalIncomingBytes > UPLOAD_MAX_TOTAL_BYTES) {
+          return res.status(413).json({
+            error: `Total upload size exceeds limit (${Math.round(
+              UPLOAD_MAX_TOTAL_BYTES / (1024 * 1024)
+            )} MB per request).`,
+          });
+        }
+
+        if (providerId === 'cloud_webdav') {
+          const account = findWebDavAccount(accountId);
+          if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+          const saved: string[] = [];
+          for (const file of uploadedFiles) {
+            const safeName = validateSingleName(file.originalname);
+            const buf = await fsp.readFile(file.path);
+            const rel = await uploadWebDavFile(
+              account,
+              parentPath,
+              safeName,
+              buf,
+              file.mimetype || (mime.lookup(safeName) || 'application/octet-stream').toString()
+            );
+            saved.push(rel);
+          }
+          return res.json({ uploaded: saved });
+        }
+
+        // Enforce workspace storage quota before moving files into storage
+        const usedBytes = await computeDirectoryBytes(INTERNAL_ROOT);
+        if (usedBytes + totalIncomingBytes > STORAGE_QUOTA_BYTES) {
+          return res.status(507).json({
+            error: `Upload rejected: workspace storage quota (${Math.round(
+              STORAGE_QUOTA_BYTES / (1024 * 1024)
+            )} MB) would be exceeded.`,
+          });
+        }
+
+        const rootDir = getRootDirForProvider(providerId, accountId);
+        const destDir = resolveSafeSubpath(rootDir, parentPath);
+        await fsp.mkdir(destDir, { recursive: true });
+
+        const saved: string[] = [];
+        for (const file of uploadedFiles) {
+          const safeName = validateSingleName(file.originalname);
+          let finalName = safeName;
+          let destFull = resolveSafeSubpath(destDir, finalName);
+          if (fs.existsSync(destFull)) {
+            const lower = safeName.toLowerCase();
+            const doubleExt = ['.tar.gz', '.tar.bz2', '.tar.xz'].find((e) => lower.endsWith(e));
+            const ext = doubleExt || path.extname(safeName);
+            const base = ext ? safeName.slice(0, safeName.length - ext.length) : safeName;
+            let counter = 1;
+            while (fs.existsSync(destFull)) {
+              finalName = `${base} (${counter})${ext}`;
+              destFull = resolveSafeSubpath(destDir, finalName);
+              counter++;
+            }
+          }
+          await moveTempFileToDest(file.path, destFull);
+          saved.push(parentPath ? `${parentPath}/${finalName}` : finalName);
+        }
+
+        recordOperation(db, {
+          id: crypto.randomUUID(),
+          type: 'upload',
+          title: `Uploaded ${saved.length} file(s) to /${parentPath}`,
+          sourcePath: 'Local Browser Upload',
+          destinationPath: parentPath || '/',
+          status: 'completed',
+          progress: 100,
+          totalBytes: totalIncomingBytes,
+          processedBytes: totalIncomingBytes,
+          createdAt: Date.now(),
+          completedAt: Date.now(),
+        });
+
+        res.json({ uploaded: saved });
+      } catch (err) {
+        res.status(400).json({ error: safeError(err) });
+      } finally {
+        await cleanupMulterTempFiles(uploadedFiles);
       }
-
-      recordOperation(db, {
-        id: crypto.randomUUID(),
-        type: 'upload',
-        title: `Uploaded ${saved.length} file(s) to /${parentPath}`,
-        sourcePath: 'Local Browser Upload',
-        destinationPath: parentPath || '/',
-        status: 'completed',
-        progress: 100,
-        totalBytes,
-        processedBytes: totalBytes,
-        createdAt: Date.now(),
-        completedAt: Date.now(),
-      });
-
-      res.json({ uploaded: saved });
-    } catch (err) {
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
-    }
+    });
   });
 
   app.post('/api/files/rename', async (req, res) => {
@@ -335,10 +670,16 @@ async function startServer() {
         itemPath: string;
         newName: string;
       };
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const nextPath = await moveWebDavItem(account, itemPath, newName);
+        return res.json({ path: nextPath });
+      }
       const nextPath = await renameItemOnDisk(providerId, accountId, itemPath, newName);
       res.json({ path: nextPath });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -348,7 +689,7 @@ async function startServer() {
         action: req.body.action === 'move' ? 'move' : 'copy',
         sourceProviderId: req.body.sourceProviderId || 'local_internal',
         sourceAccountId: req.body.sourceAccountId ?? null,
-        sourcePaths: req.body.sourcePaths || [],
+        sourcePaths: Array.isArray(req.body.sourcePaths) ? req.body.sourcePaths : [],
         destProviderId: req.body.destProviderId || 'local_internal',
         destAccountId: req.body.destAccountId ?? null,
         destDirRel: req.body.destDir || '',
@@ -356,11 +697,11 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith('CONFLICT:')) {
         return res.status(409).json({ conflict: true, itemName: msg.slice('CONFLICT:'.length) });
       }
-      res.status(400).json({ error: msg });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -377,10 +718,21 @@ async function startServer() {
         paths: string[];
         permanent?: boolean;
       };
+      if (!Array.isArray(paths) || paths.length === 0) {
+        return res.status(400).json({ error: 'At least one item path is required.' });
+      }
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        for (const p of paths) {
+          await deleteWebDavItem(account, p);
+        }
+        return res.json({ deletedCount: paths.length, recycledCount: 0 });
+      }
       const result = await moveToRecycleBin(providerId, accountId, paths, permanent);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -389,13 +741,34 @@ async function startServer() {
       const providerId = (req.query.providerId as StorageProviderId) || 'local_internal';
       const accountId = req.query.accountId ? String(req.query.accountId) : null;
       const relPath = normalizeRelPath(String(req.query.path || ''));
+      const MAX_EDITOR_BYTES = 5 * 1024 * 1024;
+
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const dl = await downloadWebDavFile(account, relPath);
+        if (dl.buffer.length > MAX_EDITOR_BYTES) {
+          return res.status(413).json({ error: 'Remote file exceeds 5 MB built-in editor safeguard.' });
+        }
+        const text = dl.buffer.toString('utf8');
+        return res.json({
+          path: relPath,
+          name: dl.filename,
+          size: dl.buffer.length,
+          modifiedAt: Date.now(),
+          encoding: 'UTF-8',
+          lineEnding: text.includes('\r\n') ? 'CRLF' : 'LF',
+          readOnly: false,
+          content: text,
+        });
+      }
+
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
       const stat = await fsp.stat(fullPath);
       if (stat.isDirectory()) {
         return res.status(400).json({ error: 'Cannot open a directory in the text editor.' });
       }
-      const MAX_EDITOR_BYTES = 5 * 1024 * 1024;
       if (stat.size > MAX_EDITOR_BYTES) {
         return res.status(413).json({
           error: `File exceeds the 5 MB built-in editor safeguard (${Math.round(
@@ -416,7 +789,7 @@ async function startServer() {
         content: buf.toString('utf8'),
       });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -437,6 +810,23 @@ async function startServer() {
       if (!itemPath || typeof content !== 'string') {
         return res.status(400).json({ error: 'itemPath and text content are required.' });
       }
+
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const cleanRel = normalizeRelPath(itemPath);
+        const parent = cleanRel.includes('/') ? cleanRel.slice(0, cleanRel.lastIndexOf('/')) : '';
+        const name = path.posix.basename(cleanRel);
+        await uploadWebDavFile(
+          account,
+          parent,
+          name,
+          content,
+          (mime.lookup(name) || 'text/plain; charset=utf-8').toString()
+        );
+        return res.json({ path: cleanRel, size: Buffer.byteLength(content, 'utf8'), modifiedAt: Date.now() });
+      }
+
       const rootDir = getRootDirForProvider(providerId, accountId);
       const cleanRel = normalizeRelPath(itemPath);
       const fullPath = resolveSafeSubpath(rootDir, cleanRel);
@@ -457,7 +847,7 @@ async function startServer() {
       if (tempPath) {
         await fsp.unlink(tempPath).catch(() => {});
       }
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -506,7 +896,7 @@ async function startServer() {
       if (tempPath) {
         await fsp.unlink(tempPath).catch(() => {});
       }
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -521,7 +911,6 @@ async function startServer() {
         content,
         base64,
         overwriteCopy = false,
-        formatLabel,
         simulateStep6Failure = false,
       } = req.body as {
         providerId?: StorageProviderId;
@@ -557,6 +946,9 @@ async function startServer() {
         return res.status(400).json({ error: 'Either content or base64 payload is required.' });
       }
 
+      // Security: fault-injection test hook is strictly disabled outside NODE_ENV === 'test'
+      const allowFailureSimulation = process.env.NODE_ENV === 'test' && Boolean(simulateStep6Failure);
+
       const result = await safeSaveFileOnDisk({
         providerId,
         accountId,
@@ -565,7 +957,7 @@ async function startServer() {
         targetPath,
         data,
         allowAutoUniqueCopy: Boolean(req.body?.allowAutoUniqueCopy || overwriteCopy),
-        simulateStep6Failure: Boolean(simulateStep6Failure),
+        simulateStep6Failure: allowFailureSimulation,
       });
 
       if (!result.ok) {
@@ -573,7 +965,7 @@ async function startServer() {
       }
       res.json(result);
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith('CONFLICT:')) {
         return res.status(409).json({
           conflict: true,
@@ -581,7 +973,7 @@ async function startServer() {
           error: `A file already exists at "${msg.slice('CONFLICT:'.length)}". Choose a different name or allow overwrite.`,
         });
       }
-      res.status(400).json({ error: redactSensitiveForLogs(msg) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -591,6 +983,21 @@ async function startServer() {
       const accountId = req.query.accountId ? String(req.query.accountId) : null;
       const relPath = normalizeRelPath(String(req.query.path || ''));
       const download = req.query.download === '1';
+
+      if (providerId === 'cloud_webdav') {
+        const account = findWebDavAccount(accountId);
+        if (!account) return res.status(404).json({ error: 'WebDAV account not found.' });
+        const dl = await downloadWebDavFile(account, relPath);
+        res.setHeader('Content-Type', dl.contentType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader(
+          'Content-Disposition',
+          buildContentDisposition(download ? 'attachment' : 'inline', dl.filename)
+        );
+        res.setHeader('Content-Length', String(dl.buffer.length));
+        return res.end(dl.buffer);
+      }
+
       const rootDir = getRootDirForProvider(providerId, accountId);
       const fullPath = resolveSafeSubpath(rootDir, relPath);
       const stat = await fsp.stat(fullPath);
@@ -648,7 +1055,7 @@ async function startServer() {
       });
       stream.pipe(res);
     } catch (err) {
-      res.status(404).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(404).json({ error: safeError(err) });
     }
   });
 
@@ -817,7 +1224,7 @@ async function startServer() {
         folderCount,
       });
     } catch (err) {
-      res.status(404).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(404).json({ error: safeError(err) });
     }
   });
 
@@ -855,11 +1262,11 @@ async function startServer() {
 
       res.json({ ok: true, updatedCount: acc.count, modifiedAt: Math.round(modifiedAt) });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/files/permissions', async (req, res) => {
+  app.post('/api/files/permissions', requireAdmin, async (req, res) => {
     try {
       const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
       const accountId = req.body.accountId ? String(req.body.accountId) : null;
@@ -897,11 +1304,11 @@ async function startServer() {
         permissions: modeNum.toString(8).padStart(4, '0'),
       });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/files/owner', async (req, res) => {
+  app.post('/api/files/owner', requireAdmin, async (req, res) => {
     try {
       const providerId = (req.body.providerId as StorageProviderId) || 'local_internal';
       const accountId = req.body.accountId ? String(req.body.accountId) : null;
@@ -939,7 +1346,7 @@ async function startServer() {
         error:
           (err as NodeJS.ErrnoException)?.code === 'EPERM'
             ? 'Changing owner/group requires elevated root permissions on this host.'
-            : (err as Error).message,
+            : safeError(err),
       });
     }
   });
@@ -958,7 +1365,7 @@ async function startServer() {
       });
       res.json({ results });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -986,7 +1393,7 @@ async function startServer() {
       );
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1003,7 +1410,7 @@ async function startServer() {
       saveFolderViewConfig(db, scopeKey, config);
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1033,7 +1440,7 @@ async function startServer() {
       );
       res.json({ group });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1042,7 +1449,7 @@ async function startServer() {
       deleteCustomGroup(db, req.params.id);
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1071,11 +1478,15 @@ async function startServer() {
       );
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
   /* ==================== Archive Engine ==================== */
+
+  app.get('/api/archives/capabilities', (_req, res) => {
+    res.json({ capabilities: ARCHIVE_FORMAT_CAPABILITIES });
+  });
 
   app.get('/api/archives/list', async (req, res) => {
     try {
@@ -1087,11 +1498,11 @@ async function startServer() {
       const info = await listArchiveEntries(fullPath);
       res.json(info);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/archives/create', async (req, res) => {
+  app.post('/api/archives/create', archiveRateLimiter, async (req, res) => {
     try {
       const {
         providerId = 'local_internal',
@@ -1119,6 +1530,8 @@ async function startServer() {
           ? `${safeName}.tar`
           : format === 'tar.gz' && !safeName.endsWith('.tar.gz') && !safeName.endsWith('.tgz')
           ? `${safeName}.tar.gz`
+          : format === 'gz' && !safeName.endsWith('.gz')
+          ? `${safeName}.gz`
           : safeName;
       const destRel = cleanDest ? `${cleanDest}/${finalName}` : finalName;
       const destFull = resolveSafeSubpath(rootDir, destRel);
@@ -1139,11 +1552,18 @@ async function startServer() {
       });
       res.json({ path: destRel, ...result });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/archives/extract', async (req, res) => {
+  app.post('/api/archives/extract', archiveRateLimiter, async (req, res) => {
+    const operationId =
+      typeof req.body?.operationId === 'string' && req.body.operationId.trim()
+        ? req.body.operationId.trim()
+        : crypto.randomUUID();
+    const controller = new AbortController();
+    activeOperationControllers.set(operationId, controller);
+
     try {
       const {
         providerId = 'local_internal',
@@ -1163,10 +1583,12 @@ async function startServer() {
       const rootDir = getRootDirForProvider(providerId, accountId);
       const archiveFull = resolveSafeSubpath(rootDir, normalizeRelPath(archivePath));
       const destFull = resolveSafeSubpath(rootDir, normalizeRelPath(destDir));
-      const result = await extractArchive(archiveFull, destFull, selectedEntries, conflictPolicy);
+      const result = await extractArchive(archiveFull, destFull, selectedEntries, conflictPolicy, {
+        signal: controller.signal,
+      });
 
       recordOperation(db, {
-        id: crypto.randomUUID(),
+        id: operationId,
         type: 'extract',
         title: `Extracted ${path.basename(archiveFull)} (${result.extractedCount} files)`,
         sourcePath: archivePath,
@@ -1178,13 +1600,15 @@ async function startServer() {
         createdAt: Date.now(),
         completedAt: Date.now(),
       });
-      res.json(result);
+      res.json({ operationId, ...result });
     } catch (err) {
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
+    } finally {
+      activeOperationControllers.delete(operationId);
     }
   });
 
-  app.post('/api/archives/test', async (req, res) => {
+  app.post('/api/archives/test', archiveRateLimiter, async (req, res) => {
     try {
       const { providerId = 'local_internal', accountId = null, archivePath } = req.body as {
         providerId?: StorageProviderId;
@@ -1196,11 +1620,11 @@ async function startServer() {
       const report = await testArchiveIntegrity(archiveFull);
       res.json(report);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/archives/modify', async (req, res) => {
+  app.post('/api/archives/modify', archiveRateLimiter, async (req, res) => {
     try {
       const {
         providerId = 'local_internal',
@@ -1222,7 +1646,7 @@ async function startServer() {
       await modifyZipEntry(archiveFull, action, entryPath, newName);
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1248,7 +1672,7 @@ async function startServer() {
       const result = await restoreFromRecycleBin(ids, conflictPolicy, destDir);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1258,7 +1682,7 @@ async function startServer() {
       const removed = await permanentlyDeleteRecycleEntries(ids);
       res.json({ removed });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1268,13 +1692,13 @@ async function startServer() {
       const removed = await permanentlyDeleteRecycleEntries(allIds);
       res.json({ removed });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
   /* ==================== Duplicates, Comparison & Storage Analyzer ==================== */
 
-  app.post('/api/duplicates/scan', async (req, res) => {
+  app.post('/api/duplicates/scan', scanRateLimiter, async (req, res) => {
     try {
       const result = await scanForDuplicates({
         scopeRelPath: req.body.scopePath || '',
@@ -1283,7 +1707,7 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1314,16 +1738,16 @@ async function startServer() {
       );
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.get('/api/storage-analysis', async (_req, res) => {
+  app.get('/api/storage-analysis', scanRateLimiter, async (_req, res) => {
     try {
       const report = await analyzeStorage();
       res.json(report);
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      res.status(500).json({ error: safeError(err) });
     }
   });
 
@@ -1343,7 +1767,7 @@ async function startServer() {
       });
       res.json({ bookmark });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1352,7 +1776,7 @@ async function startServer() {
       reorderBookmarks(db, req.body.orderedIds || []);
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1361,7 +1785,7 @@ async function startServer() {
       renameBookmark(db, req.params.id, String(req.body.label || '').trim());
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1386,11 +1810,11 @@ async function startServer() {
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  /* ==================== App Associations (Spec §46) ==================== */
+  /* ==================== App Associations ==================== */
 
   app.get('/api/app-associations', (_req, res) => {
     res.json({ associations: listAppAssociations(db) });
@@ -1408,7 +1832,7 @@ async function startServer() {
       });
       res.json({ association: record });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1417,7 +1841,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/app-associations/reset-all', (_req, res) => {
+  app.post('/api/app-associations/reset-all', requireAdmin, (_req, res) => {
     resetAllAppAssociations(db);
     res.json({ ok: true });
   });
@@ -1432,23 +1856,23 @@ async function startServer() {
     res.json({ accounts: listCloudAccounts(db) });
   });
 
-  app.post('/api/cloud/accounts', async (req, res) => {
+  app.post('/api/cloud/accounts', requireAdmin, async (req, res) => {
     try {
       const account = await configureCloudAccount(req.body);
       res.json({ account });
     } catch (err) {
-      res.status(400).json({ error: redactSensitiveForLogs((err as Error).message) });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/cloud/accounts/:id/default', (req, res) => {
+  app.post('/api/cloud/accounts/:id/default', requireAdmin, (req, res) => {
     const account = listCloudAccounts(db).find((a) => a.id === req.params.id);
     if (!account) return res.status(404).json({ error: 'Account not found.' });
     saveCloudAccount(db, { ...account, isDefaultUpload: true });
     res.json({ ok: true });
   });
 
-  app.delete('/api/cloud/accounts/:id', (req, res) => {
+  app.delete('/api/cloud/accounts/:id', requireAdmin, (req, res) => {
     deleteCloudAccount(db, req.params.id);
     res.json({ ok: true });
   });
@@ -1457,7 +1881,7 @@ async function startServer() {
     res.json({ pairs: listSyncPairs(db), history: listSyncHistory(db) });
   });
 
-  app.post('/api/sync/pairs', (req, res) => {
+  app.post('/api/sync/pairs', requireAdmin, (req, res) => {
     try {
       const pair: SyncPair = {
         id: crypto.randomUUID(),
@@ -1477,11 +1901,11 @@ async function startServer() {
       saveSyncPair(db, pair);
       res.json({ pair });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.put('/api/sync/pairs/:id/pause', (req, res) => {
+  app.put('/api/sync/pairs/:id/pause', requireAdmin, (req, res) => {
     const pair = listSyncPairs(db).find((p) => p.id === req.params.id);
     if (!pair) return res.status(404).json({ error: 'Sync pair not found.' });
     const updated = { ...pair, paused: Boolean(req.body.paused) };
@@ -1489,16 +1913,16 @@ async function startServer() {
     res.json({ pair: updated });
   });
 
-  app.post('/api/sync/pairs/:id/run', async (req, res) => {
+  app.post('/api/sync/pairs/:id/run', requireAdmin, async (req, res) => {
     try {
       const result = await runSyncPair(req.params.id);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.delete('/api/sync/pairs/:id', (req, res) => {
+  app.delete('/api/sync/pairs/:id', requireAdmin, (req, res) => {
     deleteSyncPair(db, req.params.id);
     res.json({ ok: true });
   });
@@ -1517,7 +1941,7 @@ async function startServer() {
       );
       res.json(resPin);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
@@ -1530,7 +1954,7 @@ async function startServer() {
     res.json({ backups: listBackupHistory(db) });
   });
 
-  app.post('/api/backups', async (req, res) => {
+  app.post('/api/backups', requireAdmin, async (req, res) => {
     try {
       const backup = await createVersionedBackup({
         includeSettings: Boolean(req.body.includeSettings),
@@ -1542,20 +1966,20 @@ async function startServer() {
       });
       res.json({ backup });
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.post('/api/backups/:id/restore', async (req, res) => {
+  app.post('/api/backups/:id/restore', requireAdmin, async (req, res) => {
     try {
       const result = await verifyAndRestoreBackup(req.params.id);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: (err as Error).message });
+      res.status(400).json({ error: safeError(err) });
     }
   });
 
-  app.delete('/api/backups/:id', async (req, res) => {
+  app.delete('/api/backups/:id', requireAdmin, async (req, res) => {
     await deleteBackup(req.params.id);
     res.json({ ok: true });
   });
@@ -1566,11 +1990,21 @@ async function startServer() {
     res.json({ operations: listOperations(db, 100) });
   });
 
+  app.post('/api/operations/:id/cancel', (req, res) => {
+    const controller = activeOperationControllers.get(req.params.id);
+    if (!controller) {
+      return res.status(404).json({ error: 'No active cancellable operation with that ID.' });
+    }
+    controller.abort();
+    activeOperationControllers.delete(req.params.id);
+    res.json({ ok: true, cancelled: true });
+  });
+
   app.get('/api/preferences', (_req, res) => {
     res.json({ preferences: getUserPreferences(db) });
   });
 
-  app.put('/api/preferences', (req, res) => {
+  app.put('/api/preferences', requireAdmin, (req, res) => {
     const prefs = updateUserPreferences(db, req.body);
     res.json({ preferences: prefs });
   });
@@ -1579,14 +2013,14 @@ async function startServer() {
     res.json({ folders: listExcludedFolders(db) });
   });
 
-  app.post('/api/excluded-folders', (req, res) => {
+  app.post('/api/excluded-folders', requireAdmin, (req, res) => {
     const folder = normalizeRelPath(String(req.body.path || ''));
     if (!folder) return res.status(400).json({ error: 'Folder path is required.' });
     addExcludedFolder(db, folder);
     res.json({ folders: listExcludedFolders(db) });
   });
 
-  app.delete('/api/excluded-folders', (req, res) => {
+  app.delete('/api/excluded-folders', requireAdmin, (req, res) => {
     removeExcludedFolder(db, normalizeRelPath(String(req.query.path || '')));
     res.json({ folders: listExcludedFolders(db) });
   });
@@ -1602,29 +2036,46 @@ async function startServer() {
   });
 
   // Fallback for Vite dev / production static serving
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (!options?.skipVite) {
+    if (process.env.NODE_ENV !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
-  // Silence unused default preferences import warning
   void DEFAULT_PREFERENCES;
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ZManager running at http://localhost:${PORT}`);
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isDirectEntry =
+  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectEntry) {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd && (!process.env.API_SESSION_SECRET || process.env.API_SESSION_SECRET.trim().length < 16)) {
+    console.warn(
+      '[ZManager] Warning: Running in production without API_SESSION_SECRET (>=16 chars). Using an ephemeral per-process secret.'
+    );
+  }
+  createApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(
+          `ZManager v${APP_VERSION} running locally at http://localhost:${PORT} (${isProd ? 'production' : 'development'} mode)`
+        );
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}

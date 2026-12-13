@@ -10,8 +10,7 @@ export type StorageProviderId =
   | 'cloud_sftp'
   | 'cloud_smb'
   | 'cloud_ftps'
-  | 'cloud_ftp'
-  | 'cloud_sandbox';
+  | 'cloud_ftp';
 
 export type SyncState =
   | 'local'
@@ -133,12 +132,15 @@ export interface HandlerApp {
   id: string;
   label: string;
   description: string;
-  category: 'editor' | 'viewer' | 'archive' | 'browser' | 'download';
+  category: 'editor' | 'viewer' | 'archive' | 'browser' | 'download' | 'android_app';
   supportedExtensions: string[];
   supportedMimePrefixes: string[];
   isBuiltIn: boolean;
   isAvailable: boolean;
   supportsEdit?: boolean;
+  packageName?: string;
+  activityName?: string;
+  iconBase64?: string | null;
 }
 
 export interface RecycleBinEntry {
@@ -249,6 +251,7 @@ export interface CloudAccount {
   statusDetail: string;
   isDefaultUpload: boolean;
   isEncryptedTransport: boolean;
+  allowLocalNetwork?: boolean;
   hostKeyFingerprint?: string | null;
   lastSyncedAt?: number | null;
   createdAt: number;
@@ -419,6 +422,7 @@ export interface UserPreferences {
   rootModeEnabled: boolean;
   confirmBeforeDelete: boolean;
   maxOfflineCacheMb: number;
+  recentClearedAt?: number;
 }
 
 export type NavSection =

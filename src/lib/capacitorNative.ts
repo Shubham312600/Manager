@@ -16,12 +16,58 @@ export interface NativeStorageStats {
   hasAllFilesAccess?: boolean;
 }
 
+export interface NativeInstalledApp {
+  packageName: string;
+  activityName: string;
+  label: string;
+  iconBase64?: string | null;
+}
+
+export interface NativeSafTree {
+  uri: string;
+  label: string;
+  canRead: boolean;
+  canWrite: boolean;
+  persistedTime: number;
+}
+
+export interface NativeSafItem {
+  documentId: string;
+  uri: string;
+  name: string;
+  mimeType: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: number;
+  canWrite: boolean;
+  canDelete: boolean;
+  canRename: boolean;
+}
+
 interface NexusNativeBridgeInterface {
   hasAllFilesAccess?: () => boolean;
   requestAllFilesAccess?: () => boolean;
   getStorageStats?: () => string;
   openFileWithApp?: (pathOrUri: string, mimeType: string) => string;
+  queryCompatibleApps?: (pathOrUri: string, mimeType: string) => string;
+  isAppAvailable?: (packageName: string, activityName: string) => string;
+  openFileWithSpecificApp?: (
+    pathOrUri: string,
+    mimeType: string,
+    packageName: string,
+    activityName: string,
+    grantWrite: boolean
+  ) => string;
+  stageBase64ForExternalOpen?: (fileName: string, base64Content: string) => string;
   shareFile?: (pathOrUri: string, mimeType: string) => string;
+  requestSafDocumentTree?: () => boolean;
+  getPersistedSafTrees?: () => string;
+  releaseSafTree?: (treeUriStr: string) => string;
+  listSafDirectory?: (treeUriStr: string, parentDocumentId: string) => string;
+  createSafFolder?: (treeUriStr: string, parentDocumentId: string, name: string) => string;
+  renameSafItem?: (treeUriStr: string, documentId: string, newName: string) => string;
+  deleteSafItem?: (treeUriStr: string, documentId: string) => string;
+  checkRootAvailability?: () => string;
   getDetailedProperties?: (pathOrUri: string) => string;
   modifyFileTime?: (
     pathOrUri: string,
@@ -42,6 +88,113 @@ interface NexusNativeBridgeInterface {
     applySubFiles: boolean,
     applySubFolders: boolean
   ) => string;
+  scheduleBackgroundSync?: (configJson: string) => string;
+  runBackgroundSyncNow?: (configJson: string) => string;
+  cancelBackgroundSync?: (jobId: string) => string;
+  cancelAllBackgroundSyncJobs?: () => string;
+  getBackgroundSyncJobs?: () => string;
+  getMediaStorePermissionStatus?: () => string;
+  requestMediaStorePermissions?: (category: string) => boolean;
+  queryMediaStoreCategory?: (
+    category: string,
+    limit: number,
+    offset: number,
+    searchQuery: string
+  ) => string;
+  getMediaStoreCategoryCounts?: () => string;
+}
+
+export type MediaStoreCategory = 'images' | 'videos' | 'audio' | 'documents' | 'downloads';
+export type MediaPermissionState = 'granted' | 'partial' | 'denied';
+
+export interface NativeBackgroundSyncConfig {
+  jobId: string;
+  providerId: string;
+  intervalMinutes?: number;
+  requiresUnmeteredNetwork?: boolean;
+  requiresBatteryNotLow?: boolean;
+  requiresCharging?: boolean;
+  localPath?: string;
+  localTreeUri?: string;
+  remoteEndpointUrl?: string;
+  direction?: 'two_way' | 'upload_only' | 'download_only';
+}
+
+export interface NativeBackgroundSyncJobStatus {
+  jobId: string;
+  providerId: string;
+  uniqueWorkName: string;
+  workId?: string;
+  mode: 'periodic' | 'one_time';
+  state: 'enqueued' | 'running' | 'succeeded' | 'failed' | 'blocked' | 'cancelled' | 'unknown';
+  runAttemptCount: number;
+  progressPercent: number;
+  progressStage: string;
+  itemsProcessed: number;
+  intervalMinutes: number;
+  requiresUnmeteredNetwork: boolean;
+  requiresBatteryNotLow: boolean;
+  requiresCharging: boolean;
+  localPath?: string;
+  localTreeUri?: string;
+  remoteEndpointUrl?: string;
+  direction?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  lastRunStatus?: string;
+  updatedAt: number;
+}
+
+export interface NativeMediaPermissionStatus {
+  ok: boolean;
+  sdkInt: number;
+  allFilesAccess: boolean;
+  images: MediaPermissionState;
+  videos: MediaPermissionState;
+  audio: MediaPermissionState;
+  documents: MediaPermissionState;
+  downloads: MediaPermissionState;
+  error?: string;
+}
+
+export interface NativeMediaStoreItem {
+  id: string;
+  mediaId: number;
+  contentUri: string;
+  name: string;
+  relativePath: string;
+  path: string;
+  mimeType: string;
+  size: number;
+  modifiedAt: number;
+  dateAdded: number;
+  bucketName: string;
+  category: MediaStoreCategory;
+  source: 'mediastore';
+  durationMs?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface NativeMediaStoreQueryResult {
+  ok: boolean;
+  category: MediaStoreCategory;
+  permissionState: MediaPermissionState;
+  items: NativeMediaStoreItem[];
+  totalCount: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  error?: string;
+}
+
+export interface NativeMediaStoreCountsResult {
+  ok: boolean;
+  categories: Record<
+    MediaStoreCategory,
+    { permissionState: MediaPermissionState; count: number; totalBytes: number }
+  >;
+  error?: string;
 }
 
 export interface NativeDetailedProperties {
@@ -108,6 +261,91 @@ export function requestNativeAllFilesAccess(): boolean {
   return false;
 }
 
+export function queryNativeCompatibleApps(
+  pathOrUri: string,
+  mimeType: string
+): { ok: boolean; apps: NativeInstalledApp[]; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.queryCompatibleApps) {
+    try {
+      const raw = window.NexusNative.queryCompatibleApps(pathOrUri, mimeType || '*/*');
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        apps?: NativeInstalledApp[];
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        apps: Array.isArray(parsed.apps) ? parsed.apps : [],
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        apps: [],
+        error: err instanceof Error ? err.message : 'Unable to query installed apps.',
+      };
+    }
+  }
+  return { ok: false, apps: [] };
+}
+
+export function isNativeAppAvailable(packageName: string, activityName = ''): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.isAppAvailable) {
+    try {
+      const raw = window.NexusNative.isAppAvailable(packageName, activityName);
+      const parsed = JSON.parse(raw) as { ok?: boolean; available?: boolean };
+      return Boolean(parsed.ok && parsed.available);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function openNativeFileWithSpecificApp(
+  pathOrUri: string,
+  mimeType: string,
+  packageName: string,
+  activityName = '',
+  grantWrite = false
+): { ok: boolean; errorCode?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.openFileWithSpecificApp) {
+    try {
+      const raw = window.NexusNative.openFileWithSpecificApp(
+        pathOrUri,
+        mimeType || '*/*',
+        packageName,
+        activityName,
+        grantWrite
+      );
+      const parsed = JSON.parse(raw) as { ok?: boolean; errorCode?: string; error?: string };
+      return { ok: Boolean(parsed.ok), errorCode: parsed.errorCode, error: parsed.error };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to open file with selected app.',
+      };
+    }
+  }
+  return { ok: false, error: 'Native Android package launcher is not available on this platform.' };
+}
+
+export function stageBase64ForNativeOpen(
+  fileName: string,
+  base64Content: string
+): { ok: boolean; path?: string; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.stageBase64ForExternalOpen) {
+    try {
+      const raw = window.NexusNative.stageBase64ForExternalOpen(fileName, base64Content);
+      const parsed = JSON.parse(raw) as { ok?: boolean; path?: string; error?: string };
+      return { ok: Boolean(parsed.ok), path: parsed.path, error: parsed.error };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to stage cloud file.' };
+    }
+  }
+  return { ok: false, error: 'Native staging bridge unavailable.' };
+}
+
 export function openNativeFileWithApp(
   pathOrUri: string,
   mimeType: string
@@ -139,6 +377,101 @@ export function shareNativeFile(
   }
   return { ok: false, error: 'Native Android file sharing is not available on this platform.' };
 }
+
+/* ==================== SAF (Storage Access Framework) Helpers ==================== */
+
+export function requestNativeSafTree(): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.requestSafDocumentTree) {
+    try {
+      return Boolean(window.NexusNative.requestSafDocumentTree());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function getNativeSafTrees(): NativeSafTree[] {
+  if (typeof window !== 'undefined' && window.NexusNative?.getPersistedSafTrees) {
+    try {
+      const raw = window.NexusNative.getPersistedSafTrees();
+      const parsed = JSON.parse(raw) as { ok?: boolean; trees?: NativeSafTree[] };
+      return parsed.ok && Array.isArray(parsed.trees) ? parsed.trees : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export function releaseNativeSafTree(treeUriStr: string): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.releaseSafTree) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.releaseSafTree(treeUriStr)) as { ok?: boolean };
+      return Boolean(parsed.ok);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function listNativeSafDirectory(
+  treeUriStr: string,
+  parentDocumentId = ''
+): { ok: boolean; documentId?: string; items: NativeSafItem[]; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.listSafDirectory) {
+    try {
+      const parsed = JSON.parse(
+        window.NexusNative.listSafDirectory(treeUriStr, parentDocumentId)
+      ) as { ok?: boolean; documentId?: string; items?: NativeSafItem[]; error?: string };
+      return {
+        ok: Boolean(parsed.ok),
+        documentId: parsed.documentId,
+        items: Array.isArray(parsed.items) ? parsed.items : [],
+        error: parsed.error,
+      };
+    } catch (err) {
+      return { ok: false, items: [], error: err instanceof Error ? err.message : 'SAF list failed.' };
+    }
+  }
+  return { ok: false, items: [], error: 'SAF bridge unavailable on this platform.' };
+}
+
+export function onNativeSafTreeGranted(callback: (treeUri: string) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<string>;
+    if (typeof custom.detail === 'string') {
+      callback(custom.detail);
+    }
+  };
+  window.addEventListener('nexus-saf-tree-granted', handler);
+  return () => window.removeEventListener('nexus-saf-tree-granted', handler);
+}
+
+export function checkNativeRootAvailability(): { available: boolean; reason: string } | null {
+  if (typeof window !== 'undefined' && window.NexusNative?.checkRootAvailability) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.checkRootAvailability()) as {
+        ok?: boolean;
+        available?: boolean;
+        reason?: string;
+      };
+      if (parsed.ok) {
+        return {
+          available: Boolean(parsed.available),
+          reason: parsed.reason || '',
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/* ==================== Properties, Timestamps, Permissions, Owner ==================== */
 
 export function getNativeDetailedProperties(pathOrUri: string): NativeDetailedProperties | null {
   if (typeof window !== 'undefined' && window.NexusNative?.getDetailedProperties) {
@@ -266,4 +599,290 @@ export function registerAndroidBackButton(onBack: () => boolean): () => void {
       void cleanupHandle.remove();
     }
   };
+}
+
+/* ==================== AndroidX WorkManager Background Sync Helpers ==================== */
+
+export function hasNativeWorkManagerBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.NexusNative?.scheduleBackgroundSync === 'function' &&
+    typeof window.NexusNative?.getBackgroundSyncJobs === 'function'
+  );
+}
+
+export function scheduleNativeBackgroundSync(config: NativeBackgroundSyncConfig): {
+  ok: boolean;
+  jobId?: string;
+  workId?: string;
+  uniqueWorkName?: string;
+  intervalMinutes?: number;
+  error?: string;
+} {
+  if (!config.jobId?.trim() || !config.providerId?.trim()) {
+    return { ok: false, error: 'jobId and providerId are required.' };
+  }
+  if (typeof window !== 'undefined' && window.NexusNative?.scheduleBackgroundSync) {
+    try {
+      const raw = window.NexusNative.scheduleBackgroundSync(JSON.stringify(config));
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        jobId?: string;
+        workId?: string;
+        uniqueWorkName?: string;
+        intervalMinutes?: number;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        jobId: parsed.jobId,
+        workId: parsed.workId,
+        uniqueWorkName: parsed.uniqueWorkName,
+        intervalMinutes: parsed.intervalMinutes,
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to schedule Android WorkManager job.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: 'Android WorkManager background sync is only available inside the native Android APK.',
+  };
+}
+
+export function runNativeBackgroundSyncNow(config: NativeBackgroundSyncConfig): {
+  ok: boolean;
+  jobId?: string;
+  workId?: string;
+  uniqueWorkName?: string;
+  error?: string;
+} {
+  if (!config.jobId?.trim() || !config.providerId?.trim()) {
+    return { ok: false, error: 'jobId and providerId are required.' };
+  }
+  if (typeof window !== 'undefined' && window.NexusNative?.runBackgroundSyncNow) {
+    try {
+      const raw = window.NexusNative.runBackgroundSyncNow(JSON.stringify(config));
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        jobId?: string;
+        workId?: string;
+        uniqueWorkName?: string;
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        jobId: parsed.jobId,
+        workId: parsed.workId,
+        uniqueWorkName: parsed.uniqueWorkName,
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to trigger immediate WorkManager sync.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: 'Android WorkManager background sync is only available inside the native Android APK.',
+  };
+}
+
+export function cancelNativeBackgroundSync(jobId: string): { ok: boolean; error?: string } {
+  if (!jobId?.trim()) return { ok: false, error: 'jobId is required.' };
+  if (typeof window !== 'undefined' && window.NexusNative?.cancelBackgroundSync) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.cancelBackgroundSync(jobId.trim())) as {
+        ok?: boolean;
+        error?: string;
+      };
+      return { ok: Boolean(parsed.ok), error: parsed.error };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to cancel sync job.' };
+    }
+  }
+  return { ok: false, error: 'Android WorkManager bridge is unavailable on this platform.' };
+}
+
+export function cancelAllNativeBackgroundSyncJobs(): { ok: boolean; error?: string } {
+  if (typeof window !== 'undefined' && window.NexusNative?.cancelAllBackgroundSyncJobs) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.cancelAllBackgroundSyncJobs()) as {
+        ok?: boolean;
+        error?: string;
+      };
+      return { ok: Boolean(parsed.ok), error: parsed.error };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to cancel sync jobs.' };
+    }
+  }
+  return { ok: false, error: 'Android WorkManager bridge is unavailable on this platform.' };
+}
+
+export function getNativeBackgroundSyncJobs(): {
+  ok: boolean;
+  jobs: NativeBackgroundSyncJobStatus[];
+  error?: string;
+} {
+  if (typeof window !== 'undefined' && window.NexusNative?.getBackgroundSyncJobs) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.getBackgroundSyncJobs()) as {
+        ok?: boolean;
+        jobs?: NativeBackgroundSyncJobStatus[];
+        error?: string;
+      };
+      return {
+        ok: Boolean(parsed.ok),
+        jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        jobs: [],
+        error: err instanceof Error ? err.message : 'Unable to read WorkManager job statuses.',
+      };
+    }
+  }
+  return { ok: false, jobs: [], error: 'Android WorkManager bridge is unavailable on this platform.' };
+}
+
+/* ==================== Scoped Android MediaStore Indexing Helpers ==================== */
+
+export function hasNativeMediaStoreBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.NexusNative?.queryMediaStoreCategory === 'function' &&
+    typeof window.NexusNative?.getMediaStorePermissionStatus === 'function'
+  );
+}
+
+export function getNativeMediaPermissionStatus(): NativeMediaPermissionStatus | null {
+  if (typeof window !== 'undefined' && window.NexusNative?.getMediaStorePermissionStatus) {
+    try {
+      const parsed = JSON.parse(
+        window.NexusNative.getMediaStorePermissionStatus()
+      ) as NativeMediaPermissionStatus;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function requestNativeMediaPermissions(category: MediaStoreCategory): boolean {
+  if (typeof window !== 'undefined' && window.NexusNative?.requestMediaStorePermissions) {
+    try {
+      return Boolean(window.NexusNative.requestMediaStorePermissions(category));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function queryNativeMediaStoreCategory(
+  category: MediaStoreCategory,
+  limit = 60,
+  offset = 0,
+  searchQuery = ''
+): NativeMediaStoreQueryResult {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 60)));
+  const safeOffset = Math.max(0, Math.floor(offset || 0));
+  if (typeof window !== 'undefined' && window.NexusNative?.queryMediaStoreCategory) {
+    try {
+      const raw = window.NexusNative.queryMediaStoreCategory(
+        category,
+        safeLimit,
+        safeOffset,
+        searchQuery || ''
+      );
+      const parsed = JSON.parse(raw) as Partial<NativeMediaStoreQueryResult>;
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+      // Defensive client-side deduplication by contentUri
+      const seen = new Set<string>();
+      const deduped: NativeMediaStoreItem[] = [];
+      for (const item of rawItems) {
+        if (!item?.contentUri || seen.has(item.contentUri)) continue;
+        seen.add(item.contentUri);
+        deduped.push(item);
+      }
+      return {
+        ok: Boolean(parsed.ok),
+        category: (parsed.category as MediaStoreCategory) || category,
+        permissionState: parsed.permissionState || 'denied',
+        items: deduped,
+        totalCount: typeof parsed.totalCount === 'number' ? parsed.totalCount : deduped.length,
+        limit: typeof parsed.limit === 'number' ? parsed.limit : safeLimit,
+        offset: typeof parsed.offset === 'number' ? parsed.offset : safeOffset,
+        hasMore: Boolean(parsed.hasMore),
+        error: parsed.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        category,
+        permissionState: 'denied',
+        items: [],
+        totalCount: 0,
+        limit: safeLimit,
+        offset: safeOffset,
+        hasMore: false,
+        error: err instanceof Error ? err.message : 'MediaStore query failed.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    category,
+    permissionState: 'denied',
+    items: [],
+    totalCount: 0,
+    limit: safeLimit,
+    offset: safeOffset,
+    hasMore: false,
+    error: 'Native Android MediaStore indexing is only available inside the Android APK.',
+  };
+}
+
+export function getNativeMediaStoreCategoryCounts(): NativeMediaStoreCountsResult | null {
+  if (typeof window !== 'undefined' && window.NexusNative?.getMediaStoreCategoryCounts) {
+    try {
+      const parsed = JSON.parse(
+        window.NexusNative.getMediaStoreCategoryCounts()
+      ) as NativeMediaStoreCountsResult;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function onNativeMediaPermissionsUpdated(
+  callback: (status: NativeMediaPermissionStatus) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<string>;
+    if (typeof custom.detail === 'string') {
+      try {
+        const parsed = JSON.parse(custom.detail) as NativeMediaPermissionStatus;
+        if (parsed && typeof parsed === 'object') {
+          callback(parsed);
+        }
+      } catch {
+        // Ignore malformed event payloads
+      }
+    }
+  };
+  window.addEventListener('nexus-media-permissions-updated', handler);
+  return () => window.removeEventListener('nexus-media-permissions-updated', handler);
 }

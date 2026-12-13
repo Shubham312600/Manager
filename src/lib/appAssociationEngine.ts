@@ -319,6 +319,61 @@ export const AVAILABLE_HANDLERS: HandlerApp[] = [
   },
 ];
 
+export interface NativeAndroidAppDescriptor {
+  packageName: string;
+  activityName: string;
+  label: string;
+  iconBase64?: string | null;
+}
+
+export function buildNativeAndroidHandlerId(packageName: string, activityName = ''): string {
+  return activityName ? `android:${packageName}/${activityName}` : `android:${packageName}`;
+}
+
+export function parseNativeAndroidHandlerId(
+  handlerId: string | null | undefined
+): { packageName: string; activityName: string } | null {
+  if (!handlerId || !handlerId.startsWith('android:')) return null;
+  const rest = handlerId.slice('android:'.length).trim();
+  if (!rest) return null;
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx === -1) {
+    return { packageName: rest, activityName: '' };
+  }
+  return {
+    packageName: rest.slice(0, slashIdx),
+    activityName: rest.slice(slashIdx + 1),
+  };
+}
+
+/**
+ * Converts real Android PackageManager queryIntentActivities results into HandlerApp entries
+ * scoped to the queried extension and MIME type.
+ */
+export function buildNativeAndroidHandlers(
+  apps: NativeAndroidAppDescriptor[],
+  extension: string,
+  mimeType?: string
+): HandlerApp[] {
+  const normExt = normalizeExtension(extension);
+  const resolvedMime = resolveEffectiveMimeType(normExt, mimeType);
+  return apps
+    .filter((app) => Boolean(app.packageName))
+    .map((app) => ({
+      id: buildNativeAndroidHandlerId(app.packageName, app.activityName),
+      label: app.label || app.packageName,
+      description: `Installed Android app (${app.packageName})`,
+      category: 'android_app' as const,
+      supportedExtensions: normExt ? [normExt] : ['*'],
+      supportedMimePrefixes: resolvedMime ? [resolvedMime] : ['*'],
+      isBuiltIn: false,
+      isAvailable: true,
+      packageName: app.packageName,
+      activityName: app.activityName,
+      iconBase64: app.iconBase64 ?? null,
+    }));
+}
+
 export function normalizeExtension(nameOrExt: string): string {
   const trimmed = nameOrExt.trim().toLowerCase();
   if (!trimmed) return '';

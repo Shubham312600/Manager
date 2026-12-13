@@ -1,42 +1,44 @@
-# Implementation Status
+# Implementation Status — ZManager v1.4.0 (`versionCode 11`)
 
-**Runtime Environment:** Node.js v22 + React 19 + Vite + Express + SQLite (`node:sqlite`) web application runtime (no Android SDK, JDK, or Gradle toolchain is present in this container).
+**Runtime Environment:** Node.js v22 + React 19 + Vite + Express + SQLite (`node:sqlite`) local full-stack web & Capacitor Android application runtime. The backend is **not deployed** (runs locally via `npm run dev` on `http://localhost:3000`); no Android SDK, JDK, Gradle, or `.git` repository is present in this container.
 
-## Completed & Verified Features
+---
 
-- **Material 3 Hybrid Interface**: Light & Dark theme toggle persisted in SQLite, responsive desktop sidebar + mobile bottom navigation bar, empty/loading/error states.
-- **Real Local Filesystem Operations**: Browse, create folder, create file, upload files, rename, copy, cut/paste, move, conflict resolution (Keep Both / Replace / Skip / Cancel), search with category filters, hidden-file toggle, properties with server-computed SHA-256 digest.
-- **Persistent Manual File Ordering (Primary Differentiator)**:
-  - Three modes: **Manual Order** (free drag-and-drop + accessible Move Up/Down mixing files & folders), **Automatic Sorting** (Name, Modified, Created, Size, Type, Asc/Desc without destroying saved manual order), and **Custom Groups** (user-created colored groups with manual ordering inside each group).
-  - SQLite persistence keyed by `(storage_provider_id, account_id, parent_folder_id, child_item_id)`.
-  - Preserves exact position on rename, appends new items deterministically, and safely reconciles externally deleted items.
-- **Real Archive Engine**:
-  - Create, browse, test integrity, extract all, and extract selected entries for **ZIP**, **TAR**, and **TAR.GZ**.
-  - In-place ZIP entry removal.
-  - Strict ZIP Slip / path-traversal blocking (inspecting raw `unsafeOriginalName`), symlink rejection on TAR, and decompression bomb safeguards (entry count, max expanded bytes, compression ratio).
-- **Dual-Pane Explorer**: Independent Left & Right panels (local or connected remote storage), Copy L→R / R→L, Move L→R, Swap Panes, Cross-Pane File Compare, and Synchronized Navigation toggle.
-- **Built-in Editor & Viewers**:
-  - Text & Code Editor with line numbers, Find & Replace, Undo/Redo, Save & Save As, UTF-8/line-ending display, unsaved-changes guard, and 5 MB safeguard.
-  - Image Viewer with zoom, 90° rotation, dimensions, and fullscreen.
-  - PDF Viewer with inline rendering and new-tab/download fallback.
-  - Video & Audio Player with codec error fallback.
-- **Recycle Bin**: Recoverable app deletions, conflict-aware Restore (Keep Both / Replace / Skip), multi-select permanent delete, Empty Bin with confirmation.
-- **Duplicate Finder**: Real size pre-filter + streaming SHA-256 cryptographic hashing, exclusion rules, and safe Recycle Bin cleanup (never auto-deletes).
-- **File Comparison**: Metadata, SHA-256 comparison, and LCS line-by-line text diff; honest binary SHA-256 comparison for binary files.
-- **Storage Analyzer**: Real `fs.statfs` volume space + exact recursive managed storage breakdown by category, largest folders, largest files, duplicate waste, and Recycle Bin/Cache usage.
-- **Bookmarks & Favorites**: SQLite-persisted bookmarks with manual reordering and favorites list.
-- **Selective App Association & "Open With" Manager (Spec §46)**:
-  - Centralized file-opening coordinator (`src/lib/appAssociationEngine.ts`).
-  - Independent per-file-type preferences (`Always`, `Ask every time`, `Use built-in viewer/editor`, `Reset`) scoped strictly to this app.
-  - Case-insensitive extension normalization, generic MIME isolation, stale/incompatible handler recovery, and Settings → App Associations management with bulk reset confirmation.
-- **Cloud Storage, Sync, Offline Cache & Backup**:
-  - AES-256-GCM encrypted credential vault (`workspace_data/.vault_key`).
-  - Real HTTPS/HTTP WebDAV `PROPFIND` client + explicitly labelled **Local Cloud Sandbox (Dev Mode)** for end-to-end remote browsing, cross-storage transfers, cloud manual ordering, SHA-256 two-way folder synchronization with conflict policies, and offline caching.
-  - Versioned ZIP Backup & Restore with SHA-256 manifest verification (strictly excluding credentials/tokens).
-- **Optional Root Access Module**: Isolated toggle and honest non-rooted runtime reporting without affecting normal file browsing.
+## Implemented & Tested Features (v1.4.0)
 
-## Partially Implemented / Blocked by Runtime Constraints
+- **Zero-Config Local Development & Honest Connectivity**:
+  - Frontend + authenticated Express backend run together via `npm run dev` on `http://localhost:3000` with zero required `.env` variables; Vite standalone proxy (`/api` → `http://127.0.0.1:3000`) configured for separate dev runs.
+  - Web runtime never silently falls back to mock `localStorage` data when the local backend is stopped; displays a clear **Local Backend Server Not Running** screen with a **Retry Connection** action.
+  - `src/lib/standaloneStorage.ts` is preserved exclusively for native Android Capacitor offline storage.
+- **Obsolete `cloud_sandbox` Removal**:
+  - Completely removed `DEV_CLOUD_ROOT`, `dev_cloud` directory creation, `cloud_sandbox` union types, and obsolete UI filters while preserving server-side rejection of any raw `cloud_sandbox` request in both development and production.
+- **Zero Production Dependency Advisories (`npm audit --omit=dev` = 0)**:
+  - Replaced vulnerable `xlsx` with `exceljs@4.4.0` (`src/lib/spreadsheetWorkbook.ts`, `OfficeDocumentEditors.tsx`, `AppBuilderView.tsx`) supporting multi-sheet `.xlsx` + RFC-4180 `.csv`/`.tsv`, formula preservation, memory/sheet/row/col bounds, and malformed/legacy-format rejection.
+  - Upgraded `tar` to `8.1.8` with `strict: true` parsing and npm `overrides` pinning patched `tar`, `unzipper@^0.12.5`, `glob@^14.0.9`, and `uuid@^11.1.1`.
+- **Backend Security, Authentication & Rate Limiting**:
+  - HMAC-SHA256 signed session tokens (`zm1.<payload>.<sig>`), constant-time `ADMIN_PASSCODE`, Firebase RS256 ID token verification, session logout revocation, mandatory `requireAuth` on all `/api/*` endpoints (except `/api/health` and `/api/auth/*`), `requireAdmin` on privileged mutations, and sliding-window per-IP rate limiters (`429` + `Retry-After`).
+  - Streaming disk-backed uploads (`multer.diskStorage`) with per-file/total/count caps, `fs.statfs` storage quota enforcement, sanitized filenames, and guaranteed temp file cleanup.
+  - Sanitized API error responses (`redactSensitiveForLogs`), production gating of `simulateStep6Failure`, and HTTP security headers.
+- **Hardened Streaming Archive Engine**:
+  - Create, browse, test integrity, extract all, and extract selected entries for **ZIP**, **TAR**, **TAR.GZ**, and **GZIP (`.gz`)** with strict TAR header checking, mid-stream decompression bomb guard, `AbortSignal` cancellation, ZIP Slip & symlink rejection, and isolated staging rollback leaving zero partial files.
+- **Core File Manager, Dual-Pane Explorer, Viewers, Editors & Backup**:
+  - Real local filesystem CRUD, persistent Manual Order / Auto Sort / Custom Groups in SQLite, multi-select clipboard, global search, SHA-256 duplicate finder, Storage Analyzer, Recent Files with **Clear Recent History**, Recycle Bin restore/empty, Built-in Text/Code/Image/Audio/Video/PDF/Office editors, SSRF-safe full WebDAV CRUD, Firebase Auth (Email/Password + Google Sign-In), versioned ZIP Backup/Restore (excluding credentials), and Root Mode Risk Acknowledgment dialog.
 
-- **Native Android APK / Jetpack Compose / Room / SAF / USB OTG / Android PackageManager**: Blocked because this container provides Node.js only (no Android SDK, JDK, or Gradle). All architectural patterns, database schemas, and UX workflows are implemented in full-stack TypeScript/React/SQLite instead.
-- **7z / BZIP2 / XZ / RAR Native Codecs**: Blocked by absence of native 7z binaries in container; ZIP, TAR, and TAR.GZ are fully operational and unsupported formats are reported honestly.
-- **Google Drive / OneDrive / Dropbox / S3 / SFTP / SMB / FTPS / FTP Live Remote Connections**: Configuration forms, encrypted credential vault storage, SFTP host-key field, and mandatory unencrypted FTP security warning are implemented; live OAuth 2.0 PKCE client credentials and native SSH/SMB/FTP protocol drivers are not provisioned in this sandbox and are honestly reported as `Not Authorized` / `External Creds` rather than simulated.
+---
+
+## Implemented, Not Device-Tested (Android Native Layer)
+
+> Code is implemented, integrated with the Capacitor WebView bridge and React UI, and covered by JVM/Node unit & static contract tests, but has **not** been compiled with Gradle or executed on a physical Android device/emulator in this container.
+
+- **AndroidX WorkManager Background Sync**: `BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `MainActivity.java` origin-locked bridge, `src/lib/capacitorNative.ts`, `src/lib/androidNativeHelpers.ts`, and `CloudStorageView.tsx` scheduling/status/cancel UI (`androidx.work:work-runtime:2.9.1`).
+- **Android Scoped Storage MediaStore Indexing**: `MediaStoreIndexer.java`, `READ_MEDIA_VISUAL_USER_SELECTED` in `AndroidManifest.xml`, runtime `RequestMultiplePermissions` launcher in `MainActivity.java`, `src/lib/capacitorNative.ts`, and paginated category integration in `FileBrowserPane.tsx` (coexisting alongside SAF).
+- **Android SAF, PackageManager App Associations, FileProvider & Hardened Bridge**: `MainActivity.java`, `file_paths.xml`, `network_security_config.xml`, and `OpenWithModal.tsx` native app discovery/launch.
+
+---
+
+## Blocked / Pending External Environment
+
+- **Android Gradle APK Compilation & On-Device QA**: Blocked in this container due to missing JDK, Gradle, and Android SDK (`ANDROID_HOME`). Ready for CI build via `.github/workflows/android-apk-release.yml` or local Android Studio.
+- **Git Commit & Release Tag**: `.git` is not initialized in this container; version bump (`1.4.0` / `versionCode 11`) is synchronized across source files ready for Git commit/tag.
+- **7Z / RAR / BZIP2 / XZ Codecs**: Blocked by absence of native codec binaries/decoders; honestly reported via `/api/archives/capabilities`.
+- **OneDrive / Dropbox / S3 / SFTP / SMB / FTPS / FTP Live Protocol Clients & Google Drive File Tree**: Blocked by external OAuth credentials and native protocol drivers; honestly displayed in the Cloud Storage status matrix without simulation.

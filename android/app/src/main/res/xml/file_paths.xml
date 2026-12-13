@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
-    <files-path name="app_files" path="." />
-    <external-files-path name="external_files" path="." />
-    <external-cache-path name="external_cache" path="." />
-    <root-path name="root" path="." />
+    <!-- Narrowly scoped FileProvider paths: never expose <root-path> or private app databases -->
+    <cache-path name="shared_cache" path="shared/" />
+    <files-path name="shared_files" path="shared/" />
+    <external-cache-path name="external_shared_cache" path="shared/" />
+    <external-files-path name="external_app_files" path="." />
+    <external-path name="external_documents" path="Documents/" />
+    <external-path name="external_download" path="Download/" />
+    <external-path name="external_dcim" path="DCIM/" />
+    <external-path name="external_pictures" path="Pictures/" />
+    <external-path name="external_movies" path="Movies/" />
+    <external-path name="external_music" path="Music/" />
 </paths>

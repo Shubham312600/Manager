@@ -20,5 +20,11 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), stripChatAttachmentBloat()],
   server: {
     hmr: false,
+    proxy: {
+      '/api': {
+        target: process.env.LOCAL_BACKEND_URL || 'http://127.0.0.1:3000',
+        changeOrigin: true,
+      },
+    },
   },
 });

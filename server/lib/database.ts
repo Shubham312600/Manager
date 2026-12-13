@@ -279,11 +279,14 @@ function runMigrations(db: DatabaseSync): void {
     db.exec("ALTER TABLE recycle_bin ADD COLUMN origin_reason TEXT NOT NULL DEFAULT 'deleted';");
   }
 
+  const cloudCols = db.prepare('PRAGMA table_info(cloud_accounts)').all() as Array<{ name: string }>;
+  if (!cloudCols.some((c) => c.name === 'allow_local_network')) {
+    db.exec('ALTER TABLE cloud_accounts ADD COLUMN allow_local_network INTEGER NOT NULL DEFAULT 0;');
+  }
+
   const row = db.prepare('SELECT MAX(version) as v FROM schema_version').get() as { v: number | null };
-  if (!row || !row.v) {
-    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (2)').run();
-  } else if (row.v < 2) {
-    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (2)').run();
+  if (!row || !row.v || row.v < 3) {
+    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (3)').run();
   }
 }
 
@@ -717,6 +720,7 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   rootModeEnabled: false,
   confirmBeforeDelete: true,
   maxOfflineCacheMb: 512,
+  recentClearedAt: 0,
 };
 
 export function getUserPreferences(db: DatabaseSync): UserPreferences {
@@ -1059,6 +1063,7 @@ export function listCloudAccounts(db: DatabaseSync): CloudAccount[] {
     statusDetail: String(r.status_detail),
     isDefaultUpload: Boolean(r.is_default_upload),
     isEncryptedTransport: Boolean(r.is_encrypted_transport),
+    allowLocalNetwork: Boolean(r.allow_local_network),
     hostKeyFingerprint: r.host_key_fingerprint ? String(r.host_key_fingerprint) : null,
     lastSyncedAt: r.last_synced_at ? Number(r.last_synced_at) : null,
     createdAt: Number(r.created_at),
@@ -1078,9 +1083,9 @@ export function saveCloudAccount(
     db.prepare(
       `INSERT INTO cloud_accounts (
         id, provider_id, provider_name, display_name, account_identity, endpoint_url,
-        status, status_detail, is_default_upload, is_encrypted_transport, host_key_fingerprint,
-        last_synced_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        status, status_detail, is_default_upload, is_encrypted_transport, allow_local_network,
+        host_key_fingerprint, last_synced_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         display_name = excluded.display_name,
         account_identity = excluded.account_identity,
@@ -1089,6 +1094,7 @@ export function saveCloudAccount(
         status_detail = excluded.status_detail,
         is_default_upload = excluded.is_default_upload,
         is_encrypted_transport = excluded.is_encrypted_transport,
+        allow_local_network = excluded.allow_local_network,
         host_key_fingerprint = excluded.host_key_fingerprint,
         last_synced_at = excluded.last_synced_at`
     ).run(
@@ -1102,6 +1108,7 @@ export function saveCloudAccount(
       account.statusDetail,
       account.isDefaultUpload ? 1 : 0,
       account.isEncryptedTransport ? 1 : 0,
+      account.allowLocalNetwork ? 1 : 0,
       account.hostKeyFingerprint ?? null,
       account.lastSyncedAt ?? null,
       account.createdAt

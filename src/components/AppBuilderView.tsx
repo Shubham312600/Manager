@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { createStarterXlsxBytes } from '../lib/spreadsheetWorkbook';
 import {
   Archive,
   Code2,
@@ -244,18 +244,18 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
         const bytes = await buildDocxBytes(['Document Title', 'Start editing this Word document directly in ZManager.']);
         await api.saveBinaryContent('local_internal', null, filename, uint8ArrayToBase64(bytes));
       } else if (ext === 'xlsx') {
-        const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.aoa_to_sheet([
-          ['Item', 'Quantity', 'Price'],
-          ['Sample Entry', 1, 10],
-        ]);
-        XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-        const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+        const bytes = await createStarterXlsxBytes(
+          [
+            ['Item', 'Quantity', 'Price'],
+            ['Sample Entry', 1, 10],
+          ],
+          'Sheet1'
+        );
         await api.saveBinaryContent(
           'local_internal',
           null,
           filename,
-          uint8ArrayToBase64(new Uint8Array(out))
+          uint8ArrayToBase64(bytes)
         );
       } else if (ext === 'pptx') {
         const bytes = await buildPptxBytes([

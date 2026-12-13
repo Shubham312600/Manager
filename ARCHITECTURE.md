@@ -1,24 +1,30 @@
-# Architecture Overview
+# Architecture Overview — ZManager (`v1.4.0` / `versionCode 11`)
 
-## Layered Structure
+## 1. High-Level System Layers
 
-- **Backend (`server.ts`, `server/lib/`)**:
-  - `server/lib/database.ts`: SQLite (`node:sqlite` WAL mode) with schema versioning and DAOs for `manual_order`, `custom_groups`, `folder_view_config`, `bookmarks`, `favorites`, `recycle_bin`, `operation_history`, `user_preferences`, `excluded_folders`, `cloud_accounts`, `credential_vault`, `sync_pairs`, `sync_history`, `offline_cache`, `backup_history`, and `app_associations`. Includes AES-256-GCM encryption for `credential_vault`.
-  - `server/lib/security.ts`: Path-traversal guard (`resolveSafeSubpath`), ZIP Slip guard (`validateArchiveEntryPath`), decompression bomb limits (`checkDecompressionBomb`), filename validator, and sensitive-log redactor.
-  - `server/lib/storageService.ts`: Real filesystem operations over `workspace_storage/internal`, `recycle_bin`, `backups`, `offline_cache`, and `dev_cloud`, plus streaming SHA-256 duplicate scanning, file comparison, storage analysis, and search.
-  - `server/lib/archiveService.ts`: Real ZIP (`jszip`) and TAR/TAR.GZ (`tar`) compression, listing, extraction, integrity checks, and ZIP entry modification.
-  - `server/lib/cloudAndBackupService.ts`: Provider catalog, real HTTP WebDAV client, SHA-256 two-way folder synchronization engine, offline caching, and versioned SHA-256 backup/restore manifests.
-- **Pure Frontend Domain Engines (`src/lib/`)**:
-  - `src/lib/manualOrdering.ts`: Pure deterministic ordering, drag-and-drop reindexing, auto sorting, custom grouping, rename position preservation, and stale-entry reconciliation.
-  - `src/lib/appAssociationEngine.ts`: Deterministic extension/MIME precedence matching, compatibility checks, and centralized open-action resolution.
-  - `src/lib/diffEngine.ts`: Longest Common Subsequence (LCS) line-level text diff engine.
-  - `src/lib/api.ts`: Typed REST client for all `/api/*` endpoints.
-- **Material 3 UI (`src/components/`, `src/App.tsx`)**:
-  - `HomeView`, `FileBrowserPane`, `DualPaneView`, `BuiltInViewersModal`, `ArchiveTools`, `AdvancedToolsViews`, `OpenWithModal`, `PropertiesModal`, `CloudStorageView`, and `SettingsView`.
+ZManager uses a dual-runtime architecture that runs locally as a full-stack web application (React + Express + SQLite on port `3000`, with no deployed backend required during development) and as a Capacitor Android hybrid APK (`com.nexus.filemanager`):
 
-## Security Invariants
-
-1. All filesystem paths are resolved strictly inside their storage root via `resolveSafeSubpath`.
-2. Archive extraction validates raw entry headers (`unsafeOriginalName` for ZIP, symlink rejection for TAR) and enforces entry count, expanded size, and compression ratio caps.
-3. Cloud credentials are stored only in `credential_vault` encrypted with AES-256-GCM and are explicitly excluded from backups and redacted from error logs.
-4. No silent destructive operations: deletions default to the recoverable Recycle Bin, permanent deletions and bulk resets require explicit confirmation, and sync conflicts default to manual review.
+1. **Frontend UI & State (`src/`)**
+   - React 19 + TypeScript + Tailwind CSS v4 Material 3 hybrid interface (`src/App.tsx`, `src/components/*`).
+   - Runtime configuration (`src/lib/runtimeConfig.ts`) cleanly separates zero-config local development from optional future production backend URLs.
+   - API client (`src/lib/api.ts`) manages in-memory Bearer session handshakes (`ensureApiSession`), automatic 401 token refresh, and typed requests. In web browsers, if the local backend is unreachable it surfaces `BackendUnavailableError` and the `BackendConnectionError` recovery view rather than silently falling back to mock storage. Inside the native Android Capacitor shell without a remote backend URL, it uses `src/lib/standaloneStorage.ts` (`@capacitor/filesystem`) for real offline device storage.
+   - Spreadsheet engine (`src/lib/spreadsheetWorkbook.ts`) uses `exceljs@4.4.0` for bounded, formula-preserving `.xlsx` reading/writing and RFC-4180 `.csv`/`.tsv` parsing/export (replacing the vulnerable `xlsx` package).
+   - Native Android helpers (`src/lib/capacitorNative.ts`, `src/lib/androidNativeHelpers.ts`) bridge WorkManager, MediaStore, SAF, PackageManager, and FileProvider to React components (`CloudStorageView.tsx`, `FileBrowserPane.tsx`, `OpenWithModal.tsx`).
+2. **Backend API & Security Layer (`server.ts`, `server/lib/*`)**
+   - `server/lib/authMiddleware.ts`: HMAC-SHA256 signed session tokens (`zm1.<payload>.<sig>`), constant-time `ADMIN_PASSCODE` validation, optional Firebase RS256 ID token verification, in-memory token revocation list, `requireAuth`, `requireAdmin`, and sliding-window per-IP rate limiters (`auth`, `api`, `upload`, `archive`, `scan`) with `Retry-After`.
+   - `server.ts`: Exportable `createApp({ skipVite })` factory mounting Vite middleware in development (`npm run dev` starts frontend + backend together on port `3000`), streaming disk-backed uploads (`multer.diskStorage`) with `fs.statfs` quota checks and temp cleanup, sanitized error responses (`redactSensitiveForLogs`), and security headers.
+   - `server/lib/security.ts`: Canonical path containment, filename sanitization, credential redaction, and DNS-resolved SSRF protection (`isBlockedIpAddress`, `validateAndResolveOutboundUrl`, `safeOutboundFetch`) blocking loopback, metadata, link-local, RFC1918, IPv6, and IPv4-mapped IPv6 targets across manual redirect hops.
+   - `server/lib/database.ts`: SQLite (`node:sqlite`) with versioned migrations (schema v3, adding `allow_local_network` on `cloud_accounts`) storing manual file orders, custom groups, bookmarks, recycle bin records, encrypted cloud accounts, sync jobs, app associations, and preferences.
+3. **Storage, Archive & Cloud Services (`server/lib/`)**
+   - `storageService.ts`: Managed local filesystem CRUD (no obsolete `DEV_CLOUD_ROOT` / `dev_cloud` initialization), SHA-256 duplicate scanner, recursive storage analyzer, conflict resolution, recycle bin restore/empty, and recent file history clearing (`recentClearedAt`).
+   - `archiveService.ts`: Real **ZIP**, **TAR**, **TAR.GZ**, and **GZIP (`.gz`)** engine powered by `jszip` and patched `tar@8.1.8` (`strict: true`), using `createDecompressionGuardStream` (`Transform`) to enforce per-entry size, total expanded size, compression ratio (>100x over 1 MB), and `AbortSignal` cancellation mid-stream, extracting into isolated temporary staging directories (`stageDir`) before atomic commit/rollback.
+   - `cloudAndBackupService.ts`: AES-256-GCM encrypted credential vault, SSRF-safe full WebDAV CRUD (`PROPFIND`/`GET`/`PUT`/`MKCOL`/`MOVE`/`DELETE`), two-way SHA-256 sync, offline cache, and versioned ZIP Backup/Restore (excluding credentials). Obsolete `cloud_sandbox` provider is completely removed and rejected at runtime in all environments.
+4. **Native Android Capacitor Shell (`android/`)**
+   - `MainActivity.java`: Exposes `@JavascriptInterface` (`NexusNative`) strictly locked to `isTrustedWebViewOrigin()`, hardens WebView flags (`setAllowFileAccess(false)`, `setAllowContentAccess(false)`, `setAcceptThirdPartyCookies(webView, false)`), enforces canonical root containment (`resolveApprovedLocalFile`), and registers `ActivityResultLauncher` callbacks for SAF and scoped runtime MediaStore permissions.
+   - **AndroidX WorkManager (`BackgroundSyncWorker.java`, `SyncWorkScheduler.java`)**: Real `Worker` + `WorkManager` (`androidx.work:work-runtime:2.9.1`) supporting unique periodic (`>=15 min`) and immediate sync jobs, `NetworkType.UNMETERED`/`CONNECTED` & battery/charging constraints, exponential backoff retries, progress reporting, cancellation, SAF/storage permission revocation detection, SSRF endpoint validation, and honest unavailable-provider failure handling.
+   - **Scoped Storage MediaStore (`MediaStoreIndexer.java`)**: Real `ContentResolver` indexing for Images, Videos, Audio, Documents, and Downloads coexisting alongside SAF, API-level permissions (`READ_EXTERNAL_STORAGE` ≤32, `READ_MEDIA_*` 33, `READ_MEDIA_VISUAL_USER_SELECTED` 34+, `MANAGE_EXTERNAL_STORAGE`), parameterized queries, `QUERY_ARG_LIMIT`/`OFFSET` pagination, URI deduplication, and stale-entry filtering.
+   - **PackageManager & SAF**: `queryCompatibleApps`, `isAppAvailable`, `openFileWithSpecificApp`, `stageBase64ForExternalOpen`, `ACTION_OPEN_DOCUMENT_TREE`, persistable URI permissions, and non-prompting `checkRootAvailability()`.
+   - `file_paths.xml`, `AndroidManifest.xml`, `network_security_config.xml`: Narrowly scoped FileProvider paths (no `<root-path>`), `allowBackup="false"`, global cleartext disabled (loopback-only exception), `READ_MEDIA_VISUAL_USER_SELECTED`, and Android 11+ `<queries>`.
+5. **CI/CD & Release Signing (`.github/workflows/android-apk-release.yml`, `android/app/build.gradle`)**
+   - `verify-and-debug-apk`: Runs on pull requests and pushes to `main`/`master`; builds debug APK artifact only.
+   - `release-signed-apk`: Triggered only by version tags (`v*`) or manual dispatch; validates tag matches `package.json`/`build.gradle`, fails fast if any of the 4 persistent keystore secrets are missing, signs with the persistent keystore, verifies with `apksigner verify`, and publishes `SHA256SUMS.txt`.

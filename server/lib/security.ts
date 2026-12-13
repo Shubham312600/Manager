@@ -1,15 +1,23 @@
+import dns from 'node:dns';
+import net from 'node:net';
 import path from 'node:path';
 
 export interface ArchiveSecurityLimits {
+  maxArchiveBytes: number;
   maxEntryCount: number;
+  maxSingleEntryBytes: number;
   maxTotalUncompressedBytes: number;
   maxCompressionRatio: number;
+  maxNestingDepth: number;
 }
 
 export const DEFAULT_ARCHIVE_LIMITS: ArchiveSecurityLimits = {
+  maxArchiveBytes: 100 * 1024 * 1024, // 100 MB compressed archive limit
   maxEntryCount: 5000,
-  maxTotalUncompressedBytes: 256 * 1024 * 1024, // 256 MB safeguard
+  maxSingleEntryBytes: 100 * 1024 * 1024, // 100 MB per entry
+  maxTotalUncompressedBytes: 256 * 1024 * 1024, // 256 MB total expanded limit
   maxCompressionRatio: 100,
+  maxNestingDepth: 16,
 };
 
 /**
@@ -35,11 +43,15 @@ export function resolveSafeSubpath(rootDir: string, relPath: string): string {
 
 /**
  * Validates an archive entry path against ZIP Slip, absolute paths,
- * drive prefixes, null bytes, and traversal segments (Spec §10).
+ * drive prefixes, null bytes, nesting depth, and traversal segments.
  */
-export function validateArchiveEntryPath(entryName: string, destDir: string): string {
+export function validateArchiveEntryPath(
+  entryName: string,
+  destDir: string,
+  maxNestingDepth: number = DEFAULT_ARCHIVE_LIMITS.maxNestingDepth
+): string {
   if (!entryName || entryName.includes('\0')) {
-    throw new Error(`Unsafe archive entry rejected: invalid name.`);
+    throw new Error('Unsafe archive entry rejected: invalid name.');
   }
 
   const normalized = entryName.replace(/\\/g, '/');
@@ -50,6 +62,11 @@ export function validateArchiveEntryPath(entryName: string, destDir: string): st
   }
 
   const segments = normalized.split('/').filter(Boolean);
+  if (segments.length > maxNestingDepth) {
+    throw new Error(
+      `Unsafe archive entry rejected (directory depth ${segments.length} exceeds limit ${maxNestingDepth}): "${entryName}"`
+    );
+  }
   for (const seg of segments) {
     if (seg === '..' || seg === '.') {
       throw new Error(`Unsafe archive entry rejected (path traversal): "${entryName}"`);
@@ -68,7 +85,7 @@ export function validateArchiveEntryPath(entryName: string, destDir: string): st
 }
 
 /**
- * Guards against decompression bombs (Spec §10).
+ * Guards against decompression bombs.
  */
 export function checkDecompressionBomb(
   compressedBytes: number,
@@ -82,6 +99,13 @@ export function checkDecompressionBomb(
       `Archive entry limit exceeded (${entryCount} > ${limits.maxEntryCount}). Extraction aborted for safety.`
     );
   }
+  if (entryUncompressedBytes > limits.maxSingleEntryBytes) {
+    throw new Error(
+      `Archive entry size safeguard triggered: entry exceeds ${Math.round(
+        limits.maxSingleEntryBytes / (1024 * 1024)
+      )} MB limit.`
+    );
+  }
   if (runningTotalBytes + entryUncompressedBytes > limits.maxTotalUncompressedBytes) {
     throw new Error(
       `Decompression size safeguard triggered: expanded size exceeds ${Math.round(
@@ -89,9 +113,10 @@ export function checkDecompressionBomb(
       )} MB limit.`
     );
   }
+  // Check ratio once expanded output exceeds 1 MB (prevents false positives on tiny text files)
   if (
     compressedBytes > 0 &&
-    entryUncompressedBytes > 10 * 1024 * 1024 &&
+    entryUncompressedBytes > 1024 * 1024 &&
     entryUncompressedBytes / compressedBytes > limits.maxCompressionRatio
   ) {
     throw new Error(
@@ -104,6 +129,9 @@ export function checkDecompressionBomb(
  * Validates a filename (single segment, no slashes or traversal).
  */
 export function validateSingleName(name: string): string {
+  if (typeof name !== 'string') {
+    throw new Error('Name must be a string.');
+  }
   const trimmed = name.trim();
   if (!trimmed || trimmed === '.' || trimmed === '..') {
     throw new Error('Name cannot be empty or reserved ("." or "..").');
@@ -111,14 +139,131 @@ export function validateSingleName(name: string): string {
   if (/[/\\:\0]/.test(trimmed)) {
     throw new Error('Name cannot contain slashes, colons, or null characters.');
   }
+  if (trimmed.length > 255) {
+    throw new Error('Name exceeds maximum length of 255 characters.');
+  }
   return trimmed;
 }
 
+export interface OutboundUrlPolicy {
+  /**
+   * Explicitly allows RFC1918 private LAN addresses (e.g. home Synology/Nextcloud NAS).
+   * Loopback, cloud metadata (169.254.169.254 / fd00:ec2::254), and link-local addresses
+   * remain strictly blocked even when allowLocalNetwork is true.
+   */
+  allowLocalNetwork?: boolean;
+  maxRedirects?: number;
+  timeoutMs?: number;
+  dnsLookup?: (
+    hostname: string,
+    options: { all: true }
+  ) => Promise<Array<{ address: string; family: number }>>;
+  fetchImpl?: typeof fetch;
+}
+
+function parseIpv4Octets(ip: string): number[] | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function extractMappedIpv4FromIpv6(ip: string): string | null {
+  const lower = ip.toLowerCase();
+  if (lower.startsWith('::ffff:')) {
+    const tail = lower.slice('::ffff:'.length);
+    if (net.isIPv4(tail)) return tail;
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return null;
+}
+
 /**
- * Validates outbound HTTP/HTTPS URLs (e.g. WebDAV) against SSRF attacks targeting
- * loopback, private RFC1918, link-local cloud metadata, and non-HTTP schemes.
+ * Classifies an IPv4 or IPv6 address against SSRF rules.
  */
-export function validateOutboundUrl(urlStr: string): URL {
+export function isBlockedIpAddress(
+  rawIp: string,
+  allowLocalNetwork = false
+): { blocked: boolean; reason?: string } {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+
+  const mappedV4 = extractMappedIpv4FromIpv6(ip);
+  if (mappedV4) {
+    return isBlockedIpAddress(mappedV4, allowLocalNetwork);
+  }
+
+  if (net.isIPv4(ip)) {
+    const octets = parseIpv4Octets(ip);
+    if (!octets) return { blocked: true, reason: 'Invalid IPv4 address.' };
+    const [a, b] = octets;
+
+    // Always blocked: unspecified, loopback, link-local / cloud metadata, multicast, reserved
+    if (a === 0) return { blocked: true, reason: 'Unspecified IPv4 range (0.0.0.0/8) is blocked.' };
+    if (a === 127) return { blocked: true, reason: 'Loopback IPv4 range (127.0.0.0/8) is blocked.' };
+    if (a === 169 && b === 254) {
+      return { blocked: true, reason: 'Link-local / cloud metadata range (169.254.0.0/16) is blocked.' };
+    }
+    if (a >= 224) {
+      return { blocked: true, reason: 'Multicast/reserved IPv4 range is blocked.' };
+    }
+
+    // Private LAN / CGNAT ranges (allowed only with explicit user opt-in)
+    const isPrivateLan =
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127);
+
+    if (isPrivateLan && !allowLocalNetwork) {
+      return {
+        blocked: true,
+        reason:
+          'Private local-network IPv4 address is blocked by default. Enable explicit Local Network (NAS) access if connecting to a trusted LAN server.',
+      };
+    }
+    return { blocked: false };
+  }
+
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '0:0:0:0:0:0:0:0') {
+      return { blocked: true, reason: 'Unspecified IPv6 address (::) is blocked.' };
+    }
+    if (ip === '::1' || ip === '0:0:0:0:0:0:0:1') {
+      return { blocked: true, reason: 'Loopback IPv6 address (::1) is blocked.' };
+    }
+    if (/^fe[89ab][0-9a-f]:/i.test(ip) || /^fe80:/i.test(ip)) {
+      return { blocked: true, reason: 'Link-local IPv6 range (fe80::/10) is blocked.' };
+    }
+    if (ip.startsWith('fd00:ec2::') || ip === 'fd00:ec2::254') {
+      return { blocked: true, reason: 'Cloud metadata IPv6 address is blocked.' };
+    }
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) {
+      return { blocked: true, reason: 'Multicast IPv6 range (ff00::/8) is blocked.' };
+    }
+    if (/^f[cd][0-9a-f]{2}:/i.test(ip) && !allowLocalNetwork) {
+      return {
+        blocked: true,
+        reason:
+          'Private IPv6 unique-local address (fc00::/7) is blocked by default. Enable Local Network access explicitly for trusted LAN servers.',
+      };
+    }
+    return { blocked: false };
+  }
+
+  return { blocked: true, reason: 'Unrecognized IP address format.' };
+}
+
+/**
+ * Synchronous lexical validation of outbound HTTP/HTTPS URLs.
+ * Use `validateAndResolveOutboundUrl` before making any actual network request.
+ */
+export function validateOutboundUrl(urlStr: string, policy: OutboundUrlPolicy = {}): URL {
   let parsed: URL;
   try {
     parsed = new URL(urlStr.trim());
@@ -128,24 +273,133 @@ export function validateOutboundUrl(urlStr: string): URL {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only http:// and https:// URLs are permitted.');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Embedded credentials in URLs are not permitted. Provide username and password separately.');
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
+    !host ||
     host === 'localhost' ||
-    host === '0.0.0.0' ||
-    host === '::1' ||
-    host === '::' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-    /^fc00:|^fd[0-9a-f]{2}:|^fe80:/i.test(host)
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.endsWith('.internal')
   ) {
-    throw new Error('Connections to loopback, link-local, or private internal network hosts are blocked for security.');
+    throw new Error('Connections to loopback, metadata, or internal hostnames are blocked for security.');
+  }
+  if (host.endsWith('.local') && !policy.allowLocalNetwork) {
+    throw new Error(
+      'Connections to .local hosts require explicit Local Network (NAS) opt-in.'
+    );
+  }
+  if (net.isIP(host)) {
+    const check = isBlockedIpAddress(host, Boolean(policy.allowLocalNetwork));
+    if (check.blocked) {
+      throw new Error(check.reason || 'Blocked IP address.');
+    }
   }
   return parsed;
+}
+
+/**
+ * Full async SSRF validation with DNS resolution.
+ * Resolves all A/AAAA records and rejects any address in blocked ranges (including IPv4-mapped IPv6).
+ */
+export async function validateAndResolveOutboundUrl(
+  urlStr: string,
+  policy: OutboundUrlPolicy = {}
+): Promise<{ url: URL; resolvedAddresses: string[] }> {
+  const url = validateOutboundUrl(urlStr, policy);
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (net.isIP(host)) {
+    return { url, resolvedAddresses: [host] };
+  }
+
+  const lookupFn = policy.dnsLookup ?? ((h, opts) => dns.promises.lookup(h, opts));
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await lookupFn(host, { all: true });
+  } catch {
+    throw new Error(`Unable to resolve hostname "${host}".`);
+  }
+
+  if (!records || records.length === 0) {
+    throw new Error(`Hostname "${host}" did not resolve to any IP address.`);
+  }
+
+  const resolvedAddresses: string[] = [];
+  for (const rec of records) {
+    const check = isBlockedIpAddress(rec.address, Boolean(policy.allowLocalNetwork));
+    if (check.blocked) {
+      throw new Error(
+        `SSRF protection blocked "${host}" (resolved to blocked IP): ${check.reason}`
+      );
+    }
+    resolvedAddresses.push(rec.address);
+  }
+
+  return { url, resolvedAddresses };
+}
+
+/**
+ * Performs an SSRF-hardened outbound HTTP/HTTPS request with DNS validation,
+ * manual redirect validation (blocking redirects to private/metadata hosts),
+ * cross-origin Authorization stripping, and strict timeouts.
+ */
+export async function safeOutboundFetch(
+  urlStr: string,
+  init: RequestInit = {},
+  policy: OutboundUrlPolicy = {}
+): Promise<Response> {
+  const maxRedirects = policy.maxRedirects ?? 3;
+  const timeoutMs = policy.timeoutMs ?? 10000;
+
+  let currentUrl = urlStr;
+  let currentHeaders = new Headers(init.headers);
+  const initialOrigin = new URL(urlStr).origin;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const { url } = await validateAndResolveOutboundUrl(currentUrl, policy);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res: Response;
+    try {
+      const doFetch = policy.fetchImpl ?? fetch;
+      res = await doFetch(url.toString(), {
+        ...init,
+        headers: currentHeaders,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        return res;
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`Too many HTTP redirects (exceeded max ${maxRedirects}).`);
+      }
+      const nextUrl = new URL(location, url).toString();
+      // Strip credentials if redirecting to a different origin
+      if (new URL(nextUrl).origin !== initialOrigin) {
+        currentHeaders = new Headers(currentHeaders);
+        currentHeaders.delete('authorization');
+        currentHeaders.delete('cookie');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error('Redirect limit exceeded.');
 }
 
 /**
@@ -163,7 +417,7 @@ export function buildContentDisposition(disposition: 'inline' | 'attachment', fi
  * Redacts credentials embedded in URLs, Bearer headers, .env keys, or absolute server paths.
  */
 export function redactSensitiveForLogs(input: string): string {
-  return input
+  return String(input || '')
     .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/g, '$1$2:[REDACTED]@')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
     .replace(

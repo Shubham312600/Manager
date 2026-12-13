@@ -1236,7 +1236,10 @@ export const UnavailableRemovableStorageView: React.FC<{
   title: string;
   reason: string;
   onBrowseInternal: () => void;
-}> = ({ title, reason, onBrowseInternal }) => (
+  onRequestSafAccess?: () => void;
+  safTrees?: Array<{ uri: string; label: string; canRead: boolean; canWrite: boolean }>;
+  onReleaseSafTree?: (uri: string) => void;
+}> = ({ title, reason, onBrowseInternal, onRequestSafAccess, safTrees = [], onReleaseSafTree }) => (
   <div className="p-6 lg:p-10 max-w-2xl mx-auto">
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-8 text-center space-y-4">
       <div className="w-14 h-14 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center mx-auto text-slate-500">
@@ -1244,16 +1247,54 @@ export const UnavailableRemovableStorageView: React.FC<{
       </div>
       <h1 className="text-xl font-bold text-slate-900 dark:text-slate-50">{title} Unavailable</h1>
       <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{reason}</p>
-      <div className="pt-2">
+      <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+        {onRequestSafAccess && (
+          <button
+            type="button"
+            onClick={onRequestSafAccess}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 cursor-pointer"
+          >
+            <FolderOpen className="w-4 h-4" />
+            Grant Folder via Android SAF
+          </button>
+        )}
         <button
           type="button"
           onClick={onBrowseInternal}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 cursor-pointer"
         >
           <FolderOpen className="w-4 h-4" />
           Open Internal Storage
         </button>
       </div>
+      {safTrees.length > 0 && (
+        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-left space-y-2">
+          <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            Granted SAF Folders ({safTrees.length})
+          </div>
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+            {safTrees.map((tree) => (
+              <li key={tree.uri} className="py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    {tree.label}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 truncate">{tree.uri}</div>
+                </div>
+                {onReleaseSafTree && (
+                  <button
+                    type="button"
+                    onClick={() => onReleaseSafTree(tree.uri)}
+                    className="text-rose-500 hover:underline shrink-0 cursor-pointer"
+                  >
+                    Revoke
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   </div>
 );
@@ -1262,44 +1303,75 @@ export const RecentFilesView: React.FC<{
   files: StorageItem[];
   onOpenFile: (item: StorageItem) => void;
   onOpenWith: (item: StorageItem) => void;
-}> = ({ files, onOpenFile, onOpenWith }) => (
-  <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-5">
-    <div>
-      <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Recent Files</h1>
-      <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-        Most recently modified files across Internal Storage.
-      </p>
+  onClearRecent?: () => Promise<void>;
+}> = ({ files, onOpenFile, onOpenWith, onClearRecent }) => {
+  const [clearing, setClearing] = useState(false);
+
+  return (
+    <div className="p-5 lg:p-8 max-w-5xl mx-auto space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">Recent Files</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Most recently modified files across Internal Storage.
+          </p>
+        </div>
+        {onClearRecent && files.length > 0 && (
+          <button
+            type="button"
+            disabled={clearing}
+            onClick={async () => {
+              setClearing(true);
+              try {
+                await onClearRecent();
+              } finally {
+                setClearing(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {clearing ? 'Clearing...' : 'Clear Recent History'}
+          </button>
+        )}
+      </div>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
+        {files.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+            No recent files to display. Newly created or modified files will appear here.
+          </div>
+        ) : (
+          <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+            {files.map((item) => (
+              <li key={item.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => onOpenFile(item)}
+                  className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                >
+                  <FileIcon isDirectory={false} extension={item.extension} mimeType={item.mimeType} />
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {item.name}
+                    </div>
+                    <div className="text-xs text-slate-500 tabular-nums truncate">
+                      /{item.parentId || 'Internal'} · {formatBytes(item.size)} ·{' '}
+                      {formatDateTime(item.modifiedAt)}
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenWith(item)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Open with
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
-    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
-      <ul className="divide-y divide-slate-100 dark:divide-slate-800">
-        {files.map((item) => (
-          <li key={item.id} className="px-5 py-3 flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={() => onOpenFile(item)}
-              className="flex items-center gap-3 min-w-0 flex-1 text-left"
-            >
-              <FileIcon isDirectory={false} extension={item.extension} mimeType={item.mimeType} />
-              <div className="min-w-0">
-                <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                  {item.name}
-                </div>
-                <div className="text-xs text-slate-500 tabular-nums truncate">
-                  /{item.parentId || 'Internal'} · {formatBytes(item.size)} ·{' '}
-                  {formatDateTime(item.modifiedAt)}
-                </div>
-              </div>
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenWith(item)}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              Open with
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  </div>
-);
+  );
+};

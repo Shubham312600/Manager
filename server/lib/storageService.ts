@@ -40,7 +40,6 @@ export const INTERNAL_ROOT = path.join(STORAGE_BASE, 'internal');
 export const RECYCLE_BIN_DIR = path.join(STORAGE_BASE, 'recycle_bin');
 export const BACKUPS_DIR = path.join(STORAGE_BASE, 'backups');
 export const OFFLINE_CACHE_DIR = path.join(STORAGE_BASE, 'offline_cache');
-export const DEV_CLOUD_ROOT = path.join(STORAGE_BASE, 'dev_cloud');
 export const TEMP_SAVE_DIR = path.join(STORAGE_BASE, 'temp_saves');
 
 export const LOCAL_CAPABILITIES: StorageCapabilities = {
@@ -85,22 +84,15 @@ export async function ensureStorageInitialized(): Promise<void> {
   await fsp.mkdir(RECYCLE_BIN_DIR, { recursive: true });
   await fsp.mkdir(BACKUPS_DIR, { recursive: true });
   await fsp.mkdir(OFFLINE_CACHE_DIR, { recursive: true });
-  await fsp.mkdir(DEV_CLOUD_ROOT, { recursive: true });
   await fsp.mkdir(TEMP_SAVE_DIR, { recursive: true });
 }
 
 export function getRootDirForProvider(
   providerId: StorageProviderId,
-  accountId: string | null
+  _accountId: string | null
 ): string {
   if (providerId === 'local_internal') {
     return INTERNAL_ROOT;
-  }
-  if (providerId === 'cloud_sandbox' && accountId) {
-    const safeAcct = accountId.replace(/[^a-zA-Z0-9_-]/g, '');
-    const dir = path.join(DEV_CLOUD_ROOT, safeAcct);
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
   }
   throw new Error(`Provider "${providerId}" does not map to a local directory root.`);
 }

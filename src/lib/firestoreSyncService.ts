@@ -43,7 +43,7 @@ export interface CloudBookmarkDoc {
   id: string;
   ownerId: string;
   label: string;
-  providerId: 'local_internal' | 'cloud_gdrive' | 'cloud_webdav' | 'cloud_sandbox';
+  providerId: 'local_internal' | 'cloud_gdrive' | 'cloud_webdav';
   targetPath: string;
   driveFolderId?: string;
   createdAtMs: number;

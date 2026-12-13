@@ -1,6 +1,12 @@
 import { Capacitor } from '@capacitor/core';
-import { api, isStandaloneMode } from './api';
-import { isNativeAndroid, openNativeFileWithApp, shareNativeFile } from './capacitorNative';
+import { api, ensureApiSession, isStandaloneMode } from './api';
+import {
+  isNativeAndroid,
+  openNativeFileWithApp,
+  openNativeFileWithSpecificApp,
+  shareNativeFile,
+  stageBase64ForNativeOpen,
+} from './capacitorNative';
 import { standaloneApi } from './standaloneStorage';
 import type { StorageItem } from '../types/fileManager';
 
@@ -72,6 +78,7 @@ export async function resolveFileMediaSource(item: StorageItem): Promise<Resolve
     return loadFileAsBlobUrl(item);
   }
 
+  await ensureApiSession();
   return {
     url: api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt),
     revokeOnCleanup: false,
@@ -129,13 +136,72 @@ export async function loadFileAsUint8Array(item: StorageItem): Promise<Uint8Arra
     throw new Error('File content is empty or unreadable.');
   }
 
+  const token = await ensureApiSession();
   const url = api.getRawFileUrl(item.storageProviderId, item.accountId, item.path, false, item.modifiedAt);
-  const res = await fetch(url);
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(url, { credentials: 'same-origin', headers });
   if (!res.ok) {
     throw new Error(`Could not load file (HTTP ${res.status}).`);
   }
   const ab = await res.arrayBuffer();
   return new Uint8Array(ab);
+}
+
+/**
+ * Opens a file in a specific installed Android app by package/activity name.
+ * For non-local (cloud/WebDAV) files on native Android, stages the file inside
+ * the scoped FileProvider shared cache before launching with temporary URI grants.
+ */
+export async function openItemWithSpecificNativeApp(
+  item: StorageItem,
+  packageName: string,
+  activityName = '',
+  grantWrite = false
+): Promise<{ ok: boolean; errorCode?: string; message: string }> {
+  if (!isNativeAndroid()) {
+    return {
+      ok: false,
+      errorCode: 'APP_UNAVAILABLE',
+      message: `Android app (${packageName}) is only available on native Android devices.`,
+    };
+  }
+
+  let targetPathOrUri = item.path;
+  if (item.storageProviderId.startsWith('local_')) {
+    const nativeUri = await standaloneApi.getNativeFileUri(item.path);
+    targetPathOrUri = nativeUri || item.path;
+  } else {
+    try {
+      const bytes = await loadFileAsUint8Array(item);
+      const staged = stageBase64ForNativeOpen(item.name, uint8ArrayToBase64(bytes));
+      if (!staged.ok || !staged.path) {
+        return { ok: false, message: staged.error || 'Failed to stage cloud file for external app.' };
+      }
+      targetPathOrUri = staged.path;
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to download cloud file before opening.',
+      };
+    }
+  }
+
+  const res = openNativeFileWithSpecificApp(
+    targetPathOrUri,
+    item.mimeType || '*/*',
+    packageName,
+    activityName,
+    grantWrite
+  );
+  if (res.ok) {
+    return { ok: true, message: `Opened "${item.name}" with ${packageName}` };
+  }
+  return {
+    ok: false,
+    errorCode: res.errorCode,
+    message: res.error || 'Unable to launch selected Android app.',
+  };
 }
 
 /**

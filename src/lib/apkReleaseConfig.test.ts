@@ -134,24 +134,42 @@ test('Android Gradle project, FileProvider paths, and manifest are configured fo
   assert.match(gradleProps, /Xmx2048m/);
 
   const filePaths = readFile('android/app/src/main/res/xml/file_paths.xml');
-  assert.match(filePaths, /<files-path/);
-  assert.match(filePaths, /<external-files-path/);
-  assert.match(filePaths, /<external-cache-path/);
+  const filePathsNoComments = filePaths.replace(/<!--[\s\S]*?-->/g, '');
+  assert.match(filePathsNoComments, /<files-path/);
+  assert.match(filePathsNoComments, /<external-files-path/);
+  assert.match(filePathsNoComments, /<external-cache-path/);
+  assert.doesNotMatch(
+    filePathsNoComments,
+    /<root-path/,
+    'FileProvider must NOT expose the unrestricted filesystem via <root-path>'
+  );
 
   const manifest = readFile('android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /android\.permission\.INTERNET/);
   assert.match(manifest, /android\.permission\.ACCESS_NETWORK_STATE/);
   assert.match(manifest, /android\.permission\.READ_EXTERNAL_STORAGE/);
   assert.match(manifest, /android\.permission\.MANAGE_EXTERNAL_STORAGE/);
+  assert.match(manifest, /android:allowBackup="false"/);
+  assert.match(manifest, /android:networkSecurityConfig="@xml\/network_security_config"/);
+  assert.match(manifest, /<queries>/);
+  assert.doesNotMatch(
+    manifest,
+    /android:usesCleartextTraffic="true"/,
+    'Manifest must not enable global cleartext traffic'
+  );
+
+  const netSec = readFile('android/app/src/main/res/xml/network_security_config.xml');
+  assert.match(netSec, /cleartextTrafficPermitted="false"/);
 });
 
-test('GitHub Actions workflow avoids missing-lockfile crash and builds signed APKs for GitHub Releases', () => {
+test('GitHub Actions workflow enforces lockfile, debug PR builds, and fail-fast signed production releases', () => {
   const workflow = readFile('.github/workflows/android-apk-release.yml');
   assert.doesNotMatch(
     workflow,
     /cache:\s*['"]?npm['"]?/,
     'setup-node must not use cache: npm because it crashes if lockfile is absent'
   );
+  assert.match(workflow, /pull_request:/);
   assert.match(workflow, /if \[ -f package-lock\.json \]; then/);
   assert.match(workflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
   assert.match(workflow, /tags:\s*\n\s*-\s*'v\*'/);
@@ -159,22 +177,29 @@ test('GitHub Actions workflow avoids missing-lockfile crash and builds signed AP
   assert.match(workflow, /contents:\s*write/);
   assert.match(workflow, /android-actions\/setup-android@v3/);
   assert.match(workflow, /npx cap sync android/);
-  assert.match(workflow, /\.\/gradlew assembleRelease assembleDebug/);
+  assert.match(workflow, /\.\/gradlew assembleDebug --no-daemon/);
+  assert.match(workflow, /\.\/gradlew assembleRelease assembleDebug --no-daemon/);
+  assert.match(workflow, /apksigner/);
   assert.match(workflow, /SHA256SUMS\.txt/);
   assert.match(workflow, /softprops\/action-gh-release@v2/);
   assert.match(workflow, /prerelease:\s*\$\{\{\s*inputs\.prerelease == true\s*\}\}/);
   assert.match(workflow, /make_latest:/);
   assert.match(workflow, /release-assets\/\*\.apk/);
-  assert.match(workflow, /openssl rand -hex 16/);
-  assert.match(workflow, /::add-mask::/);
   assert.match(workflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
+  assert.doesNotMatch(
+    workflow,
+    /keytool -genkeypair/,
+    'Production release workflow must fail fast rather than generating ephemeral release signing keys'
+  );
 });
 
-test('Server allows Capacitor Android CORS origins and .gitignore protects secrets', () => {
+test('Server enforces authentication, Capacitor Android CORS origins, and .gitignore protects secrets', () => {
   const serverCode = readFile('server.ts');
   assert.match(serverCode, /https:\/\/localhost/);
   assert.match(serverCode, /capacitor:\/\/localhost/);
   assert.match(serverCode, /Access-Control-Allow-Origin/);
+  assert.match(serverCode, /requireAuth/);
+  assert.match(serverCode, /requireAdmin/);
 
   const gitignore = readFile('.gitignore');
   assert.match(gitignore, /workspace_data\//);
@@ -182,25 +207,74 @@ test('Server allows Capacitor Android CORS origins and .gitignore protects secre
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 1.2.3 and universal multi-format editors, PDF/Office/Image/3D/CAD editing, App Builder Studio, and MT context menu are configured', () => {
+test('Version bumped to 1.4.0 (versionCode 11) and hardened Android bridge, WorkManager, MediaStore, SAF, PackageManager, and exceljs editors are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '1.2.3');
+  assert.equal(pkg.version, '1.4.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
-  assert.ok(pkg.dependencies['xlsx'], 'xlsx must be installed for spreadsheet reading and saving');
+  assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
+  assert.equal(pkg.dependencies['xlsx'], undefined, 'vulnerable xlsx dependency must be completely removed');
+  assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"1\.2\.3"/);
-  assert.match(buildGradle, /:\s*8\b/);
+  assert.match(buildGradle, /:\s*"1\.4\.0"/);
+  assert.match(buildGradle, /:\s*11\b/);
+  assert.match(buildGradle, /androidx\.work:work-runtime/);
+  assert.match(buildGradle, /androidx\.work:work-testing/);
+  assert.doesNotMatch(
+    buildGradle,
+    /signingConfig signingConfigs\.debug/,
+    'Release buildType must not silently fall back to debug signing'
+  );
+
+  const variablesGradle = readFile('android/variables.gradle');
+  assert.match(variablesGradle, /androidxWorkVersion\s*=/);
+
+  const manifest = readFile('android/app/src/main/AndroidManifest.xml');
+  assert.match(manifest, /android\.permission\.READ_MEDIA_VISUAL_USER_SELECTED/);
+
+  // Verify real native Android WorkManager & MediaStore Java classes and JVM tests exist
+  const workerJava = readFile('android/app/src/main/java/com/nexus/filemanager/BackgroundSyncWorker.java');
+  assert.match(workerJava, /extends Worker/);
+  assert.match(workerJava, /ERROR_PROVIDER_UNAVAILABLE/);
+  assert.match(workerJava, /ERROR_PERMISSION_REVOKED/);
+  assert.match(workerJava, /setProgressAsync/);
+
+  const schedulerJava = readFile('android/app/src/main/java/com/nexus/filemanager/SyncWorkScheduler.java');
+  assert.match(schedulerJava, /enqueueUniquePeriodicWork/);
+  assert.match(schedulerJava, /enqueueUniqueWork/);
+  assert.match(schedulerJava, /BackoffPolicy\.EXPONENTIAL/);
+  assert.match(schedulerJava, /NetworkType\.UNMETERED/);
+
+  const mediaIndexerJava = readFile('android/app/src/main/java/com/nexus/filemanager/MediaStoreIndexer.java');
+  assert.match(mediaIndexerJava, /MediaStore\.Images\.Media/);
+  assert.match(mediaIndexerJava, /MediaStore\.Video\.Media/);
+  assert.match(mediaIndexerJava, /MediaStore\.Audio\.Media/);
+  assert.match(mediaIndexerJava, /MediaStore\.Downloads/);
+  assert.match(mediaIndexerJava, /QUERY_ARG_LIMIT/);
+  assert.match(mediaIndexerJava, /READ_MEDIA_VISUAL_USER_SELECTED/);
+
+  const androidUnitTest = readFile('android/app/src/test/java/com/nexus/filemanager/WorkManagerAndMediaStoreTest.java');
+  assert.match(androidUnitTest, /testSyncWorkSchedulerUniqueNamingAndIntervalClamping/);
+  assert.match(androidUnitTest, /testMediaStoreApiLevelPermissionMatrix/);
 
   const mainActivity = readFile('android/app/src/main/java/com/nexus/filemanager/MainActivity.java');
   assert.match(mainActivity, /setOnApplyWindowInsetsListener/);
   assert.match(mainActivity, /WindowInsetsCompat\.Type\.systemBars/);
-  assert.match(mainActivity, /setAcceptThirdPartyCookies/);
+  assert.match(mainActivity, /setAcceptThirdPartyCookies\([^,]+,\s*false\)/);
+  assert.match(mainActivity, /setAllowFileAccess\(false\)/);
+  assert.match(mainActivity, /setAllowContentAccess\(false\)/);
   assert.match(mainActivity, /setSupportMultipleWindows\(false\)/);
+  assert.match(mainActivity, /isTrustedWebViewOrigin/);
+  assert.match(mainActivity, /resolveApprovedLocalFile/);
+  assert.match(mainActivity, /queryCompatibleApps/);
+  assert.match(mainActivity, /queryIntentActivities/);
+  assert.match(mainActivity, /openFileWithSpecificApp/);
+  assert.match(mainActivity, /ACTION_OPEN_DOCUMENT_TREE/);
+  assert.match(mainActivity, /takePersistableUriPermission/);
   assert.match(mainActivity, /StatFs/);
   assert.match(mainActivity, /isExternalStorageManager/);
   assert.match(mainActivity, /ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION/);
@@ -212,9 +286,12 @@ test('Version bumped to 1.2.3 and universal multi-format editors, PDF/Office/Ima
   assert.match(mainActivity, /modifyFileTime/);
   assert.match(mainActivity, /changeFilePermissions/);
   assert.match(mainActivity, /changeFileOwner/);
-
-  const filePaths = readFile('android/app/src/main/res/xml/file_paths.xml');
-  assert.match(filePaths, /<root-path/);
+  assert.match(mainActivity, /scheduleBackgroundSync/);
+  assert.match(mainActivity, /cancelBackgroundSync/);
+  assert.match(mainActivity, /getBackgroundSyncJobs/);
+  assert.match(mainActivity, /queryMediaStoreCategory/);
+  assert.match(mainActivity, /requestMediaStorePermissions/);
+  assert.match(mainActivity, /nexus-media-permissions-updated/);
 
   const standaloneCode = readFile('src/lib/standaloneStorage.ts');
   assert.doesNotMatch(standaloneCode, /Welcome\.md/, 'Must not seed dummy Welcome.md file');

@@ -26,24 +26,94 @@ import type {
   SyncPair,
   UserPreferences,
 } from '../types/fileManager';
+import {
+  formatBackendConnectionError,
+  getBackendTargetDescription,
+  resolveRuntimeConfig,
+} from './runtimeConfig';
 import { standaloneApi } from './standaloneStorage';
 
-const API_BASE_URL = (
-  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ||
-  ''
-).replace(/\/+$/, '');
+const runtimeConfig = resolveRuntimeConfig();
+const API_BASE_URL = runtimeConfig.apiBaseUrl;
+const useNativeDeviceStorage = runtimeConfig.useNativeDeviceStorage;
 
-let standaloneFallbackActive = Capacitor.isNativePlatform() && !API_BASE_URL;
+export interface BackendConnectionState {
+  status: 'unknown' | 'connected' | 'unreachable';
+  error: string | null;
+  target: string;
+  apiBaseUrl: string;
+  checkedAt: number | null;
+}
+
+type BackendConnectionListener = (state: BackendConnectionState) => void;
+
+const connectionListeners = new Set<BackendConnectionListener>();
+let backendConnectionState: BackendConnectionState = {
+  status: useNativeDeviceStorage ? 'connected' : 'unknown',
+  error: null,
+  target: getBackendTargetDescription(API_BASE_URL),
+  apiBaseUrl: API_BASE_URL,
+  checkedAt: null,
+};
+
+function emitConnectionState(next: BackendConnectionState): void {
+  backendConnectionState = next;
+  for (const listener of connectionListeners) {
+    try {
+      listener(next);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+function markBackendConnected(): void {
+  if (backendConnectionState.status === 'connected' && backendConnectionState.error === null) {
+    return;
+  }
+  emitConnectionState({
+    status: 'connected',
+    error: null,
+    target: getBackendTargetDescription(API_BASE_URL),
+    apiBaseUrl: API_BASE_URL,
+    checkedAt: Date.now(),
+  });
+}
+
+function markBackendUnreachable(detail?: string): string {
+  const message = formatBackendConnectionError(detail, API_BASE_URL);
+  emitConnectionState({
+    status: 'unreachable',
+    error: message,
+    target: getBackendTargetDescription(API_BASE_URL),
+    apiBaseUrl: API_BASE_URL,
+    checkedAt: Date.now(),
+  });
+  return message;
+}
+
+export function getBackendConnectionState(): BackendConnectionState {
+  return backendConnectionState;
+}
+
+export function subscribeBackendConnection(listener: BackendConnectionListener): () => void {
+  connectionListeners.add(listener);
+  return () => {
+    connectionListeners.delete(listener);
+  };
+}
 
 export class BackendUnavailableError extends Error {
-  constructor(message: string) {
+  readonly target: string;
+  constructor(message: string, target = getBackendTargetDescription(API_BASE_URL)) {
     super(message);
     this.name = 'BackendUnavailableError';
+    this.target = target;
   }
 }
 
 export function isStandaloneMode(): boolean {
-  return standaloneFallbackActive;
+  return useNativeDeviceStorage;
 }
 
 export function resolveApiUrl(url: string): string {
@@ -56,25 +126,20 @@ export async function parseJsonResponse<T>(res: Response): Promise<T> {
   const isJson = contentType.toLowerCase().includes('application/json');
 
   if (!isJson) {
-    if (!API_BASE_URL) {
-      standaloneFallbackActive = true;
-      throw new BackendUnavailableError(
-        `Expected JSON API response but received "${contentType || 'unknown'}" (HTTP ${res.status})`
-      );
-    }
-    throw new Error(`Unexpected non-JSON response (${res.status})`);
+    const detail = `Expected JSON API response but received "${contentType || 'unknown'}" (HTTP ${res.status})`;
+    const message = markBackendUnreachable(detail);
+    throw new BackendUnavailableError(message);
   }
 
   let data: unknown;
   try {
     data = await res.json();
   } catch {
-    if (!API_BASE_URL) {
-      standaloneFallbackActive = true;
-      throw new BackendUnavailableError('Invalid JSON response from local origin');
-    }
-    throw new Error(`Invalid JSON response (${res.status})`);
+    const message = markBackendUnreachable(`Invalid JSON response (HTTP ${res.status})`);
+    throw new BackendUnavailableError(message);
   }
+
+  markBackendConnected();
 
   if (!res.ok) {
     const payload = (data && typeof data === 'object' ? data : {}) as { error?: string };
@@ -90,37 +155,137 @@ export async function parseJsonResponse<T>(res: Response): Promise<T> {
   return data as T;
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+// Session bearer token held strictly in JS memory (never persisted to localStorage)
+let sessionToken: string | null = null;
+let sessionExpiresAt = 0;
+let sessionBootstrapPromise: Promise<string | null> | null = null;
+
+export function clearApiSessionToken(): void {
+  sessionToken = null;
+  sessionExpiresAt = 0;
+}
+
+export async function ensureApiSession(options?: {
+  firebaseIdToken?: string;
+  passcode?: string;
+  forceRefresh?: boolean;
+}): Promise<string | null> {
+  if (
+    !options?.forceRefresh &&
+    !options?.firebaseIdToken &&
+    !options?.passcode &&
+    sessionToken &&
+    Date.now() < sessionExpiresAt - 60_000
+  ) {
+    return sessionToken;
+  }
+
+  if (!options?.firebaseIdToken && !options?.passcode && sessionBootstrapPromise) {
+    return sessionBootstrapPromise;
+  }
+
+  const promise = (async () => {
+    try {
+      const res = await fetch(resolveApiUrl('/api/auth/session'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-ZManager-Client': 'web-app',
+        },
+        body: JSON.stringify({
+          ...(options?.firebaseIdToken ? { firebaseIdToken: options.firebaseIdToken } : {}),
+          ...(options?.passcode ? { passcode: options.passcode } : {}),
+        }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        const message = markBackendUnreachable(`Auth endpoint returned non-JSON (HTTP ${res.status})`);
+        throw new BackendUnavailableError(message);
+      }
+      markBackendConnected();
+      if (!res.ok) {
+        return null;
+      }
+      const data = (await res.json()) as { token?: string; expiresAt?: number };
+      if (data.token) {
+        sessionToken = data.token;
+        sessionExpiresAt = data.expiresAt || Date.now() + 11 * 60 * 60 * 1000;
+        return sessionToken;
+      }
+      return null;
+    } catch (err) {
+      if (err instanceof BackendUnavailableError) throw err;
+      const message = markBackendUnreachable(
+        err instanceof Error ? err.message : 'Network error'
+      );
+      throw new BackendUnavailableError(message);
+    }
+  })();
+
+  if (!options?.firebaseIdToken && !options?.passcode) {
+    sessionBootstrapPromise = promise;
+  }
+  try {
+    return await promise;
+  } finally {
+    if (sessionBootstrapPromise === promise) {
+      sessionBootstrapPromise = null;
+    }
+  }
+}
+
+async function buildAuthHeaders(existing?: HeadersInit, isFormData?: boolean): Promise<Headers> {
+  const headers = new Headers(existing);
+  if (!isFormData && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('Authorization')) {
+    const token = await ensureApiSession();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+  }
+  return headers;
+}
+
+async function request<T>(url: string, options?: RequestInit, retryAuth = true): Promise<T> {
   let res: Response;
   try {
+    const isFormData = options?.body instanceof FormData;
+    const headers = await buildAuthHeaders(options?.headers, isFormData);
     res = await fetch(resolveApiUrl(url), {
-      headers: options?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       ...options,
+      headers,
     });
   } catch (networkErr) {
-    if (!API_BASE_URL) {
-      standaloneFallbackActive = true;
-      throw new BackendUnavailableError(
-        networkErr instanceof Error ? networkErr.message : 'Backend unreachable'
-      );
-    }
-    throw networkErr;
+    if (networkErr instanceof BackendUnavailableError) throw networkErr;
+    const message = markBackendUnreachable(
+      networkErr instanceof Error ? networkErr.message : 'Network error'
+    );
+    throw new BackendUnavailableError(message);
   }
+
+  if (res.status === 401 && retryAuth) {
+    clearApiSessionToken();
+    const refreshed = await ensureApiSession({ forceRefresh: true });
+    if (refreshed) {
+      return request<T>(url, options, false);
+    }
+  }
+
   return parseJsonResponse<T>(res);
 }
 
 async function withFallback<T>(remote: () => Promise<T>, local: () => Promise<T>): Promise<T> {
-  if (standaloneFallbackActive) {
+  // Only use native Android device storage when packaged inside Capacitor without a remote API URL.
+  // In web / local development, NEVER silently fall back to browser mock storage; always surface
+  // a clear BackendUnavailableError if the local backend is not running.
+  if (useNativeDeviceStorage) {
     return local();
   }
-  try {
-    return await remote();
-  } catch (err) {
-    if (err instanceof BackendUnavailableError) {
-      return local();
-    }
-    throw err;
-  }
+  return remote();
 }
 
 export interface OverviewResponse {
@@ -148,10 +313,10 @@ export interface DirectoryResponse {
 export interface CloudProviderCatalogItem {
   providerId: StorageProviderId;
   name: string;
-  authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys' | 'dev_sandbox';
+  authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys';
   encryptedByDefault: boolean;
   warning?: string;
-  runtimeSupport: 'live_http' | 'local_sandbox' | 'requires_provider_oauth_credentials';
+  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials';
   description: string;
 }
 
@@ -177,6 +342,26 @@ export interface ItemPropertiesResponse {
 }
 
 export const api = {
+  checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
+    if (useNativeDeviceStorage) {
+      return { ok: true, version: '1.4.0' };
+    }
+    try {
+      const res = await fetch(resolveApiUrl('/api/health'), {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      return await parseJsonResponse<{ ok: boolean; version: string }>(res);
+    } catch (err) {
+      if (err instanceof BackendUnavailableError) throw err;
+      const message = markBackendUnreachable(
+        err instanceof Error ? err.message : 'Network error'
+      );
+      throw new BackendUnavailableError(message);
+    }
+  },
+
   getOverview: () =>
     withFallback(
       () => request<OverviewResponse>('/api/overview'),
@@ -364,9 +549,11 @@ export const api = {
   }) =>
     withFallback(
       async () => {
+        const headers = await buildAuthHeaders(undefined, false);
         const res = await fetch(resolveApiUrl('/api/files/smart-save'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify(payload),
         });
         const contentType = res.headers.get('content-type') || '';
@@ -590,7 +777,7 @@ export const api = {
     sourcePaths: string[];
     destDir: string;
     archiveName: string;
-    format: 'zip' | 'tar' | 'tar.gz';
+    format: 'zip' | 'tar' | 'tar.gz' | 'gz';
   }) =>
     withFallback(
       () =>
@@ -598,7 +785,11 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(payload),
         }),
-      () => standaloneApi.createArchive(payload)
+      () =>
+        standaloneApi.createArchive({
+          ...payload,
+          format: payload.format === 'gz' ? 'zip' : payload.format,
+        })
     ),
 
   extractArchive: (payload: {
@@ -845,6 +1036,7 @@ export const api = {
     password?: string;
     hostKeyFingerprint?: string;
     acknowledgeInsecureFtp?: boolean;
+    allowLocalNetwork?: boolean;
   }) =>
     withFallback(
       () =>
@@ -1013,6 +1205,24 @@ export const api = {
           { method: 'DELETE' }
         ),
       () => standaloneApi.removeExcludedFolder(folderPath)
+    ),
+  clearRecentHistory: () =>
+    withFallback(
+      () => request<{ ok: boolean; recentClearedAt: number }>('/api/recent/clear', { method: 'POST' }),
+      async () => {
+        const now = Date.now();
+        await standaloneApi.updatePreferences({ recentClearedAt: now });
+        return { ok: true, recentClearedAt: now };
+      }
+    ),
+  cancelOperation: (operationId: string) =>
+    withFallback(
+      () =>
+        request<{ ok: boolean; cancelled: boolean }>(
+          `/api/operations/${encodeURIComponent(operationId)}/cancel`,
+          { method: 'POST' }
+        ),
+      async () => ({ ok: false, cancelled: false })
     ),
   getRootStatus: () =>
     withFallback(

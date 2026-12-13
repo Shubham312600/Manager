@@ -36,14 +36,20 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
     sourcePaths.length === 1
       ? sourcePaths[0].split('/').pop()?.replace(/\.[^.]+$/, '') || 'Archive'
       : 'Archive';
-  const [format, setFormat] = useState<'zip' | 'tar' | 'tar.gz'>('zip');
+  const canUseSingleFileGzip = sourcePaths.length === 1;
+  const [format, setFormat] = useState<'zip' | 'tar' | 'tar.gz' | 'gz'>('zip');
   const [name, setName] = useState(`${defaultStem}.zip`);
   const [targetDir, setTargetDir] = useState(destDir);
   const [busy, setBusy] = useState(false);
 
-  const handleFormatChange = (nextFmt: 'zip' | 'tar' | 'tar.gz') => {
+  const handleFormatChange = (nextFmt: 'zip' | 'tar' | 'tar.gz' | 'gz') => {
     setFormat(nextFmt);
-    const stripped = name.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
+    if (nextFmt === 'gz' && sourcePaths.length === 1) {
+      const originalFileName = sourcePaths[0].split('/').pop() || defaultStem;
+      setName(originalFileName.endsWith('.gz') ? originalFileName : `${originalFileName}.gz`);
+      return;
+    }
+    const stripped = name.replace(/\.(zip|tar\.gz|tgz|tar|gz)$/i, '');
     setName(`${stripped}.${nextFmt}`);
   };
 
@@ -107,25 +113,27 @@ export const CompressArchiveModal: React.FC<CompressModalProps> = ({
           <span className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
             Archive Format
           </span>
-          <div className="grid grid-cols-3 gap-2">
-            {(['zip', 'tar', 'tar.gz'] as const).map((fmt) => (
-              <button
-                key={fmt}
-                type="button"
-                onClick={() => handleFormatChange(fmt)}
-                className={`py-2 px-3 rounded-xl border text-xs font-semibold uppercase transition-colors ${
-                  format === fmt
-                    ? 'border-blue-600 bg-blue-600/10 text-blue-600 dark:text-blue-400'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {fmt}
-              </button>
-            ))}
+          <div className={`grid gap-2 ${canUseSingleFileGzip ? 'grid-cols-4' : 'grid-cols-3'}`}>
+            {(['zip', 'tar', 'tar.gz', ...(canUseSingleFileGzip ? (['gz'] as const) : [])] as const).map(
+              (fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => handleFormatChange(fmt)}
+                  className={`py-2 px-3 rounded-xl border text-xs font-semibold uppercase transition-colors ${
+                    format === fmt
+                      ? 'border-blue-600 bg-blue-600/10 text-blue-600 dark:text-blue-400'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {fmt}
+                </button>
+              )
+            )}
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
-            Native 7z/BZIP2/XZ codecs require platform binary libraries; ZIP, TAR, and TAR.GZ run
-            natively on this runtime.
+            ZIP, TAR, TAR.GZ, and single-file GZIP (.gz) run natively with streaming bomb
+            protection. 7Z, RAR, BZIP2, and XZ require external native codecs.
           </p>
         </div>
 

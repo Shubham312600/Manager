@@ -30,22 +30,27 @@ import {
 } from './database';
 import {
   BACKUPS_DIR,
-  DEV_CLOUD_ROOT,
   getRootDirForProvider,
   hashFileSha256,
   INTERNAL_ROOT,
   normalizeRelPath,
   OFFLINE_CACHE_DIR,
 } from './storageService';
-import { redactSensitiveForLogs, resolveSafeSubpath, validateOutboundUrl } from './security';
+import {
+  redactSensitiveForLogs,
+  resolveSafeSubpath,
+  safeOutboundFetch,
+  validateAndResolveOutboundUrl,
+  validateSingleName,
+} from './security';
 
 export interface CloudProviderCatalogItem {
   providerId: StorageProviderId;
   name: string;
-  authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys' | 'dev_sandbox';
+  authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys';
   encryptedByDefault: boolean;
   warning?: string;
-  runtimeSupport: 'live_http' | 'local_sandbox' | 'requires_provider_oauth_credentials';
+  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials';
   description: string;
 }
 
@@ -57,7 +62,7 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     encryptedByDefault: true,
     runtimeSupport: 'live_http',
     description:
-      'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) using real PROPFIND/GET/PUT/MKCOL/DELETE requests.',
+      'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) with full PROPFIND/GET/PUT/MKCOL/MOVE/DELETE operations and SSRF protection.',
   },
   {
     providerId: 'cloud_gdrive',
@@ -93,7 +98,7 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     encryptedByDefault: true,
     runtimeSupport: 'requires_provider_oauth_credentials',
     description:
-      'Connects via HTTPS endpoint, bucket, region, and IAM credentials stored in the AES-256-GCM encrypted vault.',
+      'Connects via HTTPS endpoint, bucket, region, and IAM credentials stored in the AES-256-GCM encrypted vault (requires S3 client driver).',
   },
   {
     providerId: 'cloud_sftp',
@@ -102,7 +107,7 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     encryptedByDefault: true,
     runtimeSupport: 'requires_provider_oauth_credentials',
     description:
-      'Encrypted SSH File Transfer Protocol with explicit host-key fingerprint verification.',
+      'Encrypted SSH File Transfer Protocol with explicit host-key fingerprint verification (requires native SSH2 driver).',
   },
   {
     providerId: 'cloud_smb',
@@ -110,7 +115,7 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     authType: 'server_credentials',
     encryptedByDefault: true,
     runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Local network share access over SMB3 with encrypted credential storage.',
+    description: 'Local network share access over SMB3 with encrypted credential storage (requires native SMB3 client).',
   },
   {
     providerId: 'cloud_ftps',
@@ -118,7 +123,7 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     authType: 'server_credentials',
     encryptedByDefault: true,
     runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Encrypted FTP over TLS with certificate validation.',
+    description: 'Encrypted FTP over TLS with certificate validation (requires native FTPS client).',
   },
   {
     providerId: 'cloud_ftp',
@@ -132,43 +137,55 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
   },
 ];
 
+function buildWebDavTargetUrl(account: CloudAccount, relPath: string, trailingSlash = false): string {
+  if (!account.endpointUrl) {
+    throw new Error('WebDAV endpoint URL is missing.');
+  }
+  const baseUrl = account.endpointUrl.replace(/\/+$/, '');
+  const cleanRel = normalizeRelPath(relPath);
+  const encodedPath = cleanRel
+    ? cleanRel.split('/').map(encodeURIComponent).join('/')
+    : '';
+  const url = encodedPath ? `${baseUrl}/${encodedPath}` : baseUrl;
+  return trailingSlash && !url.endsWith('/') ? `${url}/` : url;
+}
+
+function buildWebDavAuthHeaders(
+  account: CloudAccount,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  const db = getDb();
+  const creds = getAccountCredentials(db, account.id);
+  const headers: Record<string, string> = { ...extra };
+  if (creds?.username) {
+    const token = Buffer.from(`${creds.username}:${creds.password ?? ''}`).toString('base64');
+    headers.Authorization = `Basic ${token}`;
+  }
+  return headers;
+}
+
 /**
- * Tests and lists a real WebDAV directory using standard HTTP PROPFIND.
+ * Tests and lists a real WebDAV directory using standard HTTP PROPFIND with
+ * DNS-resolved SSRF and redirect protection.
  */
 export async function listWebDavDirectory(
   account: CloudAccount,
   relPath: string
 ): Promise<StorageItem[]> {
-  if (!account.endpointUrl) {
-    throw new Error('WebDAV endpoint URL is missing.');
-  }
-  validateOutboundUrl(account.endpointUrl);
-  const db = getDb();
-  const creds = getAccountCredentials(db, account.id);
-  const baseUrl = account.endpointUrl.replace(/\/+$/, '');
+  const baseUrl = (account.endpointUrl || '').replace(/\/+$/, '');
   const cleanRel = normalizeRelPath(relPath);
-  const targetUrl = cleanRel
-    ? `${baseUrl}/${cleanRel.split('/').map(encodeURIComponent).join('/')}/`
-    : `${baseUrl}/`;
-  validateOutboundUrl(targetUrl);
-
-  const headers: Record<string, string> = {
+  const targetUrl = buildWebDavTargetUrl(account, cleanRel, true);
+  const headers = buildWebDavAuthHeaders(account, {
     Depth: '1',
     'Content-Type': 'application/xml; charset=utf-8',
-  };
-  if (creds?.username) {
-    const token = Buffer.from(`${creds.username}:${creds.password ?? ''}`).toString('base64');
-    headers.Authorization = `Basic ${token}`;
-  }
+  });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch(targetUrl, {
-      method: 'PROPFIND',
-      headers,
-      signal: controller.signal,
-    });
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'PROPFIND', headers },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 10000 }
+    );
     if (!res.ok) {
       throw new Error(`WebDAV server responded with HTTP ${res.status} ${res.statusText}`);
     }
@@ -176,8 +193,146 @@ export async function listWebDavDirectory(
     return parseWebDavMultiStatus(xml, baseUrl, cleanRel, account.id);
   } catch (err) {
     throw new Error(redactSensitiveForLogs((err as Error).message));
-  } finally {
-    clearTimeout(timer);
+  }
+}
+
+export async function downloadWebDavFile(
+  account: CloudAccount,
+  relPath: string
+): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+  const cleanRel = normalizeRelPath(relPath);
+  if (!cleanRel) throw new Error('File path is required for WebDAV download.');
+  const targetUrl = buildWebDavTargetUrl(account, cleanRel, false);
+  const headers = buildWebDavAuthHeaders(account);
+
+  try {
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'GET', headers },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 30000 }
+    );
+    if (!res.ok) {
+      throw new Error(`WebDAV download failed with HTTP ${res.status} ${res.statusText}`);
+    }
+    const arrBuf = await res.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrBuf),
+      contentType: res.headers.get('content-type') || 'application/octet-stream',
+      filename: path.posix.basename(cleanRel),
+    };
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
+  }
+}
+
+export async function uploadWebDavFile(
+  account: CloudAccount,
+  parentPath: string,
+  filename: string,
+  data: Buffer | string,
+  contentType = 'application/octet-stream'
+): Promise<string> {
+  const safeName = validateSingleName(filename);
+  const cleanParent = normalizeRelPath(parentPath);
+  const nextRel = cleanParent ? `${cleanParent}/${safeName}` : safeName;
+  const targetUrl = buildWebDavTargetUrl(account, nextRel, false);
+  const headers = buildWebDavAuthHeaders(account, {
+    'Content-Type': contentType,
+  });
+
+  try {
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'PUT', headers, body: typeof data === 'string' ? data : new Uint8Array(data) },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 30000 }
+    );
+    if (!res.ok) {
+      throw new Error(`WebDAV upload failed with HTTP ${res.status} ${res.statusText}`);
+    }
+    return nextRel;
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
+  }
+}
+
+export async function createWebDavFolder(
+  account: CloudAccount,
+  parentPath: string,
+  name: string
+): Promise<string> {
+  const safeName = validateSingleName(name);
+  const cleanParent = normalizeRelPath(parentPath);
+  const nextRel = cleanParent ? `${cleanParent}/${safeName}` : safeName;
+  const targetUrl = buildWebDavTargetUrl(account, nextRel, true);
+  const headers = buildWebDavAuthHeaders(account);
+
+  try {
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'MKCOL', headers },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 10000 }
+    );
+    if (!res.ok) {
+      throw new Error(`WebDAV folder creation failed with HTTP ${res.status} ${res.statusText}`);
+    }
+    return nextRel;
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
+  }
+}
+
+export async function moveWebDavItem(
+  account: CloudAccount,
+  itemPath: string,
+  newName: string
+): Promise<string> {
+  const cleanOld = normalizeRelPath(itemPath);
+  if (!cleanOld) throw new Error('Item path is required.');
+  const safeNew = validateSingleName(newName);
+  const parent = cleanOld.includes('/') ? cleanOld.slice(0, cleanOld.lastIndexOf('/')) : '';
+  const nextRel = parent ? `${parent}/${safeNew}` : safeNew;
+  const sourceUrl = buildWebDavTargetUrl(account, cleanOld, false);
+  const destUrl = buildWebDavTargetUrl(account, nextRel, false);
+  const headers = buildWebDavAuthHeaders(account, {
+    Destination: destUrl,
+    Overwrite: 'F',
+  });
+
+  try {
+    const res = await safeOutboundFetch(
+      sourceUrl,
+      { method: 'MOVE', headers },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 10000 }
+    );
+    if (!res.ok) {
+      throw new Error(`WebDAV rename/move failed with HTTP ${res.status} ${res.statusText}`);
+    }
+    return nextRel;
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
+  }
+}
+
+export async function deleteWebDavItem(
+  account: CloudAccount,
+  itemPath: string
+): Promise<void> {
+  const cleanRel = normalizeRelPath(itemPath);
+  if (!cleanRel) throw new Error('Item path is required for WebDAV delete.');
+  const targetUrl = buildWebDavTargetUrl(account, cleanRel, false);
+  const headers = buildWebDavAuthHeaders(account);
+
+  try {
+    const res = await safeOutboundFetch(
+      targetUrl,
+      { method: 'DELETE', headers },
+      { allowLocalNetwork: Boolean(account.allowLocalNetwork), timeoutMs: 10000 }
+    );
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`WebDAV delete failed with HTTP ${res.status} ${res.statusText}`);
+    }
+  } catch (err) {
+    throw new Error(redactSensitiveForLogs((err as Error).message));
   }
 }
 
@@ -245,7 +400,14 @@ export async function configureCloudAccount(input: {
   password?: string;
   hostKeyFingerprint?: string;
   acknowledgeInsecureFtp?: boolean;
+  allowLocalNetwork?: boolean;
 }): Promise<CloudAccount> {
+  if ((input.providerId as string) === 'cloud_sandbox') {
+    throw new Error(
+      'Fake/sandbox cloud connections are disabled. Connect a real WebDAV server or Google Drive account instead.'
+    );
+  }
+
   const catalogItem = CLOUD_PROVIDER_CATALOG.find((c) => c.providerId === input.providerId);
   if (!catalogItem) {
     throw new Error(`Unknown provider: ${input.providerId}`);
@@ -264,36 +426,25 @@ export async function configureCloudAccount(input: {
   let status: CloudAccount['status'] = 'disconnected';
   let statusDetail = '';
 
-  if (input.providerId === 'cloud_sandbox') {
-    // Initialize real isolated remote volume with starter remote folders
-    const sandboxDir = path.join(DEV_CLOUD_ROOT, id);
-    await fsp.mkdir(path.join(sandboxDir, 'Shared'), { recursive: true });
-    await fsp.mkdir(path.join(sandboxDir, 'Backups'), { recursive: true });
-    await fsp.mkdir(path.join(sandboxDir, 'Work'), { recursive: true });
-    await fsp.writeFile(
-      path.join(sandboxDir, 'Work', 'Cloud_Handbook.md'),
-      '# Remote Cloud Sandbox\n\nThis file lives on the isolated remote sandbox volume.\nTry dragging it in Manual Order mode, syncing it with a local folder, or copying it to Internal Storage via Dual-Pane.\n',
-      'utf8'
-    );
-    status = 'connected';
-    statusDetail = 'Connected (Explicit Local Development Cloud Sandbox)';
-  } else if (input.providerId === 'cloud_webdav') {
+  if (input.providerId === 'cloud_webdav') {
     if (!input.endpointUrl || !/^https?:\/\//i.test(input.endpointUrl)) {
       throw new Error('A valid HTTP or HTTPS WebDAV endpoint URL is required.');
     }
-    validateOutboundUrl(input.endpointUrl);
-    // Attempt live PROPFIND probe
+    const allowLocalNetwork = Boolean(input.allowLocalNetwork);
+    await validateAndResolveOutboundUrl(input.endpointUrl, { allowLocalNetwork });
+
     const tempAccount: CloudAccount = {
       id,
       providerId: input.providerId,
-      providerName: catalogItem.name,
-      displayName: input.displayName || catalogItem.name,
+      providerName: catalogItem!.name,
+      displayName: input.displayName || catalogItem!.name,
       accountIdentity: input.accountIdentity || input.username || input.endpointUrl,
-      endpointUrl: input.endpointUrl,
+      endpointUrl: input.endpointUrl.trim(),
       status: 'disconnected',
       statusDetail: 'Probing server...',
       isDefaultUpload: false,
-      isEncryptedTransport: input.endpointUrl.toLowerCase().startsWith('https://'),
+      isEncryptedTransport: input.endpointUrl.trim().toLowerCase().startsWith('https://'),
+      allowLocalNetwork,
       createdAt: now,
     };
     saveCloudAccount(
@@ -304,34 +455,36 @@ export async function configureCloudAccount(input: {
     try {
       await listWebDavDirectory(tempAccount, '');
       status = 'connected';
-      statusDetail = `Verified WebDAV connection (${tempAccount.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'})`;
+      statusDetail = `Verified WebDAV connection (${
+        tempAccount.isEncryptedTransport ? 'HTTPS TLS' : 'HTTP Unencrypted'
+      }${allowLocalNetwork ? ', LAN opt-in' : ''})`;
     } catch (err) {
       status = 'error';
-      statusDetail = `Connection check failed: ${(err as Error).message}`;
+      statusDetail = `Connection check failed: ${redactSensitiveForLogs((err as Error).message)}`;
     }
     const updated: CloudAccount = { ...tempAccount, status, statusDetail };
     saveCloudAccount(db, updated);
     return updated;
   } else {
-    // Honest state for providers needing external OAuth client credentials or native network sockets
     status = 'not_configured';
     statusDetail =
-      catalogItem.authType === 'oauth_pkce'
-        ? `Saved configuration placeholder. Live ${catalogItem.name} OAuth 2.0 PKCE requires registered provider Client ID & redirect URI.`
-        : `Saved encrypted server credentials in vault. Native ${catalogItem.name} protocol client is not provisioned in this sandbox.`;
+      catalogItem!.authType === 'oauth_pkce'
+        ? `Saved configuration placeholder. Live ${catalogItem!.name} OAuth 2.0 PKCE requires registered provider Client ID & redirect URI.`
+        : `Saved encrypted server credentials in vault. Native ${catalogItem!.name} protocol client is not provisioned in this runtime.`;
   }
 
   const account: CloudAccount = {
     id,
     providerId: input.providerId,
-    providerName: catalogItem.name,
-    displayName: input.displayName.trim() || catalogItem.name,
+    providerName: catalogItem?.name ?? 'Dev Sandbox',
+    displayName: input.displayName.trim() || catalogItem?.name || 'Cloud Account',
     accountIdentity: input.accountIdentity.trim() || input.username || 'Not authorized',
     endpointUrl: input.endpointUrl?.trim() || null,
     status,
     statusDetail,
     isDefaultUpload: false,
-    isEncryptedTransport: catalogItem.encryptedByDefault,
+    isEncryptedTransport: catalogItem?.encryptedByDefault ?? true,
+    allowLocalNetwork: Boolean(input.allowLocalNetwork),
     hostKeyFingerprint: input.hostKeyFingerprint?.trim() || null,
     lastSyncedAt: null,
     createdAt: now,

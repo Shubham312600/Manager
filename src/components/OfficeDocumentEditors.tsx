@@ -1,5 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
+import {
+  exportSpreadsheetWorkbook,
+  parseSpreadsheetBytes,
+} from '../lib/spreadsheetWorkbook';
 import {
   AlertTriangle,
   ArrowDown,
@@ -868,61 +871,17 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
     setUndoStack([]);
     setRedoStack([]);
     loadFileAsUint8Array(item)
-      .then((bytes) => {
+      .then(async (bytes) => {
         if (cancelled) return;
-        if (bytes.byteLength === 0) {
-          const initial = { Sheet1: Array.from({ length: 12 }, () => Array(6).fill('')) };
-          setSheets(initial);
-          setOriginalSheetsJson(JSON.stringify(initial));
-          setSheetNames(['Sheet1']);
-          setActiveSheet('Sheet1');
-          return;
+        const parsedWorkbook = await parseSpreadsheetBytes(bytes, ext);
+        if (cancelled) return;
+        setSheets(parsedWorkbook.sheets);
+        setOriginalSheetsJson(JSON.stringify(parsedWorkbook.sheets));
+        setSheetNames(parsedWorkbook.sheetNames);
+        setActiveSheet(parsedWorkbook.sheetNames[0]);
+        if (parsedWorkbook.truncatedWarning) {
+          onNotify(parsedWorkbook.truncatedWarning, 'info');
         }
-        const wb =
-          ext === 'csv' || ext === 'tsv'
-            ? XLSX.read(new TextDecoder('utf-8', { fatal: false }).decode(bytes), {
-                type: 'string',
-                FS: ext === 'tsv' ? '\t' : ',',
-              })
-            : XLSX.read(bytes, { type: 'array' });
-
-        const names = wb.SheetNames.length > 0 ? wb.SheetNames : ['Sheet1'];
-        const parsed: Record<string, string[][]> = {};
-        for (const name of names) {
-          const ws = wb.Sheets[name];
-          const rows = ws
-            ? (XLSX.utils.sheet_to_json<unknown[]>(ws, {
-                header: 1,
-                defval: '',
-                raw: false,
-              }) as unknown[][])
-            : [];
-          // Preserve cell formulas when present on worksheet
-          const maxCols = Math.max(6, ...rows.map((r) => r.length));
-          const minRows = Math.max(12, rows.length);
-          const grid: string[][] = [];
-          for (let r = 0; r < minRows; r++) {
-            const srcRow = rows[r] || [];
-            const rowArr: string[] = [];
-            for (let c = 0; c < maxCols; c++) {
-              const addr = `${colIndexToLetter(c)}${r + 1}`;
-              const cellObj = ws?.[addr] as { f?: string } | undefined;
-              if (cellObj?.f) {
-                rowArr.push(`=${cellObj.f}`);
-              } else {
-                rowArr.push(
-                  srcRow[c] !== undefined && srcRow[c] !== null ? String(srcRow[c]) : ''
-                );
-              }
-            }
-            grid.push(rowArr);
-          }
-          parsed[name] = grid;
-        }
-        setSheets(parsed);
-        setOriginalSheetsJson(JSON.stringify(parsed));
-        setSheetNames(names);
-        setActiveSheet(names[0]);
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to parse spreadsheet.');
@@ -1109,7 +1068,7 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
     );
   }
 
-  const isLegacyXls = ext === 'xls';
+  const isLegacyXls = ext === 'xls' || ext === 'xlsb' || ext === 'ods';
   const targetExt = smartSaveFormat === 'csv' ? 'csv' : isLegacyXls ? 'xlsx' : ext;
   const allowReplace = smartSaveFormat !== 'csv' && !isLegacyXls;
 
@@ -1371,51 +1330,25 @@ export const SpreadsheetStudioEditor: React.FC<EditorCommonProps> = ({
               : 'CSV/TSV stores plain cell values; formulas are saved as their computed text.'
             : undefined
         }
-        preparePayload={() => {
-          const wb = XLSX.utils.book_new();
-          for (const name of sheetNames) {
-            const sheetGrid = sheets[name] || [['']];
-            const ws = XLSX.utils.aoa_to_sheet(
-              sheetGrid.map((row, rr) =>
-                row.map((cell, cc) =>
-                  targetExt === 'csv' || targetExt === 'tsv'
-                    ? evaluateSpreadsheetCell(sheetGrid, rr, cc)
-                    : cell
-                )
-              )
-            );
-            // Attach real Excel formula metadata for non-CSV workbooks
-            if (targetExt !== 'csv' && targetExt !== 'tsv') {
-              sheetGrid.forEach((row, rr) => {
-                row.forEach((cell, cc) => {
-                  if (cell.startsWith('=')) {
-                    const addr = `${colIndexToLetter(cc)}${rr + 1}`;
-                    const evaluated = evaluateSpreadsheetCell(sheetGrid, rr, cc);
-                    const num = Number(evaluated);
-                    ws[addr] = {
-                      t: Number.isFinite(num) ? 'n' : 's',
-                      f: cell.slice(1),
-                      v: Number.isFinite(num) ? num : evaluated,
-                    };
-                  }
-                });
-              });
-            }
-            XLSX.utils.book_append_sheet(wb, ws, name);
+        preparePayload={async () => {
+          const result = await exportSpreadsheetWorkbook({
+            sheets,
+            sheetNames,
+            activeSheet,
+            targetExt,
+            evaluateCell: evaluateSpreadsheetCell,
+          });
+          if (result.textContent !== undefined) {
+            return {
+              content: result.textContent,
+              outputExtension: result.outputExtension,
+              formatLabel: result.formatLabel,
+            };
           }
-
-          if (targetExt === 'csv' || targetExt === 'tsv') {
-            const ws = wb.Sheets[activeSheet] || wb.Sheets[sheetNames[0]];
-            const text = XLSX.utils.sheet_to_csv(ws, { FS: targetExt === 'tsv' ? '\t' : ',' });
-            return { content: text, outputExtension: targetExt, formatLabel: targetExt.toUpperCase() };
-          }
-          const bookType: XLSX.BookType =
-            targetExt === 'ods' ? 'ods' : targetExt === 'xlsb' ? 'xlsb' : 'xlsx';
-          const out = XLSX.write(wb, { type: 'array', bookType }) as ArrayBuffer;
           return {
-            base64: uint8ArrayToBase64(new Uint8Array(out)),
-            outputExtension: targetExt,
-            formatLabel: `${targetExt.toUpperCase()} Workbook`,
+            base64: uint8ArrayToBase64(result.bytes ?? new Uint8Array()),
+            outputExtension: result.outputExtension,
+            formatLabel: result.formatLabel,
           };
         }}
         onClose={() => setSmartSaveFormat(null)}

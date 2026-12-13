@@ -42,6 +42,19 @@ import {
   reorderItemIds,
 } from '../lib/manualOrdering';
 import { formatBytes, formatDateTime, isArchiveExtension } from '../lib/format';
+import {
+  hasNativeMediaStoreBridge,
+  isNativeAndroid,
+  onNativeMediaPermissionsUpdated,
+  queryNativeMediaStoreCategory,
+  requestNativeMediaPermissions,
+  type MediaPermissionState,
+  type MediaStoreCategory,
+} from '../lib/capacitorNative';
+import {
+  mergeDeduplicatedMediaItems,
+  toMediaStoreCategory,
+} from '../lib/androidNativeHelpers';
 import type {
   AutoSortField,
   CustomGroup,
@@ -134,6 +147,15 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
   const [categoryFilter, setCategoryFilter] = useState(initialCategoryFilter);
   const [typeQuickFilter, setTypeQuickFilter] = useState<'all' | 'folders' | 'files'>('all');
   const [searchResults, setSearchResults] = useState<StorageItem[] | null>(null);
+  const [mediaStoreMeta, setMediaStoreMeta] = useState<{
+    category: MediaStoreCategory;
+    permissionState: MediaPermissionState;
+    totalCount: number;
+    offset: number;
+    hasMore: boolean;
+    error?: string;
+  } | null>(null);
+  const [mediaPermissionTick, setMediaPermissionTick] = useState(0);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
   // Drag & Drop state
@@ -210,15 +232,45 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
     onPathChange?.(currentPath);
   }, [currentPath, onPathChange]);
 
-  // Search effect
+  // Listen for Android runtime MediaStore permission updates
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    return onNativeMediaPermissionsUpdated(() => {
+      setMediaPermissionTick((t) => t + 1);
+    });
+  }, []);
+
+  // Search & Android MediaStore category indexing effect
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q && !categoryFilter) {
       setSearchResults(null);
+      setMediaStoreMeta(null);
       return;
     }
     let cancelled = false;
     const timer = setTimeout(async () => {
+      const nativeMediaCat =
+        providerId === 'local_internal' && isNativeAndroid() && hasNativeMediaStoreBridge()
+          ? toMediaStoreCategory(categoryFilter)
+          : null;
+
+      if (nativeMediaCat) {
+        const res = queryNativeMediaStoreCategory(nativeMediaCat, 60, 0, q);
+        if (cancelled) return;
+        setMediaStoreMeta({
+          category: nativeMediaCat,
+          permissionState: res.permissionState,
+          totalCount: res.totalCount,
+          offset: res.items.length,
+          hasMore: res.hasMore,
+          error: res.ok ? undefined : res.error,
+        });
+        setSearchResults(mergeDeduplicatedMediaItems([], res.items));
+        return;
+      }
+
+      setMediaStoreMeta(null);
       try {
         const res = await api.search({
           providerId,
@@ -237,7 +289,42 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchQuery, categoryFilter, providerId, accountId, currentPath, showHidden, onNotify]);
+  }, [
+    searchQuery,
+    categoryFilter,
+    providerId,
+    accountId,
+    currentPath,
+    showHidden,
+    onNotify,
+    mediaPermissionTick,
+  ]);
+
+  const handleLoadMoreMediaStore = useCallback(() => {
+    if (!mediaStoreMeta || !mediaStoreMeta.hasMore) return;
+    const next = queryNativeMediaStoreCategory(
+      mediaStoreMeta.category,
+      60,
+      mediaStoreMeta.offset,
+      searchQuery.trim()
+    );
+    if (!next.ok) {
+      onNotify(next.error || 'Unable to load additional MediaStore items.', 'error');
+      return;
+    }
+    setSearchResults((prev) => mergeDeduplicatedMediaItems(prev || [], next.items));
+    setMediaStoreMeta((prev) =>
+      prev
+        ? {
+            ...prev,
+            permissionState: next.permissionState,
+            totalCount: next.totalCount,
+            offset: prev.offset + next.items.length,
+            hasMore: next.hasMore,
+          }
+        : null
+    );
+  }, [mediaStoreMeta, searchQuery, onNotify]);
 
   // Compute displayed items strictly according to ordering mode
   const displayedItems = useMemo(() => {
@@ -1447,6 +1534,30 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
         </div>
       )}
 
+      {/* Native Android MediaStore Permission Status Banner */}
+      {mediaStoreMeta && mediaStoreMeta.permissionState !== 'granted' && (
+        <div className="px-4 py-2.5 bg-amber-50 dark:bg-amber-950/35 border-b border-amber-200 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-amber-900 dark:text-amber-200">
+            {mediaStoreMeta.permissionState === 'denied'
+              ? mediaStoreMeta.error ||
+                `Android MediaStore permission for ${mediaStoreMeta.category} is denied.`
+              : `Scoped Android MediaStore access is partial for ${mediaStoreMeta.category} (showing permitted items only).`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const launched = requestNativeMediaPermissions(mediaStoreMeta.category);
+              if (!launched) {
+                onNotify('Unable to open Android media permission dialog.', 'error');
+              }
+            }}
+            className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer"
+          >
+            {mediaStoreMeta.permissionState === 'denied' ? 'Grant Permission' : 'Manage Access'}
+          </button>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-3" data-testid={`${paneId}-file-list`}>
         {loading ? (
@@ -1547,6 +1658,17 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
         ) : (
           <div className="space-y-0.5">
             {displayedItems.map((item, idx) => renderItemRow(item, idx, displayedItems.length))}
+          </div>
+        )}
+        {mediaStoreMeta && mediaStoreMeta.hasMore && (
+          <div className="pt-3 pb-2 flex justify-center">
+            <button
+              type="button"
+              onClick={handleLoadMoreMediaStore}
+              className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              Load more from MediaStore ({displayedItems.length} of {mediaStoreMeta.totalCount})
+            </button>
           </div>
         )}
       </div>

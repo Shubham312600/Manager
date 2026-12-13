@@ -27,12 +27,35 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useFirebase } from './context/FirebaseContext';
-import { api, type OverviewResponse } from './lib/api';
-import { onNativeResume, registerAndroidBackButton, syncNativeStatusBar } from './lib/capacitorNative';
-import { openItemWithExternalApp, resolveFileMediaSource } from './lib/fileMediaLoader';
 import {
+  api,
+  getBackendConnectionState,
+  subscribeBackendConnection,
+  type BackendConnectionState,
+  type OverviewResponse,
+} from './lib/api';
+import {
+  getNativeSafTrees,
+  isNativeAndroid,
+  isNativeAppAvailable,
+  onNativeResume,
+  onNativeSafTreeGranted,
+  registerAndroidBackButton,
+  releaseNativeSafTree,
+  requestNativeSafTree,
+  syncNativeStatusBar,
+  type NativeSafTree,
+} from './lib/capacitorNative';
+import {
+  openItemWithExternalApp,
+  openItemWithSpecificNativeApp,
+  resolveFileMediaSource,
+} from './lib/fileMediaLoader';
+import {
+  AVAILABLE_HANDLERS,
   buildFileTypeKey,
   normalizeExtension,
+  parseNativeAndroidHandlerId,
   resolveEffectiveMimeType,
   resolveOpenAction,
 } from './lib/appAssociationEngine';
@@ -73,6 +96,10 @@ import { SlideDrawer } from './components/SlideDrawer';
 import { DualPaneMTView } from './components/DualPaneMTView';
 import { EmailAuthModal } from './components/EmailAuthModal';
 import { AppBuilderView } from './components/AppBuilderView';
+import {
+  BackendConnectionCard,
+  BackendDisconnectedBanner,
+} from './components/BackendConnectionError';
 
 const DEFAULT_PREFS: UserPreferences = {
   theme: 'dark',
@@ -109,6 +136,10 @@ export const App: React.FC = () => {
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
+  const [backendConnection, setBackendConnection] = useState<BackendConnectionState>(() =>
+    getBackendConnectionState()
+  );
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFS);
   const [associations, setAssociations] = useState<AppAssociationRecord[]>([]);
 
@@ -150,6 +181,7 @@ export const App: React.FC = () => {
     left: '',
     right: '',
   });
+  const [safTrees, setSafTrees] = useState<NativeSafTree[]>(() => getNativeSafTrees());
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const viewerCloseGuardRef = useRef<(() => boolean) | null>(null);
@@ -202,16 +234,44 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    return subscribeBackendConnection(setBackendConnection);
+  }, []);
+
+  const handleRetryBackendConnection = useCallback(async () => {
+    setRetryingConnection(true);
+    try {
+      await api.checkHealth();
+      await refreshOverview();
+      setBrowserRefreshTick((t) => t + 1);
+      notify('Connected to local backend server', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to reach backend server', 'error');
+    } finally {
+      setRetryingConnection(false);
+    }
+  }, [notify, refreshOverview]);
+
+  useEffect(() => {
     refreshOverview();
   }, [refreshOverview]);
 
   // Refresh real Android storage stats & files when returning from system settings (e.g. All Files Access)
   useEffect(() => {
-    return onNativeResume(() => {
+    const offResume = onNativeResume(() => {
+      setSafTrees(getNativeSafTrees());
       void refreshOverview();
       setBrowserRefreshTick((t) => t + 1);
     });
-  }, [refreshOverview]);
+    const offSaf = onNativeSafTreeGranted(() => {
+      setSafTrees(getNativeSafTrees());
+      notify('Folder access granted via Android Storage Access Framework', 'success');
+      void refreshOverview();
+    });
+    return () => {
+      offResume();
+      offSaf();
+    };
+  }, [notify, refreshOverview]);
 
   // Apply light/dark class on <html> and sync native Android StatusBar
   useEffect(() => {
@@ -293,6 +353,25 @@ export const App: React.FC = () => {
 
   const launchHandlerForItem = useCallback(
     (item: StorageItem, handler: HandlerApp) => {
+      const nativeSpec = parseNativeAndroidHandlerId(handler.id);
+      if (nativeSpec || handler.category === 'android_app') {
+        const pkg = handler.packageName || nativeSpec?.packageName || '';
+        const act = handler.activityName || nativeSpec?.activityName || '';
+        void openItemWithSpecificNativeApp(item, pkg, act, false).then((res) => {
+          if (res.ok) {
+            notify(res.message, 'info');
+          } else if (res.errorCode === 'APP_UNAVAILABLE') {
+            setOpenWithTarget({
+              item,
+              staleReason: `Saved Android app "${handler.label || pkg}" is no longer installed or enabled. Choose another handler.`,
+            });
+          } else {
+            notify(res.message, 'error');
+          }
+        });
+        return;
+      }
+
       switch (handler.id) {
         case 'builtin_text_editor':
           setActiveViewer({ item, kind: 'editor' });
@@ -357,10 +436,33 @@ export const App: React.FC = () => {
 
   const handleOpenFile = useCallback(
     (item: StorageItem) => {
+      const normExt = normalizeExtension(item.extension || item.name);
+      const effectiveMime = resolveEffectiveMimeType(normExt, item.mimeType);
+      const dynamicHandlers: HandlerApp[] = [...AVAILABLE_HANDLERS];
+
+      for (const assoc of associations) {
+        const parsed = parseNativeAndroidHandlerId(assoc.handlerId);
+        if (parsed && isNativeAndroid() && isNativeAppAvailable(parsed.packageName, parsed.activityName)) {
+          dynamicHandlers.push({
+            id: assoc.handlerId!,
+            label: assoc.handlerLabel || parsed.packageName,
+            description: `Installed Android app (${parsed.packageName})`,
+            category: 'android_app',
+            supportedExtensions: [assoc.extension || '*'],
+            supportedMimePrefixes: [assoc.mimeType || '*'],
+            isBuiltIn: false,
+            isAvailable: true,
+            packageName: parsed.packageName,
+            activityName: parsed.activityName,
+          });
+        }
+      }
+
       const resolution = resolveOpenAction(
         item.extension || item.name,
-        item.mimeType,
-        associations
+        effectiveMime,
+        associations,
+        dynamicHandlers
       );
 
       if (
@@ -770,6 +872,15 @@ export const App: React.FC = () => {
         </header>
         )}
 
+        {/* Clear connection banner if backend becomes unreachable mid-session */}
+        {backendConnection.status === 'unreachable' && overview && (
+          <BackendDisconnectedBanner
+            connection={backendConnection}
+            retrying={retryingConnection}
+            onRetry={handleRetryBackendConnection}
+          />
+        )}
+
         {/* Active Screen Viewport */}
         <main
           className={`flex-1 min-w-0 ${
@@ -779,18 +890,25 @@ export const App: React.FC = () => {
               : 'pb-22 lg:pb-6'
           }`}
         >
-          {section === 'home' && (
-            <HomeView
-              overview={overview}
-              loading={overviewLoading}
-              onRefresh={refreshOverview}
-              onNavigate={navigateTo}
-              onOpenCloudAccount={(pid, aid) => openCloudAccountBrowser(pid, aid)}
-              onOpenItem={handleOpenFile}
-              onOpenWithItem={(item) => setOpenWithTarget({ item })}
-              onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
-            />
-          )}
+          {section === 'home' &&
+            (backendConnection.status === 'unreachable' && !overview && !overviewLoading ? (
+              <BackendConnectionCard
+                connection={backendConnection}
+                retrying={retryingConnection}
+                onRetry={handleRetryBackendConnection}
+              />
+            ) : (
+              <HomeView
+                overview={overview}
+                loading={overviewLoading}
+                onRefresh={handleRetryBackendConnection}
+                onNavigate={navigateTo}
+                onOpenCloudAccount={(pid, aid) => openCloudAccountBrowser(pid, aid)}
+                onOpenItem={handleOpenFile}
+                onOpenWithItem={(item) => setOpenWithTarget({ item })}
+                onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+              />
+            ))}
 
           {((section === 'internal' && browserTarget.providerId === 'local_internal') ||
             section === 'dual_pane') && (
@@ -844,27 +962,103 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {section === 'sdcard' && (
-            <UnavailableRemovableStorageView
-              title="SD Card"
-              reason={
-                sdcardLoc?.availabilityReason ||
-                'No removable SD card is mounted in this runtime.'
-              }
-              onBrowseInternal={() => navigateTo('internal', '')}
-            />
-          )}
+          {section === 'sdcard' &&
+            (sdcardLoc?.available ? (
+              <div className="p-4 lg:p-6 h-[calc(100vh-4rem)] lg:h-screen max-w-[1440px] mx-auto">
+                <FileBrowserPane
+                  paneId="sdcard"
+                  providerId="local_sdcard"
+                  accountId={null}
+                  locationLabel="SD Card"
+                  initialPath=""
+                  clipboard={clipboard}
+                  onSetClipboard={setClipboard}
+                  onOpenFile={handleOpenFile}
+                  onOpenWithFile={(item) => setOpenWithTarget({ item })}
+                  onInspectArchive={(item) => setActiveArchiveItem(item)}
+                  onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
+                    setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
+                  }
+                  onOpenProperties={(item) => setPropertiesItem(item)}
+                  onCompareFiles={handleCompareFiles}
+                  onNotify={notify}
+                  refreshSignal={browserRefreshTick}
+                />
+              </div>
+            ) : (
+              <UnavailableRemovableStorageView
+                title="SD Card"
+                reason={
+                  sdcardLoc?.availabilityReason ||
+                  'No removable SD card is mounted in this runtime.'
+                }
+                onBrowseInternal={() => navigateTo('internal', '')}
+                onRequestSafAccess={
+                  isNativeAndroid()
+                    ? () => {
+                        if (!requestNativeSafTree()) {
+                          notify('Unable to launch Android folder picker.', 'error');
+                        }
+                      }
+                    : undefined
+                }
+                safTrees={safTrees}
+                onReleaseSafTree={(uri) => {
+                  releaseNativeSafTree(uri);
+                  setSafTrees(getNativeSafTrees());
+                  notify('Revoked SAF folder permission', 'info');
+                }}
+              />
+            ))}
 
-          {section === 'usb' && (
-            <UnavailableRemovableStorageView
-              title="USB OTG"
-              reason={
-                usbLoc?.availabilityReason ||
-                'No USB OTG mass-storage drive is connected to this runtime.'
-              }
-              onBrowseInternal={() => navigateTo('internal', '')}
-            />
-          )}
+          {section === 'usb' &&
+            (usbLoc?.available ? (
+              <div className="p-4 lg:p-6 h-[calc(100vh-4rem)] lg:h-screen max-w-[1440px] mx-auto">
+                <FileBrowserPane
+                  paneId="usb"
+                  providerId="local_usb"
+                  accountId={null}
+                  locationLabel="USB OTG"
+                  initialPath=""
+                  clipboard={clipboard}
+                  onSetClipboard={setClipboard}
+                  onOpenFile={handleOpenFile}
+                  onOpenWithFile={(item) => setOpenWithTarget({ item })}
+                  onInspectArchive={(item) => setActiveArchiveItem(item)}
+                  onOpenCompressModal={(pid, aid, destDir, sourcePaths) =>
+                    setCompressPayload({ providerId: pid, accountId: aid, destDir, sourcePaths })
+                  }
+                  onOpenProperties={(item) => setPropertiesItem(item)}
+                  onCompareFiles={handleCompareFiles}
+                  onNotify={notify}
+                  refreshSignal={browserRefreshTick}
+                />
+              </div>
+            ) : (
+              <UnavailableRemovableStorageView
+                title="USB OTG"
+                reason={
+                  usbLoc?.availabilityReason ||
+                  'No USB OTG mass-storage drive is connected to this runtime.'
+                }
+                onBrowseInternal={() => navigateTo('internal', '')}
+                onRequestSafAccess={
+                  isNativeAndroid()
+                    ? () => {
+                        if (!requestNativeSafTree()) {
+                          notify('Unable to launch Android folder picker.', 'error');
+                        }
+                      }
+                    : undefined
+                }
+                safTrees={safTrees}
+                onReleaseSafTree={(uri) => {
+                  releaseNativeSafTree(uri);
+                  setSafTrees(getNativeSafTrees());
+                  notify('Revoked SAF folder permission', 'info');
+                }}
+              />
+            ))}
 
           {section === 'google_drive' && (
             <GoogleDriveView
@@ -892,6 +1086,11 @@ export const App: React.FC = () => {
               files={overview?.recentFiles || []}
               onOpenFile={handleOpenFile}
               onOpenWith={(item) => setOpenWithTarget({ item })}
+              onClearRecent={async () => {
+                await api.clearRecentHistory();
+                await refreshOverview();
+                notify('Cleared recent files history', 'info');
+              }}
             />
           )}
 
