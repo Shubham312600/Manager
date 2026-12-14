@@ -21,7 +21,6 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
@@ -124,7 +123,7 @@ public final class LanShareServer {
     private final AtomicLong uploadedBytesTotal = new AtomicLong(0L);
     private final AtomicInteger activeConnections = new AtomicInteger(0);
     private final AtomicInteger activeUploads = new AtomicInteger(0);
-    private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
+    private final Set<Socket> activeSockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
     private final ConcurrentHashMap<String, AuthFailWindow> failedAuthByIp = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PeerRecord> connectedPeers = new ConcurrentHashMap<>();
 
@@ -416,7 +415,7 @@ public final class LanShareServer {
 
             JSONArray peersArr = new JSONArray();
             List<PeerRecord> peerList = new ArrayList<>(connectedPeers.values());
-            peerList.sort((a, b) -> Long.compare(b.lastSeenAt, a.lastSeenAt));
+            Collections.sort(peerList, (a, b) -> Long.compare(b.lastSeenAt, a.lastSeenAt));
             for (PeerRecord peer : peerList) {
                 JSONObject pObj = new JSONObject();
                 pObj.put("ip", peer.ip);
@@ -524,20 +523,6 @@ public final class LanShareServer {
             boolean uploadAllowed = isUploadAllowedForMode(mode);
             boolean downloadAllowed = isDownloadAllowedForMode(mode);
 
-            if (!"GET".equals(method) && !"HEAD".equals(method) && !(uploadAllowed && "POST".equals(method))) {
-                String allowHeader = uploadAllowed ? "GET, HEAD, POST" : "GET, HEAD";
-                writeTextResponse(
-                    out,
-                    405,
-                    "Method Not Allowed",
-                    uploadAllowed
-                        ? "Only GET, HEAD, and POST requests are permitted."
-                        : "LAN Share is currently in send-only (read-only) mode. Uploads are disabled.",
-                    Collections.singletonMap("Allow", allowHeader)
-                );
-                return;
-            }
-
             // 2. Read bounded headers and reject oversized/ambiguous requests
             Map<String, String> headers = new HashMap<>();
             int headerCount = 0;
@@ -578,6 +563,36 @@ public final class LanShareServer {
 
             if (sawTransferEncoding && sawContentLength) {
                 writeTextResponse(out, 400, "Bad Request", "Ambiguous request headers rejected.");
+                return;
+            }
+
+            if (!"GET".equals(method) && !"HEAD".equals(method) && !(uploadAllowed && "POST".equals(method))) {
+                // Drain small unread request bodies before closing so HTTP clients receive 405 cleanly without TCP RST
+                String rawLen = headers.get("content-length");
+                if (rawLen != null && !rawLen.isEmpty()) {
+                    try {
+                        long bodyLen = Long.parseLong(rawLen.trim());
+                        if (bodyLen > 0 && bodyLen <= 65536) {
+                            byte[] drainBuf = new byte[4096];
+                            long left = bodyLen;
+                            while (left > 0) {
+                                int n = in.read(drainBuf, 0, (int) Math.min(drainBuf.length, left));
+                                if (n == -1) break;
+                                left -= n;
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                String allowHeader = uploadAllowed ? "GET, HEAD, POST" : "GET, HEAD";
+                writeTextResponse(
+                    out,
+                    405,
+                    "Method Not Allowed",
+                    uploadAllowed
+                        ? "Only GET, HEAD, and POST requests are permitted."
+                        : "LAN Share is currently in send-only (read-only) mode. Uploads are disabled.",
+                    Collections.singletonMap("Allow", allowHeader)
+                );
                 return;
             }
 
@@ -1075,10 +1090,11 @@ public final class LanShareServer {
             }
         }
 
-        safeChildren.sort(
-            Comparator.comparing((File f) -> !f.isDirectory())
-                .thenComparing(f -> f.getName().toLowerCase(Locale.US))
-        );
+        Collections.sort(safeChildren, (a, b) -> {
+            int dirCmp = Boolean.compare(!a.isDirectory(), !b.isDirectory());
+            if (dirCmp != 0) return dirCmp;
+            return a.getName().toLowerCase(Locale.US).compareTo(b.getName().toLowerCase(Locale.US));
+        });
 
         int totalItems = safeChildren.size();
         int totalPages = Math.max(1, (totalItems + PAGE_SIZE - 1) / PAGE_SIZE);
@@ -1199,7 +1215,7 @@ public final class LanShareServer {
             }
         } catch (Exception ignored) {}
 
-        candidates.sort(Comparator.comparingInt((LanInterfaceInfo info) -> info.priority));
+        Collections.sort(candidates, (a, b) -> Integer.compare(a.priority, b.priority));
         return candidates;
     }
 
@@ -1275,12 +1291,14 @@ public final class LanShareServer {
         if (failedAuthByIp.size() > 256) {
             failedAuthByIp.clear();
         }
-        AuthFailWindow window = failedAuthByIp.computeIfAbsent(clientIp, k -> {
-            AuthFailWindow w = new AuthFailWindow();
-            w.windowStartMs = now;
-            w.failures = 0;
-            return w;
-        });
+        AuthFailWindow window = failedAuthByIp.get(clientIp);
+        if (window == null) {
+            AuthFailWindow created = new AuthFailWindow();
+            created.windowStartMs = now;
+            created.failures = 0;
+            AuthFailWindow existing = failedAuthByIp.putIfAbsent(clientIp, created);
+            window = existing != null ? existing : created;
+        }
         synchronized (window) {
             if (now - window.windowStartMs > AUTH_WINDOW_MS) {
                 window.windowStartMs = now;
@@ -1412,7 +1430,12 @@ public final class LanShareServer {
             }
             safe.add(p);
         }
-        return String.join("/", safe);
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < safe.size(); i++) {
+            if (i > 0) joined.append('/');
+            joined.append(safe.get(i));
+        }
+        return joined.toString();
     }
 
     private static Map<String, String> parseQueryParams(String query) {

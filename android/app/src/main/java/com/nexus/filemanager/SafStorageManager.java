@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -52,7 +53,7 @@ public final class SafStorageManager {
     public static final int DEFAULT_PAGE_LIMIT = 100;
 
     private final Context appContext;
-    private final Set<String> cancelledTransfers = ConcurrentHashMap.newKeySet();
+    private final Set<String> cancelledTransfers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     public SafStorageManager(Context context) {
         this.appContext = context.getApplicationContext();

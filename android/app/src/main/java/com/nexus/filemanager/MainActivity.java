@@ -2,7 +2,6 @@ package com.nexus.filemanager;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -1961,43 +1960,6 @@ public class MainActivity extends BridgeActivity {
                 return wrapper.toString();
             } catch (Exception e) {
                 return errorJson("LAN_STATUS_FAILED", "Unable to query LAN Share status.");
-            }
-        }
-
-        @JavascriptInterface
-        public String getVaultDeviceSecurityStatus() {
-            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
-            try {
-                KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                boolean deviceSecure = km != null && km.isDeviceSecure();
-                PackageManager pm = getPackageManager();
-                boolean biometricHardware = pm != null && (
-                    pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
-                        || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                            && (pm.hasSystemFeature(PackageManager.FEATURE_FACE)
-                                || pm.hasSystemFeature(PackageManager.FEATURE_IRIS)))
-                );
-                boolean keystoreAvailable = false;
-                try {
-                    java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
-                    ks.load(null);
-                    keystoreAvailable = true;
-                } catch (Exception ignored) {}
-
-                JSONObject out = new JSONObject();
-                out.put("ok", true);
-                out.put("deviceScreenLockEnabled", deviceSecure);
-                out.put("biometricHardwarePresent", biometricHardware);
-                out.put("androidKeystoreAvailable", keystoreAvailable);
-                out.put(
-                    "summary",
-                    keystoreAvailable && deviceSecure
-                        ? "AndroidKeyStore and device lock screen are active. Vault files remain independently encrypted with AES-256-GCM + passphrase (zero bypasses)."
-                        : "Vault files are encrypted with AES-256-GCM + per-file passphrase. Enable Android screen lock for hardware-backed device credential protection."
-                );
-                return out.toString();
-            } catch (Exception e) {
-                return errorJson("VAULT_STATUS_FAILED", "Unable to inspect Android device security status.");
             }
         }
     }

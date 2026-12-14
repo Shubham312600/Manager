@@ -473,4 +473,190 @@ test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keys
   assert.match(appBuilderCode, /Build &amp; Run/);
 });
 
+test('Android Java sources have zero duplicate methods, balanced syntax, API 23 compatibility, and explicit Gradle dependencies', () => {
+  const buildGradle = readFile('android/app/build.gradle');
+  assert.match(buildGradle, /com\.google\.guava:listenablefuture:1\.0/);
+  assert.match(buildGradle, /androidx\.work:work-runtime/);
+  assert.match(buildGradle, /androidx\.work:work-testing/);
+  assert.match(buildGradle, /androidx\.annotation:annotation/);
+
+  const walkJava = (relDir: string): string[] => {
+    const abs = path.join(ROOT, relDir);
+    if (!fs.existsSync(abs)) return [];
+    const results: string[] = [];
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      const childRel = path.join(relDir, entry.name);
+      if (entry.isDirectory()) {
+        results.push(...walkJava(childRel));
+      } else if (entry.name.endsWith('.java')) {
+        results.push(childRel);
+      }
+    }
+    return results;
+  };
+
+  const mainJavaFiles = walkJava('android/app/src/main/java');
+  const testJavaFiles = walkJava('android/app/src/test/java');
+  assert.ok(mainJavaFiles.length >= 10, 'Expected all native Android Java source files');
+  assert.ok(testJavaFiles.length >= 5, 'Expected all Android JVM unit test files');
+
+  const stripJavaCommentsAndStrings = (src: string): string => {
+    let out = '';
+    let inBlock = false;
+    let inStr = false;
+    let inChar = false;
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      const n = src[i + 1];
+      if (inBlock) {
+        if (c === '*' && n === '/') {
+          inBlock = false;
+          i++;
+          out += '  ';
+        } else {
+          out += c === '\n' ? '\n' : ' ';
+        }
+      } else if (inStr) {
+        if (c === '\\' && n !== undefined) {
+          i++;
+          out += '  ';
+        } else if (c === '"') {
+          inStr = false;
+          out += ' ';
+        } else {
+          out += ' ';
+        }
+      } else if (inChar) {
+        if (c === '\\' && n !== undefined) {
+          i++;
+          out += '  ';
+        } else if (c === "'") {
+          inChar = false;
+          out += ' ';
+        } else {
+          out += ' ';
+        }
+      } else {
+        if (c === '/' && n === '*') {
+          inBlock = true;
+          i++;
+          out += '  ';
+        } else if (c === '/' && n === '/') {
+          while (i < src.length && src[i] !== '\n') {
+            i++;
+            out += ' ';
+          }
+          out += '\n';
+        } else if (c === '"') {
+          inStr = true;
+          out += ' ';
+        } else if (c === "'") {
+          inChar = true;
+          out += ' ';
+        } else {
+          out += c;
+        }
+      }
+    }
+    return out;
+  };
+
+  for (const relFile of [...mainJavaFiles, ...testJavaFiles]) {
+    const src = readFile(relFile);
+    const stripped = stripJavaCommentsAndStrings(src);
+
+    let braces = 0;
+    let parens = 0;
+    let brackets = 0;
+    for (const ch of stripped) {
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    assert.equal(braces, 0, `Unbalanced braces in ${relFile}`);
+    assert.equal(parens, 0, `Unbalanced parentheses in ${relFile}`);
+    assert.equal(brackets, 0, `Unbalanced brackets in ${relFile}`);
+
+    // No duplicate imports
+    const seenImports = new Set<string>();
+    for (const line of src.split('\n')) {
+      const m = line.match(/^\s*import\s+(static\s+)?([^;]+);/);
+      if (m) {
+        const key = `${m[1] || ''}${m[2].trim()}`;
+        assert.ok(!seenImports.has(key), `Duplicate import ${key} in ${relFile}`);
+        seenImports.add(key);
+      }
+    }
+
+    // No duplicate method declarations within any class scope
+    const strippedLines = stripped.split('\n');
+    let depth = 0;
+    const scopeStack: Array<{ name: string; depth: number; methods: Map<string, number> }> = [
+      { name: 'top', depth: 0, methods: new Map() },
+    ];
+    for (let i = 0; i < strippedLines.length; i++) {
+      const line = strippedLines[i];
+      const clsMatch = line.match(/\b(?:class|interface|enum)\s+(\w+)/);
+      if (clsMatch && line.includes('{')) {
+        scopeStack.push({ name: clsMatch[1], depth: depth + 1, methods: new Map() });
+      }
+      const methodMatch = line.match(
+        /^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|native)\s+)+(?:<[^>]+>\s+)?([A-Za-z0-9_<>\[\].]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)/
+      );
+      if (
+        methodMatch &&
+        !['if', 'for', 'while', 'switch', 'catch', 'return', 'new'].includes(methodMatch[2])
+      ) {
+        const name = methodMatch[2];
+        const paramsRaw = methodMatch[3].trim();
+        const paramTypes = paramsRaw
+          ? paramsRaw
+              .split(',')
+              .map((p) => p.trim().split(/\s+/).slice(0, -1).join(' '))
+              .join(',')
+          : '';
+        const sig = `${name}(${paramTypes})`;
+        const scope = scopeStack[scopeStack.length - 1];
+        assert.ok(
+          !scope.methods.has(sig),
+          `Duplicate method ${sig} in ${relFile} (${scope.name}) at lines ${scope.methods.get(sig)} and ${i + 1}`
+        );
+        scope.methods.set(sig, i + 1);
+      }
+      for (const ch of line) {
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          if (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].depth === depth) {
+            scopeStack.pop();
+          }
+          depth--;
+        }
+      }
+    }
+  }
+
+  // Enforce minSdkVersion=23 safety for main Android Java sources
+  const disallowedApi24Plus: Array<{ label: string; pattern: RegExp }> = [
+    { label: 'ConcurrentHashMap.newKeySet()', pattern: /ConcurrentHashMap\.newKeySet\s*\(/ },
+    { label: 'Comparator.comparing*()', pattern: /Comparator\.comparing\w*\s*\(/ },
+    { label: 'computeIfAbsent()', pattern: /\.computeIfAbsent\s*\(/ },
+    { label: 'String.join()', pattern: /String\.join\s*\(/ },
+    { label: 'HttpURLConnection.getContentLengthLong()', pattern: /\.getContentLengthLong\s*\(/ },
+  ];
+  for (const relFile of mainJavaFiles) {
+    const stripped = stripJavaCommentsAndStrings(readFile(relFile));
+    for (const check of disallowedApi24Plus) {
+      assert.doesNotMatch(
+        stripped,
+        check.pattern,
+        `API 24+/26+ method ${check.label} found in ${relFile} (minSdkVersion is 23)`
+      );
+    }
+  }
+});
+
+
 

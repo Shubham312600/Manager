@@ -984,7 +984,7 @@ public class BackgroundSyncWorker extends Worker {
             int status = conn.getResponseCode();
             InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
             byte[] body = stream != null ? readBoundedBytes(stream, MAX_XML_RESPONSE_BYTES) : new byte[0];
-            return new HttpResponsePayload(status, body, conn.getHeaderField("ETag"), conn.getContentLengthLong());
+            return new HttpResponsePayload(status, body, conn.getHeaderField("ETag"), getContentLengthLongCompat(conn));
         } finally {
             conn.disconnect();
         }
@@ -1053,7 +1053,7 @@ public class BackgroundSyncWorker extends Worker {
             conn = openHardenedConnection(targetUrl, "HEAD", authHeader);
             int status = conn.getResponseCode();
             if (status >= 200 && status < 300) {
-                long remoteLen = conn.getContentLengthLong();
+                long remoteLen = getContentLengthLongCompat(conn);
                 if (remoteLen >= 0 && remoteLen != expectedBytes) {
                     return null;
                 }
@@ -1087,7 +1087,7 @@ public class BackgroundSyncWorker extends Worker {
                 return new DownloadResult(false, false, 0L, "", "", "WebDAV download failed with HTTP " + status + ".");
             }
 
-            long contentLength = conn.getContentLengthLong();
+            long contentLength = getContentLengthLongCompat(conn);
             if (contentLength > MAX_SYNC_FILE_BYTES) {
                 return new DownloadResult(false, false, 0L, "", "", "Remote file exceeds 128 MB background sync cap.");
             }
@@ -1681,6 +1681,16 @@ public class BackgroundSyncWorker extends Worker {
         if (normalizedPath == null || "/".equals(normalizedPath)) return "";
         int slash = normalizedPath.lastIndexOf('/');
         return slash >= 0 ? normalizedPath.substring(slash + 1) : normalizedPath;
+    }
+
+    private static long getContentLengthLongCompat(HttpURLConnection conn) {
+        if (conn == null) return -1L;
+        String raw = conn.getHeaderField("Content-Length");
+        if (raw != null && !raw.trim().isEmpty()) {
+            long parsed = parseLongSafe(raw, -1L);
+            if (parsed >= 0L) return parsed;
+        }
+        return conn.getContentLength();
     }
 
     private static long parseLongSafe(String val, long fallback) {
