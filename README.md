@@ -71,9 +71,9 @@ ZManager strictly separates CI verification from signed production releases:
    - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, and `./gradlew testDebugUnitTest assembleDebug`.
    - Uploads a clearly labeled debug APK workflow artifact only — **never** publishes a GitHub Release.
 2. **Release Signed Android APK (`.github/workflows/android-apk-release.yml`)**:
-   - Triggered automatically on pushes to `main`/`master`, semantic version tags (`v*`, e.g., `v2.4.1`), and manual `workflow_dispatch`.
+   - Triggered automatically on pushes to `main`/`master`, semantic version tags (`v*`, e.g., `v2.5.0`), and manual `workflow_dispatch`.
    - Verifies canonical version consistency across the tag/version, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
-   - When all 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, builds and verifies a signed Release APK (`zmanager-2.4.1-release.apk`) with `apksigner verify --verbose --print-certs`. When those secrets are not yet configured, publishes a clearly labeled installable Debug APK (`zmanager-2.4.1-debug.apk`) + `SHA256SUMS.txt` with an explicit Signing Note to GitHub Releases.
+   - When all 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, builds and verifies a signed Release APK (`zmanager-2.5.0-release.apk`) with `apksigner verify --verbose --print-certs`. When those secrets are not yet configured, publishes a clearly labeled installable Debug APK (`zmanager-2.5.0-debug.apk`) + `SHA256SUMS.txt` with an explicit Signing Note to GitHub Releases.
 
 ### Required Manual GitHub Repository Settings (Branch Protection for `main`)
 Because repository settings live outside Git, configure the following manually in **GitHub → Settings → Branches → Branch protection rules** (or **Rulesets**) for `main`:
@@ -85,8 +85,8 @@ Because repository settings live outside Git, configure the following manually i
 
 ---
 
-## Documentation (`v2.4.1` / `versionCode 20`)
-- `CHANGELOG.md` — Full release history up to `v2.4.1` (`versionCode 20`).
+## Documentation (`v2.5.0` / `versionCode 21`)
+- `CHANGELOG.md` — Full release history up to `v2.5.0` (`versionCode 21`).
 - `IMPLEMENTATION_STATUS.md` — Master File 1, 2 & 3 implementation matrix and verified feature status.
 - `IMPLEMENTATION_AUDIT.md` — Feature-by-feature specification audit.
 - `BUG_AND_SECURITY_AUDIT.md` — Security vulnerability remediations, hardening controls, and `npm audit` findings.

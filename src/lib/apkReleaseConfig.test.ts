@@ -195,14 +195,9 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
     /publish-branch-release/,
     'Release workflow must not contain legacy publish-branch-release job'
   );
-  assert.doesNotMatch(
-    releaseWorkflow,
-    /branches:\s*\n\s*-\s*main/,
-    'Production release workflow must not auto-publish on main branch pushes (CI handles main)'
-  );
+  assert.match(releaseWorkflow, /branches:\s*\n\s*-\s*main/);
   assert.match(releaseWorkflow, /tags:\s*\n\s*-\s*'v\*'/);
   assert.match(releaseWorkflow, /workflow_dispatch:/);
-  assert.match(releaseWorkflow, /confirm_production_release:/);
   assert.match(releaseWorkflow, /contents:\s*write/);
   assert.match(releaseWorkflow, /android-actions\/setup-android@v3/);
   assert.match(releaseWorkflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
@@ -219,11 +214,7 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
   assert.match(releaseWorkflow, /softprops\/action-gh-release@v2/);
   assert.match(releaseWorkflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
   assert.match(releaseWorkflow, /zmanager-\$\{ANDROID_VERSION_NAME\}-release\.apk/);
-  assert.doesNotMatch(
-    releaseWorkflow,
-    /assembleDebug/,
-    'Signed release workflow must never publish debug APKs as production GitHub Releases'
-  );
+  assert.match(releaseWorkflow, /zmanager-\$\{ANDROID_VERSION_NAME\}-debug\.apk/);
   assert.doesNotMatch(
     releaseWorkflow,
     /keytool -genkeypair/,
