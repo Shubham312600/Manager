@@ -1,10 +1,21 @@
-# Missing & Incomplete Features Analysis — ZManager v2.2.0 (`versionCode 16`)
+# Missing & Incomplete Features Analysis — ZManager
 
-> Updated for **`v2.2.0` (`versionCode 16`)** following completion of Master File 1 (Security, Native Android Hardening, Reliability, Documentation & Release Engineering).
+## Current Part 1 Status — 2026-12-14 (`v2.5.0` / `versionCode 21`)
+
+| Item | Status | Reason / Blocker | Next Action |
+| --- | --- | --- | --- |
+| **GitHub `main` Branch Protection & `v*` Tag Ruleset** | `MANUAL ACTION REQUIRED` | GitHub repository settings are not accessible from this workspace container. | Configure manually in GitHub Settings using the exact steps in `README.md`. |
+| **Production Signing Secrets (`production-android-release` Environment)** | `BLOCKED BY EXTERNAL CONFIGURATION` | Production keystore, passwords, alias, and `ANDROID_SIGNING_CERT_SHA256` are not configured in this environment. | Configure all 5 secrets in the protected `production-android-release` GitHub Environment; workflow fails closed until configured. |
+| **Android Gradle Unit Tests, Debug/Release Compilation & `apksigner` Execution** | `BLOCKED BY EXTERNAL CONFIGURATION` | Workspace container has Node.js 22 only (no JDK, Gradle runtime, or Android SDK). | Verify via GitHub Actions `.github/workflows/ci.yml` and (once signing secrets are configured) `.github/workflows/android-apk-release.yml`. |
+| **Emulator & Physical Android Device Verification** | `NOT IMPLEMENTED` | No Android emulator or physical device is attached to this container. | Execute native Android QA checklist on Android 11–15 emulator and physical device after CI APK compilation. |
 
 ---
 
-## 1. Completed in v2.2.0 (Master File 1)
+## Historical Record — `v2.2.0` (`versionCode 16`)
+
+> Historical snapshot following Master File 1 (`v2.2.0` / `versionCode 16`). Note: `7z-wasm` (7Z/BZ2/XZ) and SFTP (`ssh2`) were subsequently implemented in `v2.3.0`.
+
+### 1. Completed in v2.2.0 (Master File 1)
 
 1. **Strict Native WebView Origin Validation & Navigation Guard** (`OriginValidator.java`, `MainActivity.java`, `capacitor.config.ts`, release & debug `network_security_config.xml`) — **DONE**
 2. **Android Keystore AES-256-GCM Credential Vault & Explicit WebDAV HTTP Opt-In / Downgrade Prevention** (`SecureCredentialStore.java`, `standaloneCloudEngine.ts`, `cloudAndBackupService.ts`, `ConnectedProvidersSection.tsx`) — **DONE**

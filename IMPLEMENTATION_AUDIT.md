@@ -1,13 +1,27 @@
-# Manager Android File Manager — Implementation Audit (`v2.2.0` / `versionCode 16`)
+# Manager Android File Manager — Implementation Audit
+
+## Current Audit Update — 2026-12-14 (`v2.5.0` / `versionCode 21`, Part 1: Release Safety & Repository Protection)
+
+| # | Part 1 Requirement | Current Status | Evidence & Notes |
+| --- | --- | --- | --- |
+| P1-1 | **CI vs. Production Release Separation** | `CI VERIFIED` | `.github/workflows/ci.yml` runs on PRs/dev pushes with `contents: read` and uploads only labeled CI debug artifacts; `.github/workflows/android-apk-release.yml` runs only on SemVer `v*` tags or guarded `workflow_dispatch` (`confirm_production_release == 'RELEASE'`). Removed `push.branches: [main, master]` trigger and all Debug APK release fallback paths. |
+| P1-2 | **Fail-Closed Production Signing & Gradle Isolation** | `IMPLEMENTED` | `android/app/build.gradle` requires all 4 production signing env vars and fails closed via `GradleException` on release tasks when missing; debug signing remains isolated. `android-apk-release.yml` decodes keystore to `${RUNNER_TEMP}` (`umask 077`, `chmod 600`, `trap` + `if: always()` cleanup) and validates keystore via `keytool`. |
+| P1-3 | **Mandatory Certificate SHA-256 & Manifest Verification** | `IMPLEMENTED` | Requires `ANDROID_SIGNING_CERT_SHA256`; checks `apksigner verify --verbose --print-certs`, rejects `CN=Android Debug`, enforces exact `app-release.apk` path (no wildcards), checks `aapt2 dump badging` (`applicationId`, `versionName`, `versionCode`, `debuggable=false`), and rejects duplicate published tags and `versionCode` rollbacks. |
+| P1-4 | **Least-Privilege Permissions & Protected Environment** | `CI VERIFIED` | Workflow-level `contents: read`; `build-and-verify-release` job (`contents: read`); `publish-production-release` job (`contents: write`, zero signing secrets, re-verifies `SHA256SUMS.txt`), scoped to `environment: production-android-release`. |
+| P1-5 | **Release Regression Test Suite (12 Scenarios)** | `CI VERIFIED` | `src/lib/releasePolicy.ts` + `src/lib/releasePolicy.test.ts` + updated `src/lib/apkReleaseConfig.test.ts` cover all 12 Part 1 Section 11 scenarios. |
+| P1-6 | **GitHub `main` Branch Protection, `v*` Tag Ruleset & Production Secrets** | `MANUAL ACTION REQUIRED` / `BLOCKED BY EXTERNAL CONFIGURATION` | GitHub settings and secrets are inaccessible from this workspace container; exact GitHub UI steps documented in `README.md`. |
+| P1-7 | **Android Gradle Compilation & Device QA** | `BLOCKED BY EXTERNAL CONFIGURATION` | Container has Node.js 22 only (no JDK/Android SDK/emulator/device); must run in GitHub Actions or local Android Studio. |
+
+---
+
+## Historical Audit Record — `v2.2.0` (`versionCode 16`)
 
 > Audited against the Manager Master Specifications including **Master File 1: Security, Native Android Hardening, Reliability, Documentation & Release Engineering**, verified directly against workspace source files (`android/*`, `server.ts`, `server/lib/*`, `src/*`, `.github/workflows/*`, `firestore.rules`).
 >
 > - **Previous audited release:** `v2.1.0` (`versionCode 15`)
-> - **Current canonical release:** `v2.2.0` (`versionCode 16`)
+> - **Historical audited release:** `v2.2.0` (`versionCode 16`)
 
----
-
-## Feature & Hardening Audit Matrix (`v2.2.0`)
+### Feature & Hardening Audit Matrix (`v2.2.0`)
 
 | # | Area / Requirement | Verified Status (`v2.2.0`) | Evidence & Notes |
 |---|---|---|---|

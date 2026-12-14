@@ -2,40 +2,196 @@ name: Release Signed Android APK
 
 on:
   push:
-    branches:
-      - main
-      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Semantic version tag (e.g. v2.5.0). Leave default to match package.json.'
-        required: false
-        default: 'v2.5.0'
-      prerelease:
-        description: 'Mark GitHub Release as a pre-release'
-        required: false
-        type: boolean
-        default: false
+        description: 'Exact semantic version tag to release (e.g. v2.5.0). Must match package.json and android/app/build.gradle.'
+        required: true
+        type: string
+      confirm_production_release:
+        description: 'Type RELEASE to confirm a signed production GitHub Release.'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: android-production-release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  release-android-apk:
-    name: Verify, Build Android APK & Publish GitHub Release
+  build-and-verify-release:
+    name: Verify Policy, Build & Verify Signed Production APK
     runs-on: ubuntu-latest
+    environment: production-android-release
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      verified: ${{ steps.verify_apk.outputs.verified }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      apk_filename: ${{ steps.verify_apk.outputs.apk_filename }}
+      apk_sha256: ${{ steps.verify_apk.outputs.apk_sha256 }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release trigger, version parity, duplicate tag & versionCode monotonicity
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_CONFIRM: ${{ github.event.inputs.confirm_production_release }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+              echo "Error: Stable production releases cannot be triggered by branch pushes. Push a semantic version tag (vX.Y.Z) or use guarded workflow_dispatch." >&2
+              exit 1
+            fi
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_CONFIRM}" != "RELEASE" ]]; then
+              echo "Error: Manual production release requires confirm_production_release to equal 'RELEASE'." >&2
+              exit 1
+            fi
+            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF}" != "refs/heads/master" && "${GITHUB_REF}" != "refs/tags/${INPUT_RELEASE_TAG}" ]]; then
+              echo "Error: Manual production release must be dispatched from main, master, or the matching release tag." >&2
+              exit 1
+            fi
+            RELEASE_TAG="${INPUT_RELEASE_TAG}"
+          else
+            echo "Error: Unsupported trigger '${GITHUB_EVENT_NAME}' for production release." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Release tag '${RELEASE_TAG}' does not match strict semantic version pattern vX.Y.Z (optional -prerelease)." >&2
+            exit 1
+          fi
+
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          PKG_VERSION=$(node -e "const p = require('./package.json'); console.log(p.version || '');")
+          LOCK_VERSION=$(node -e "const l = require('./package-lock.json'); console.log(l.version || (l.packages && l.packages[''] && l.packages[''].version) || '');")
+          ANDROID_VERSION_NAME=$(sed -n 's/.*: "\([^"]*\)".*/\1/p' android/app/build.gradle | head -n 1)
+          ANDROID_VERSION_CODE=$(sed -n 's/^[[:space:]]*: \([0-9][0-9]*\)[[:space:]]*$/\1/p' android/app/build.gradle | head -n 1)
+          ANDROID_APP_ID=$(sed -n 's/.*applicationId "\([^"]*\)".*/\1/p' android/app/build.gradle | head -n 1)
+
+          if [[ -z "${PKG_VERSION}" || -z "${LOCK_VERSION}" || -z "${ANDROID_VERSION_NAME}" || -z "${ANDROID_VERSION_CODE}" || -z "${ANDROID_APP_ID}" ]]; then
+            echo "Error: Unable to read canonical version metadata from package.json, package-lock.json, or android/app/build.gradle." >&2
+            exit 1
+          fi
+
+          if [[ "${ANDROID_APP_ID}" != "com.nexus.filemanager" ]]; then
+            echo "Error: Unexpected Android applicationId '${ANDROID_APP_ID}' (expected 'com.nexus.filemanager')." >&2
+            exit 1
+          fi
+
+          if [[ ! "${ANDROID_VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: android/app/build.gradle versionCode must be a positive integer." >&2
+            exit 1
+          fi
+
+          if [[ "${PKG_VERSION}" != "${EXPECTED_VERSION}" || "${LOCK_VERSION}" != "${EXPECTED_VERSION}" || "${ANDROID_VERSION_NAME}" != "${EXPECTED_VERSION}" ]]; then
+            echo "Error: Version mismatch detected (tag=${EXPECTED_VERSION}, package.json=${PKG_VERSION}, package-lock.json=${LOCK_VERSION}, build.gradle=${ANDROID_VERSION_NAME})." >&2
+            exit 1
+          fi
+
+          if ! grep -q "## \[${EXPECTED_VERSION}\]" CHANGELOG.md; then
+            echo "Error: CHANGELOG.md is missing an entry for ## [${EXPECTED_VERSION}]." >&2
+            exit 1
+          fi
+
+          if ! grep -q "v${EXPECTED_VERSION}" README.md; then
+            echo "Error: README.md does not reference v${EXPECTED_VERSION}." >&2
+            exit 1
+          fi
+
+          # Reject duplicate or already-published release tags and prevent versionCode rollback
+          if [[ -n "${GH_TOKEN}" && -n "${GITHUB_REPOSITORY:-}" ]]; then
+            EXISTING_HTTP=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")
+            if [[ "${EXISTING_HTTP}" == "200" ]]; then
+              echo "Error: GitHub Release for tag '${RELEASE_TAG}' already exists. Overwriting or duplicating a published stable release is forbidden." >&2
+              exit 1
+            fi
+
+            RELEASES_JSON=$(curl -sS \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=25" || echo "[]")
+
+            PREV_MAX_CODE=$(RELEASES_JSON="${RELEASES_JSON}" node -e '
+              let items = [];
+              try { items = JSON.parse(process.env.RELEASES_JSON || "[]"); } catch { items = []; }
+              if (!Array.isArray(items)) items = [];
+              let maxCode = 0;
+              for (const rel of items) {
+                if (rel && !rel.draft && typeof rel.body === "string") {
+                  const m = rel.body.match(/versionCode\s+`?([0-9]+)`?/i);
+                  if (m) {
+                    const c = Number(m[1]);
+                    if (Number.isInteger(c) && c > maxCode) maxCode = c;
+                  }
+                }
+              }
+              console.log(maxCode);
+            ')
+
+            if [[ "${PREV_MAX_CODE}" -ge "${ANDROID_VERSION_CODE}" ]]; then
+              echo "Error: Android versionCode rollback/duplicate blocked (current=${ANDROID_VERSION_CODE}, highest published=${PREV_MAX_CODE})." >&2
+              exit 1
+            fi
+          fi
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${EXPECTED_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${ANDROID_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "application_id=${ANDROID_APP_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Fail-closed production signing preflight check
+        shell: bash
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          MISSING_CATEGORIES=()
+          if [[ "${HAS_KEYSTORE}" != "true" ]]; then
+            MISSING_CATEGORIES+=("keystore archive")
+          fi
+          if [[ "${HAS_STORE_PASSWORD}" != "true" || "${HAS_KEY_ALIAS}" != "true" || "${HAS_KEY_PASSWORD}" != "true" ]]; then
+            MISSING_CATEGORIES+=("keystore signing credentials")
+          fi
+          if [[ -z "${EXPECTED_CERT_SHA256}" ]]; then
+            MISSING_CATEGORIES+=("expected production certificate SHA-256 fingerprint")
+          fi
+
+          if [[ "${#MISSING_CATEGORIES[@]}" -gt 0 ]]; then
+            echo "Error: Production release blocked (fail-closed). Missing required signing configuration category: ${MISSING_CATEGORIES[*]}." >&2
+            echo "Debug APK fallback is strictly prohibited for stable releases. Configure production signing in the protected GitHub environment before releasing." >&2
+            exit 1
+          fi
+
+          NORMALIZED_EXPECTED=$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d '[:space:]:-' | tr '[:lower:]' '[:upper:]')
+          if [[ ! "${NORMALIZED_EXPECTED}" =~ ^[0-9A-F]{64}$ ]]; then
+            echo "Error: Configured expected production certificate fingerprint is not a valid 64-character SHA-256 hex digest." >&2
+            exit 1
+          fi
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -57,231 +213,144 @@ jobs:
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Check Android production signing configuration
-        id: signing_mode
-        shell: bash
-        env:
-          SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [[ -n "${SECRET_KEYSTORE_BASE64}" && -n "${SECRET_KEYSTORE_PASSWORD}" && -n "${SECRET_KEY_ALIAS}" && -n "${SECRET_KEY_PASSWORD}" ]]; then
-            echo "has_release_signing=true" >> "$GITHUB_OUTPUT"
-            echo "Production Android signing secrets detected. Will build and verify a production-signed Release APK."
-          else
-            echo "has_release_signing=false" >> "$GITHUB_OUTPUT"
-            echo "Production Android signing secrets are not configured yet. Will build and publish a clearly labeled installable Debug APK to GitHub Releases."
-          fi
-
       - name: Install npm dependencies (reproducible npm ci)
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f package-lock.json ]; then
-            echo "Error: package-lock.json is required for reproducible release builds." >&2
+            echo "Error: package-lock.json is required for reproducible releases." >&2
             exit 1
           fi
           npm ci --no-audit --no-fund
 
-      - name: Verify canonical version consistency across tag, manifests, Gradle, CHANGELOG, and README
-        id: version
+      - name: Run quality, security & release-policy verification gates
         shell: bash
         run: |
           set -euo pipefail
-          PKG_VERSION=$(node -e "const fs=require('node:fs'); console.log(JSON.parse(fs.readFileSync('./package.json','utf8')).version);")
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_NAME="${GITHUB_REF_NAME}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ github.event.inputs.release_tag }}" ]]; then
-            TAG_NAME="${{ github.event.inputs.release_tag }}"
-          else
-            TAG_NAME="v${PKG_VERSION}"
-          fi
-
-          if [[ ! "${TAG_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Error: Release tag '${TAG_NAME}' is not a valid semantic version tag (expected vX.Y.Z or vX.Y.Z-rc.1)." >&2
-            exit 1
-          fi
-
-          VERSION_NAME="${TAG_NAME#v}"
-          IS_PRERELEASE="false"
-          if [[ "${VERSION_NAME}" == *-* ]] || [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then
-            IS_PRERELEASE="true"
-          fi
-
-          LOCK_VERSION=$(node -e "const fs=require('node:fs'); const l=JSON.parse(fs.readFileSync('./package-lock.json','utf8')); console.log(l.version || l.packages?.['']?.version || '');")
-          GRADLE_VERSION=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionName[\s\S]*?:\s*\"([^\"]+)\"/); console.log(m ? m[1] : '');")
-          GRADLE_CODE=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/resolvedVersionCode[\s\S]*?:\s*(\d+)/); console.log(m ? Number(m[1]) : 0);")
-          EXPECTED_APP_ID=$(node -e "const fs=require('node:fs'); const m=fs.readFileSync('./android/app/build.gradle','utf8').match(/applicationId\s+\"([^\"]+)\"/); console.log(m ? m[1] : '');")
-
-          if [[ "${VERSION_NAME}" != "${PKG_VERSION}" ]]; then
-            echo "Error: Tag (${VERSION_NAME}) != package.json (${PKG_VERSION})." >&2
-            exit 1
-          fi
-          if [[ "${LOCK_VERSION}" != "${PKG_VERSION}" ]]; then
-            echo "Error: package-lock.json (${LOCK_VERSION}) != package.json (${PKG_VERSION})." >&2
-            exit 1
-          fi
-          if [[ "${GRADLE_VERSION}" != "${PKG_VERSION}" ]]; then
-            echo "Error: android/app/build.gradle versionName (${GRADLE_VERSION}) != package.json (${PKG_VERSION})." >&2
-            exit 1
-          fi
-          if [[ "${GRADLE_CODE}" -le 0 ]]; then
-            echo "Error: android/app/build.gradle versionCode must be a positive integer." >&2
-            exit 1
-          fi
-          if [[ "${EXPECTED_APP_ID}" != "com.nexus.filemanager" ]]; then
-            echo "Error: Unexpected Android applicationId '${EXPECTED_APP_ID}'." >&2
-            exit 1
-          fi
-          if ! grep -q "## \[${PKG_VERSION}\]" CHANGELOG.md; then
-            echo "Error: CHANGELOG.md is missing section '## [${PKG_VERSION}]'." >&2
-            exit 1
-          fi
-          if ! grep -q "v${PKG_VERSION}" README.md; then
-            echo "Error: README.md does not reference canonical version v${PKG_VERSION}." >&2
-            exit 1
-          fi
-
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${GRADLE_CODE}" >> "$GITHUB_OUTPUT"
-          echo "application_id=${EXPECTED_APP_ID}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-
-      - name: Run full verification suite before building release
-        shell: bash
-        run: |
           npm run lint
           npm test
           npx eslint firestore.rules
 
-      - name: Build production web bundle and sync Capacitor
+      - name: Build production web bundle
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
-        run: |
-          npm run build
-          npx cap sync android
+        run: npm run build
 
-      - name: Run Android unit tests, build APK & verify signature and manifest metadata
-        id: build_and_verify
+      - name: Sync Capacitor Android project
+        shell: bash
+        run: npx cap sync android
+
+      - name: Validate production keystore, run unit tests & build signed Release APK
         shell: bash
         env:
-          HAS_RELEASE_SIGNING: ${{ steps.signing_mode.outputs.has_release_signing }}
-          ANDROID_VERSION_NAME: ${{ steps.version.outputs.version_name }}
-          ANDROID_VERSION_CODE: ${{ steps.version.outputs.version_code }}
-          EXPECTED_APP_ID: ${{ steps.version.outputs.application_id }}
-          SECRET_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           set -euo pipefail
+          umask 077
+          KEYSTORE_FILE="${RUNNER_TEMP}/zmanager-release-keystore.jks"
+          cleanup() {
+            rm -f "${KEYSTORE_FILE}"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+          if [ ! -s "${KEYSTORE_FILE}" ]; then
+            echo "Error: Decoded production keystore file is empty or corrupt." >&2
+            exit 1
+          fi
+
+          # Verify keystore integrity, alias, and certificate SHA-256 fingerprint before building
+          KEYTOOL_OUT=$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "${ANDROID_KEY_ALIAS}" 2>/dev/null) || {
+            echo "Error: Production keystore validation failed (invalid keystore format, password, or key alias)." >&2
+            exit 1
+          }
+
+          KEYSTORE_CERT_SHA256=$(printf '%s\n' "${KEYTOOL_OUT}" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]:-' | tr '[:lower:]' '[:upper:]')
+          EXPECTED_CERT_SHA256=$(printf '%s' "${ANDROID_SIGNING_CERT_SHA256}" | tr -d '[:space:]:-' | tr '[:lower:]' '[:upper:]')
+
+          if [[ -z "${KEYSTORE_CERT_SHA256}" || "${KEYSTORE_CERT_SHA256}" != "${EXPECTED_CERT_SHA256}" ]]; then
+            echo "Error: Keystore certificate SHA-256 fingerprint does not match the configured expected production certificate." >&2
+            exit 1
+          fi
+
           if command -v sdkmanager >/dev/null 2>&1; then
             yes | sdkmanager --licenses >/dev/null 2>&1 || true
           fi
 
-          BUILD_TOOLS_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.0"
-          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
-          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+          export ANDROID_KEYSTORE_PATH="${KEYSTORE_FILE}"
+          cd android
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-          if [[ ! -x "${APKSIGNER}" ]]; then
-            echo "Error: apksigner not found at ${APKSIGNER}." >&2
+      - name: Always remove temporary production keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/zmanager-release-keystore.jks"
+
+      - name: Verify exact Release APK signature, production certificate & manifest metadata
+        id: verify_apk
+        shell: bash
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          ANDROID_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          ANDROID_APP_ID: ${{ steps.meta.outputs.application_id }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          # Explicit exact output path — never use wildcard APK discovery
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${APK_PATH}" ]; then
+            echo "Error: Expected signed production APK not found or empty at ${APK_PATH}." >&2
             exit 1
           fi
-          if [[ ! -x "${AAPT2}" ]]; then
-            echo "Error: aapt2 not found at ${AAPT2}." >&2
+
+          APK_BASENAME=$(basename "${APK_PATH}")
+          if [[ "${APK_BASENAME}" == *debug* || "${APK_BASENAME}" == *unsigned* ]]; then
+            echo "Error: Refusing to accept debug or unsigned APK artifact (${APK_BASENAME})." >&2
             exit 1
           fi
 
-          if [[ "${HAS_RELEASE_SIGNING}" == "true" ]]; then
-            KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/release-keystore.jks"
-            trap 'rm -f "${KEYSTORE_PATH}"' EXIT
-
-            printf '%s' "${SECRET_KEYSTORE_BASE64}" | tr -d ' \n\r\t' | base64 --decode > "${KEYSTORE_PATH}"
-            chmod 600 "${KEYSTORE_PATH}"
-
-            KEYSTORE_CERT_SHA256=$(keytool -list -v \
-              -keystore "${KEYSTORE_PATH}" \
-              -alias "${SECRET_KEY_ALIAS}" \
-              -storepass:env SECRET_KEYSTORE_PASSWORD 2>/dev/null \
-              | awk '/SHA256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')
-
-            if [[ -z "${KEYSTORE_CERT_SHA256}" ]]; then
-              echo "Error: Could not validate production signing keystore or key alias." >&2
-              exit 1
-            fi
-
-            if [[ -n "${EXPECTED_CERT_SHA256}" ]]; then
-              NORMALIZED_EXPECTED=$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -cd '0-9A-Fa-f' | tr '[:upper:]' '[:lower:]')
-              if [[ "${KEYSTORE_CERT_SHA256}" != "${NORMALIZED_EXPECTED}" ]]; then
-                echo "Error: Decoded keystore certificate SHA-256 does not match ANDROID_SIGNING_CERT_SHA256." >&2
-                exit 1
-              fi
-            fi
-
-            export ANDROID_KEYSTORE_PATH="${KEYSTORE_PATH}"
-            export ANDROID_KEYSTORE_PASSWORD="${SECRET_KEYSTORE_PASSWORD}"
-            export ANDROID_KEY_ALIAS="${SECRET_KEY_ALIAS}"
-            export ANDROID_KEY_PASSWORD="${SECRET_KEY_PASSWORD}"
-
-            (
-              cd android
-              chmod +x gradlew
-              ./gradlew testDebugUnitTest assembleRelease --no-daemon
-            )
-
-            BUILT_APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n 1 || true)
-            if [[ -z "${BUILT_APK}" ]]; then
-              echo "Error: Signed release APK was not produced." >&2
-              exit 1
-            fi
-
-            VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs "${BUILT_APK}")
-            echo "${VERIFY_OUT}"
-
-            APK_CERT_SHA256=$(printf '%s\n' "${VERIFY_OUT}" \
-              | awk '/Signer #1 certificate SHA-256 digest:/ {gsub(/[^0-9A-Fa-f]/, "", $NF); print tolower($NF); exit}')
-
-            if [[ -z "${APK_CERT_SHA256}" || "${APK_CERT_SHA256}" != "${KEYSTORE_CERT_SHA256}" ]]; then
-              echo "Error: APK signer certificate SHA-256 does not match configured production keystore certificate." >&2
-              exit 1
-            fi
-
-            APK_FILENAME="zmanager-${ANDROID_VERSION_NAME}-release.apk"
-            BUILD_KIND="release_signed"
-          else
-            (
-              cd android
-              chmod +x gradlew
-              ./gradlew testDebugUnitTest assembleDebug --no-daemon
-            )
-
-            BUILT_APK=$(find android/app/build/outputs/apk/debug -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
-            if [[ -z "${BUILT_APK}" ]]; then
-              echo "Error: Debug APK was not produced." >&2
-              exit 1
-            fi
-
-            VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs "${BUILT_APK}")
-            echo "${VERIFY_OUT}"
-
-            APK_CERT_SHA256=$(printf '%s\n' "${VERIFY_OUT}" \
-              | awk '/Signer #1 certificate SHA-256 digest:/ {gsub(/[^0-9A-Fa-f]/, "", $NF); print tolower($NF); exit}')
-
-            APK_FILENAME="zmanager-${ANDROID_VERSION_NAME}-debug.apk"
-            BUILD_KIND="debug_signed"
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          AAPT2="${ANDROID_HOME}/build-tools/35.0.0/aapt2"
+          if [ ! -x "${APKSIGNER}" ] || [ ! -x "${AAPT2}" ]; then
+            echo "Error: Android build-tools 35.0.0 (apksigner and aapt2) are required to verify the release APK." >&2
+            exit 1
           fi
 
-          BADGING=$("${AAPT2}" dump badging "${BUILT_APK}")
-          APK_APP_ID=$(printf '%s\n' "${BADGING}" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
+          # 1. Verify cryptographic APK signature (v1/v2/v3)
+          SIGN_VERIFY_OUT=$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")
+          echo "apksigner verification passed."
+
+          if printf '%s\n' "${SIGN_VERIFY_OUT}" | grep -qi "CN=Android Debug"; then
+            echo "Error: Release APK is signed with an Android Debug certificate. Production release blocked." >&2
+            exit 1
+          fi
+
+          ACTUAL_CERT_SHA256=$(printf '%s\n' "${SIGN_VERIFY_OUT}" | sed -n 's/.*Signer #1 certificate SHA-256 digest:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]:-' | tr '[:lower:]' '[:upper:]')
+          EXPECTED_CERT_SHA256=$(printf '%s' "${ANDROID_SIGNING_CERT_SHA256}" | tr -d '[:space:]:-' | tr '[:lower:]' '[:upper:]')
+
+          if [[ -z "${ACTUAL_CERT_SHA256}" || "${ACTUAL_CERT_SHA256}" != "${EXPECTED_CERT_SHA256}" ]]; then
+            echo "Error: Signed APK certificate SHA-256 does not match the expected production certificate fingerprint." >&2
+            exit 1
+          fi
+
+          # 2. Verify APK applicationId, versionCode, versionName, and non-debuggable manifest
+          BADGING=$("${AAPT2}" dump badging "${APK_PATH}")
+          APK_PKG=$(printf '%s\n' "${BADGING}" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)
           APK_VER_CODE=$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
           APK_VER_NAME=$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
 
-          if [[ "${APK_APP_ID}" != "${EXPECTED_APP_ID}" ]]; then
-            echo "Error: APK applicationId '${APK_APP_ID}' != expected '${EXPECTED_APP_ID}'." >&2
+          if [[ "${APK_PKG}" != "${ANDROID_APP_ID}" ]]; then
+            echo "Error: APK package '${APK_PKG}' != expected '${ANDROID_APP_ID}'." >&2
             exit 1
           fi
           if [[ "${APK_VER_CODE}" != "${ANDROID_VERSION_CODE}" ]]; then
@@ -292,84 +361,131 @@ jobs:
             echo "Error: APK versionName '${APK_VER_NAME}' != expected '${ANDROID_VERSION_NAME}'." >&2
             exit 1
           fi
+          if printf '%s\n' "${BADGING}" | grep -q "^application-debuggable"; then
+            echo "Error: Release APK has android:debuggable=true. Refusing to publish." >&2
+            exit 1
+          fi
 
-          mkdir -p release-assets
-          cp "${BUILT_APK}" "release-assets/${APK_FILENAME}"
-          (cd release-assets && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
-          cat release-assets/SHA256SUMS.txt
+          # 3. Stage exact verified release artifact, checksums & non-sensitive verification report
+          APK_FILENAME="zmanager-${ANDROID_VERSION_NAME}-release.apk"
+          rm -rf release-staging
+          mkdir -p release-staging
+          cp "${APK_PATH}" "release-staging/${APK_FILENAME}"
 
-          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
-          echo "cert_sha256=${APK_CERT_SHA256}" >> "$GITHUB_OUTPUT"
-          echo "build_kind=${BUILD_KIND}" >> "$GITHUB_OUTPUT"
+          APK_SHA256=$(sha256sum "release-staging/${APK_FILENAME}" | awk '{print $1}')
+          (cd release-staging && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
 
-      - name: Extract release notes from CHANGELOG.md
-        shell: bash
-        env:
-          APK_FILENAME: ${{ steps.build_and_verify.outputs.apk_filename }}
-          CERT_SHA256: ${{ steps.build_and_verify.outputs.cert_sha256 }}
-          BUILD_KIND: ${{ steps.build_and_verify.outputs.build_kind }}
-          VER: ${{ steps.version.outputs.version_name }}
-          VER_CODE: ${{ steps.version.outputs.version_code }}
-          APP_ID: ${{ steps.version.outputs.application_id }}
-          TAG: ${{ steps.version.outputs.tag_name }}
-        run: |
+          cat > release-staging/VERIFICATION_REPORT.txt <<EOF
+ZManager Production Android APK Verification Report
+===================================================
+Release Tag:           ${RELEASE_TAG}
+Application ID:        ${APK_PKG}
+Version Name:          ${APK_VER_NAME}
+Version Code:          ${APK_VER_CODE}
+Artifact Filename:     ${APK_FILENAME}
+Artifact SHA-256:      ${APK_SHA256}
+Debuggable Flag:       false (verified via aapt2)
+apksigner Status:      PASSED (v1/v2/v3 verified)
+Certificate Check:     MATCHED expected production certificate SHA-256
+EOF
+
+          RELEASE_TAG="${RELEASE_TAG}" \
+          ANDROID_VERSION_NAME="${ANDROID_VERSION_NAME}" \
+          ANDROID_VERSION_CODE="${ANDROID_VERSION_CODE}" \
+          ANDROID_APP_ID="${ANDROID_APP_ID}" \
+          APK_FILENAME="${APK_FILENAME}" \
+          APK_SHA256="${APK_SHA256}" \
           node -e '
             const fs = require("node:fs");
-            const ver = process.env.VER;
-            const verCode = process.env.VER_CODE;
-            const appId = process.env.APP_ID;
-            const tag = process.env.TAG;
+            const ver = process.env.ANDROID_VERSION_NAME;
+            const verCode = process.env.ANDROID_VERSION_CODE;
+            const appId = process.env.ANDROID_APP_ID;
             const apkFile = process.env.APK_FILENAME;
-            const certSha = process.env.CERT_SHA256;
-            const buildKind = process.env.BUILD_KIND;
-            const md = fs.readFileSync("CHANGELOG.md", "utf8");
+            const apkSha = process.env.APK_SHA256;
+            const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
             const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const re = new RegExp(`## \\[${escaped}\\][\\s\\S]*?(?=\\n## \\[|$)`);
-            const match = md.match(re);
-            const notes = match ? match[0].trim() : `## ZManager ${tag}`;
-            const checksums = fs.readFileSync("release-assets/SHA256SUMS.txt", "utf8").trim();
-            const isProdSigned = buildKind === "release_signed";
-            const heading = isProdSigned
-              ? `# ZManager Signed Android Release (${tag})`
-              : `# ZManager Android Release (${tag} — Debug-Signed APK)`;
-            const signingNote = isProdSigned
-              ? `- **Signing**: Production release keystore verified via \`apksigner verify --verbose --print-certs\` (\`${certSha}\`)`
-              : `- **Signing Note**: Signed with the standard Android debug key (\`${certSha}\`) because production keystore secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`) are not yet configured in GitHub Secrets. Add those 4 secrets to automatically publish production-signed release APKs.`;
+            const match = changelog.match(new RegExp(`## \\[${escaped}\\][\\s\\S]*?(?=\\n## \\[|$)`));
+            const section = match ? match[0].trim() : `## [${ver}]`;
             const body = [
-              heading,
+              `# ZManager v${ver} — Verified Production Android Release`,
               "",
-              `- **Android APK**: \`${apkFile}\``,
+              section,
+              "",
+              "### Verified Release Metadata",
+              `- **Artifact**: \`${apkFile}\``,
               `- **Application ID**: \`${appId}\``,
               `- **Version**: \`${ver}\` (versionCode \`${verCode}\`)`,
-              signingNote,
-              "- **Checksums**: Verified in `SHA256SUMS.txt`",
+              `- **Signing Verification**: Production-signed APK verified via \`apksigner verify --verbose --print-certs\` against expected production certificate SHA-256`,
+              `- **Artifact SHA-256**: \`${apkSha}\``,
+              `- **Integrity Files**: \`SHA256SUMS.txt\`, \`VERIFICATION_REPORT.txt\``,
               "",
-              "```",
-              checksums,
-              "```",
-              "",
-              notes,
             ].join("\n");
-            fs.writeFileSync("release-assets/RELEASE_NOTES.md", body);
+            fs.writeFileSync("release-staging/RELEASE_NOTES.md", body, "utf8");
           '
 
-      - name: Upload Android Release APK artifact
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified production release staging bundle for publish job
         uses: actions/upload-artifact@v4
         with:
-          name: zmanager-release-apk-${{ steps.version.outputs.version_name }}
+          name: verified-production-release-${{ steps.meta.outputs.release_tag }}
           path: |
-            release-assets/*.apk
-            release-assets/SHA256SUMS.txt
-          retention-days: 30
+            release-staging/${{ steps.verify_apk.outputs.apk_filename }}
+            release-staging/SHA256SUMS.txt
+            release-staging/VERIFICATION_REPORT.txt
+            release-staging/RELEASE_NOTES.md
+          retention-days: 7
+          if-no-files-found: error
 
-      - name: Publish Android APK to GitHub Releases
+  publish-production-release:
+    name: Publish Verified Production Release
+    needs: build-and-verify-release
+    if: ${{ success() && needs.build-and-verify-release.outputs.verified == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production-android-release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified production release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-production-release-${{ needs.build-and-verify-release.outputs.release_tag }}
+          path: release-staging
+
+      - name: Re-verify staged production artifact checksum and filename before publishing
+        shell: bash
+        env:
+          APK_FILENAME: ${{ needs.build-and-verify-release.outputs.apk_filename }}
+          EXPECTED_APK_SHA256: ${{ needs.build-and-verify-release.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "${APK_FILENAME}" == *debug* || "${APK_FILENAME}" == *unsigned* ]]; then
+            echo "Error: Refusing to publish debug or unsigned APK (${APK_FILENAME})." >&2
+            exit 1
+          fi
+          if [ ! -s "release-staging/${APK_FILENAME}" ] || [ ! -s "release-staging/SHA256SUMS.txt" ] || [ ! -s "release-staging/VERIFICATION_REPORT.txt" ]; then
+            echo "Error: Required verified release files are missing." >&2
+            exit 1
+          fi
+          (cd release-staging && sha256sum -c SHA256SUMS.txt)
+          ACTUAL_SHA256=$(sha256sum "release-staging/${APK_FILENAME}" | awk '{print $1}')
+          if [[ "${ACTUAL_SHA256}" != "${EXPECTED_APK_SHA256}" ]]; then
+            echo "Error: Staged APK SHA-256 mismatch before release publication." >&2
+            exit 1
+          fi
+
+      - name: Publish verified GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag_name }}
-          name: ZManager ${{ steps.version.outputs.tag_name }}
-          body_path: release-assets/RELEASE_NOTES.md
-          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          tag_name: ${{ needs.build-and-verify-release.outputs.release_tag }}
+          name: ZManager ${{ needs.build-and-verify-release.outputs.release_tag }} (Production Signed Android APK)
+          body_path: release-staging/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ contains(needs.build-and-verify-release.outputs.release_tag, '-') }}
           files: |
-            release-assets/${{ steps.build_and_verify.outputs.apk_filename }}
-            release-assets/SHA256SUMS.txt
+            release-staging/${{ needs.build-and-verify-release.outputs.apk_filename }}
+            release-staging/SHA256SUMS.txt
+            release-staging/VERIFICATION_REPORT.txt

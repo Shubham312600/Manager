@@ -1,10 +1,21 @@
-# Bug & Security Audit Report — ZManager v2.2.0 (`versionCode 16`)
+# Bug & Security Audit Report — ZManager
 
-> Verified via direct code inspection, automated security & reliability tests (`npm test` — 151/151 passing), Firestore rules linting (`npx eslint firestore.rules` — exit 0), dependency audit (`npm audit --omit=dev` — 0 vulnerabilities), and headless Chromium browser checks on `http://localhost:3000`.
+## Current Security Audit Update — 2026-12-14 (`v2.5.0` / `versionCode 21`, Part 1: Release Safety & Repository Protection)
+
+| ID | Severity | Location | Finding / Remediation | Current Status | Verification Evidence |
+| --- | --- | --- | --- | --- | --- |
+| **REL-01** | **CRITICAL** | `.github/workflows/android-apk-release.yml` | Historical `v2.4.1`/`v2.5.0` regression allowed automatic releases on `push.branches: [main, master]` and fell back to publishing `zmanager-<ver>-debug.apk` when signing secrets were missing. **Remediated:** removed branch push triggers and all `assembleDebug` / debug APK fallback paths; enforced fail-closed signing preflight. | `CI VERIFIED` | `src/lib/releasePolicy.test.ts` (#1–#7), `src/lib/apkReleaseConfig.test.ts` |
+| **REL-02** | **HIGH** | `.github/workflows/android-apk-release.yml` | Expected certificate SHA-256 verification was optional; wildcard `*.apk` discovery was used; keystore was decoded inside workspace; build and publish shared `contents: write`. **Remediated:** mandatory `ANDROID_SIGNING_CERT_SHA256` check against `keytool` and `apksigner`, exact `app-release.apk` path, `${RUNNER_TEMP}` `chmod 600` + `trap` + `if: always()` cleanup, duplicate-tag & `versionCode` rollback blocking, and two-job permission split (`contents: read` vs `contents: write`) inside `environment: production-android-release`. | `CI VERIFIED` | `src/lib/releasePolicy.test.ts` (#6–#12), workflow YAML inspection |
+| **REL-03** | **HIGH** | `android/app/build.gradle`, `.gitignore` | Release `signingConfigs` previously checked only `ANDROID_KEYSTORE_PATH` existence and did not abort release assembly if signing credentials were incomplete. **Remediated:** requires all 4 signing env vars + existing file, isolates `buildTypes.debug`, sets `debuggable false` on release, fails closed via `GradleException` in `gradle.taskGraph.whenReady`, and ignores `*.p12`/`*.pfx` alongside `*.jks`/`*.keystore`. | `IMPLEMENTED` | Static contract assertions in `src/lib/releasePolicy.test.ts`; Gradle execution pending Android CI runner (`BLOCKED BY EXTERNAL CONFIGURATION` in Node-only container) |
+| **REL-04** | **HIGH** | GitHub Repository Settings | `main` branch protection, `v*` tag protection ruleset, and `production-android-release` environment secrets cannot be inspected or modified from the container. | `MANUAL ACTION REQUIRED` | Exact manual GitHub UI configuration checklist in `README.md` |
 
 ---
 
-## 1. Security Vulnerabilities & Hardening Controls (Cumulative through `v2.2.0`)
+## Historical Audit Record — `v2.2.0` (`versionCode 16`)
+
+> Verified via direct code inspection, automated security & reliability tests (`npm test` — 151/151 passing at `v2.2.0`), Firestore rules linting (`npx eslint firestore.rules` — exit 0), dependency audit (`npm audit --omit=dev` — 0 vulnerabilities), and headless Chromium browser checks on `http://localhost:3000`.
+
+### 1. Security Vulnerabilities & Hardening Controls (Cumulative through `v2.2.0`)
 
 | ID | Severity | Location | Finding / Requirement | Status (`v2.2.0`) | Verification Evidence |
 |---|---|---|---|---|---|

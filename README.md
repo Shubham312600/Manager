@@ -62,26 +62,67 @@ Production settings remain separated from local development:
 
 ---
 
-## Android CI, Signed Releases & Manual GitHub Branch Protection
+## Android CI, Fail-Closed Signed Releases & Repository Protection
 
-ZManager strictly separates CI verification from signed production releases:
+ZManager strictly separates Continuous Integration (CI) verification from stable production releases:
 
 1. **CI Verification & Debug Build (`.github/workflows/ci.yml`)**:
-   - Triggered on pull requests and pushes to `main`/`master`.
-   - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, and `./gradlew testDebugUnitTest assembleDebug`.
-   - Uploads a clearly labeled debug APK workflow artifact only — **never** publishes a GitHub Release.
-2. **Release Signed Android APK (`.github/workflows/android-apk-release.yml`)**:
-   - Triggered automatically on pushes to `main`/`master`, semantic version tags (`v*`, e.g., `v2.5.0`), and manual `workflow_dispatch`.
-   - Verifies canonical version consistency across the tag/version, `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`.
-   - When all 4 persistent keystore secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured, builds and verifies a signed Release APK (`zmanager-2.5.0-release.apk`) with `apksigner verify --verbose --print-certs`. When those secrets are not yet configured, publishes a clearly labeled installable Debug APK (`zmanager-2.5.0-debug.apk`) + `SHA256SUMS.txt` with an explicit Signing Note to GitHub Releases.
+   - Triggered on `pull_request` (`main`, `master`) and development `push` branches (`main`, `master`, `dev/**`, `feature/**`, `fix/**`, `chore/**`).
+   - Uses read-only `contents: read` permissions and has **zero access** to production signing secrets.
+   - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, verifies that `./gradlew assembleRelease` fails closed without production signing, and runs `./gradlew testDebugUnitTest assembleDebug --no-daemon`.
+   - Uploads a clearly labeled CI Debug APK workflow artifact (`zmanager-debug-ci-apk-<run>`) with `SHA256SUMS.txt` only — **never** publishes a GitHub Release.
+2. **Guarded Production Release (`.github/workflows/android-apk-release.yml`)**:
+   - Triggered **only** by an explicit semantic version tag push (`v*`, validated against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`) or a deliberately guarded manual `workflow_dispatch` (requiring exact `release_tag`, `confirm_production_release: RELEASE`, and dispatch from `main`, `master`, or the matching tag). Ordinary pushes to `main`, `master`, or feature branches **never** publish a GitHub Release.
+   - Enforces least privilege across two jobs inside the protected `production-android-release` GitHub Environment:
+     - `build-and-verify-release` (`permissions: contents: read`): validates tag/version parity across `package.json`, `package-lock.json`, `android/app/build.gradle`, `CHANGELOG.md`, and `README.md`; rejects duplicate published release tags and `versionCode` rollbacks; enforces fail-closed signing preflight; validates the keystore in `${RUNNER_TEMP}` (`chmod 600`, cleaned up on exit and `if: always()`); compiles `./gradlew testDebugUnitTest assembleRelease --no-daemon`; verifies exact output `android/app/build/outputs/apk/release/app-release.apk` via `apksigner verify --verbose --print-certs` (must match `ANDROID_SIGNING_CERT_SHA256` and not `CN=Android Debug`) and `aapt2 dump badging` (`applicationId`, `versionCode`, `versionName`, and `debuggable=false`); and generates `SHA256SUMS.txt` and `VERIFICATION_REPORT.txt`.
+     - `publish-production-release` (`permissions: contents: write`, `needs: build-and-verify-release`, zero signing-secret access): re-verifies `SHA256SUMS.txt` and publishes **only** the verified `zmanager-<version>-release.apk`, `SHA256SUMS.txt`, and `VERIFICATION_REPORT.txt`.
 
-### Required Manual GitHub Repository Settings (Branch Protection for `main`)
-Because repository settings live outside Git, configure the following manually in **GitHub → Settings → Branches → Branch protection rules** (or **Rulesets**) for `main`:
-- [ ] **Require a pull request before merging** (with at least 1 approval where collaborators exist; dismiss stale approvals on new commits).
-- [ ] **Require status checks to pass before merging**: select **`Typecheck, Tests, Rules Lint, Web Build & Debug APK`** (from `.github/workflows/ci.yml`) and require branches to be up to date before merging.
-- [ ] **Block force pushes** and **block branch deletions** on `main`.
-- [ ] **Protect release tags (`v*`)** via a GitHub Tag Ruleset restricting tag creation/deletion to repository maintainers.
-- [ ] **Configure the 4 Android signing secrets** in **Settings → Secrets and variables → Actions**: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
+### Debug APK vs. Production-Signed APK
+- **Debug APK (`zmanager-ci-debug-<run>.apk` / `./gradlew assembleDebug`)**: For local development and CI testing only. Uses isolated debug signing (`debuggable true`). Never published as a GitHub Release.
+- **Production Release APK (`zmanager-<version>-release.apk` / `./gradlew assembleRelease`)**: Requires all production signing credentials and expected certificate SHA-256 verification. `android/app/build.gradle` sets `debuggable false` and fails closed via `GradleException` if release assembly is invoked without valid production signing configuration.
+
+### What Happens When Production Signing Configuration Is Missing
+- The release workflow **fails closed** before building or publishing.
+- It **never** builds or substitutes a Debug APK, **never** creates a GitHub Release, and **never** uploads an unsigned or mislabeled artifact.
+- Local developers and CI can still run all tests and build Debug APKs (`npm run android:apk:debug`) without production signing credentials.
+
+### Production Signing Setup (GitHub Environment Secrets — Do Not Commit Secrets)
+Create a protected GitHub Environment named **`production-android-release`** (**Settings → Environments → New environment**, optionally adding Required Reviewers and restricting deployment branches/tags to `main` and `v*`), and add these 5 environment secrets:
+- `ANDROID_KEYSTORE_BASE64` — Base64-encoded production `.jks` / PKCS#12 keystore (never commit keystore files to Git).
+- `ANDROID_KEYSTORE_PASSWORD` — Keystore password.
+- `ANDROID_KEY_ALIAS` — Signing key alias.
+- `ANDROID_KEY_PASSWORD` — Key password.
+- `ANDROID_SIGNING_CERT_SHA256` — Expected production signing certificate SHA-256 fingerprint (64 hex chars, colons optional).
+
+*(If Google Play App Signing is adopted later, document and pin the upload key certificate SHA-256 in CI and verify the Play-re-signed distribution certificate separately in Play Console.)*
+
+### How to Create a Guarded Production Release
+1. Ensure all local CI checks pass:
+   ```bash
+   npm ci
+   npm run lint
+   npm test
+   npx eslint firestore.rules
+   npm run build
+   npm audit --omit=dev
+   ```
+2. Verify canonical version parity (`package.json`, `package-lock.json`, `android/app/build.gradle` `versionName` + monotonically incremented `versionCode`, `CHANGELOG.md`, `README.md`).
+3. Merge via PR into `main` with required CI checks passing.
+4. Create and push an annotated SemVer tag (e.g. `git tag -a v2.5.0 -m "Release v2.5.0" && git push origin v2.5.0`), **or** trigger **Actions → Release Signed Android APK → Run workflow** on `main` with `release_tag` and `confirm_production_release: RELEASE`.
+
+### Required Manual GitHub Repository Settings (`MANUAL ACTION REQUIRED`)
+Because repository rulesets, branch protection, and GitHub Environment secrets live outside Git, configure them manually in GitHub:
+1. **`main` Branch Protection** (**GitHub → Settings → Rules → Rulesets → New branch ruleset** or **Settings → Branches → Add branch protection rule** targeting `main`):
+   - [ ] Require a pull request before merging (at least 1 approval where collaborators exist; dismiss stale approvals on new commits; require conversation resolution).
+   - [ ] Require status checks to pass before merging: select **`Typecheck, Tests, Rules Lint, Web Build & Debug APK`** (from `.github/workflows/ci.yml`) and require branches to be up to date before merging.
+   - [ ] Block force pushes and block branch deletions.
+   - [ ] Restrict direct pushes to `main` (and enforce rules for administrators where appropriate).
+2. **Release Tag Protection (`v*`)** (**GitHub → Settings → Rules → Rulesets → New tag ruleset** targeting `v*`):
+   - [ ] Restrict tag creation, updates, and deletions to repository maintainers/admins only.
+   - [ ] Block force updates and tag deletions to prevent overwriting published releases.
+3. **Protected Release Environment & Signing Secrets** (**GitHub → Settings → Environments → `production-android-release`**):
+   - [ ] Restrict deployment branches/tags to `main` and `v*` (and add required reviewers if desired).
+   - [ ] Add all 5 signing secrets listed above (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`).
 
 ---
 

@@ -11,6 +11,8 @@ workspace_storage/
 .env.*.local
 *.jks
 *.keystore
+*.p12
+*.pfx
 
 # Local test/tool artifacts
 .playwright-cli/

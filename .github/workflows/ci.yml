@@ -9,18 +9,24 @@ on:
     branches:
       - main
       - master
+      - 'dev/**'
+      - 'feature/**'
+      - 'fix/**'
+      - 'chore/**'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify-and-debug-build:
     name: Typecheck, Tests, Rules Lint, Web Build & Debug APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -49,6 +55,7 @@ jobs:
       - name: Install npm dependencies (reproducible npm ci)
         shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f package-lock.json ]; then
             echo "Error: package-lock.json is required for reproducible CI builds." >&2
             exit 1
@@ -58,6 +65,7 @@ jobs:
       - name: Type-check, run automated test suite, and lint Firestore rules
         shell: bash
         run: |
+          set -euo pipefail
           npm run lint
           npm test
           npx eslint firestore.rules
@@ -71,6 +79,19 @@ jobs:
         shell: bash
         run: npx cap sync android
 
+      - name: Verify Gradle release build fails closed without production signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ANDROID_KEYSTORE_PATH ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+          cd android
+          chmod +x gradlew
+          if ./gradlew assembleRelease --no-daemon >/tmp/gradle-unsigned-release.log 2>&1; then
+            echo "Error: assembleRelease unexpectedly succeeded without production signing configuration." >&2
+            exit 1
+          fi
+          echo "Verified: assembleRelease failed closed when production signing configuration is absent."
+
       - name: Run Android JVM unit tests & compile Debug APK
         shell: bash
         run: |
@@ -82,9 +103,25 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
+      - name: Verify exact CI Debug APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${DEBUG_APK}" ]; then
+            echo "Error: Expected CI debug APK not found or empty at ${DEBUG_APK}." >&2
+            exit 1
+          fi
+          mkdir -p ci-debug-artifact
+          cp "${DEBUG_APK}" "ci-debug-artifact/zmanager-ci-debug-${GITHUB_RUN_NUMBER}.apk"
+          (cd ci-debug-artifact && sha256sum "zmanager-ci-debug-${GITHUB_RUN_NUMBER}.apk" > SHA256SUMS.txt)
+
       - name: Upload clearly labeled CI Debug APK artifact (NOT a GitHub Release)
         uses: actions/upload-artifact@v4
         with:
           name: zmanager-debug-ci-apk-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: |
+            ci-debug-artifact/zmanager-ci-debug-${{ github.run_number }}.apk
+            ci-debug-artifact/SHA256SUMS.txt
           retention-days: 14
+          if-no-files-found: error

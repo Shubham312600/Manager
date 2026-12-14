@@ -8,8 +8,15 @@ def envVersionName = System.getenv("ANDROID_VERSION_NAME")
 def resolvedVersionName = (envVersionName != null && !envVersionName.trim().isEmpty())
     ? envVersionName.trim()
     : "2.5.0"
-def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-def hasReleaseKeystore = envKeystorePath != null && !envKeystorePath.trim().isEmpty() && file(envKeystorePath.trim()).exists()
+def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()
+def envKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+def envKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()
+def envKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+def hasKeystoreFile = envKeystorePath != null && !envKeystorePath.isEmpty() && file(envKeystorePath).isFile()
+def hasReleaseSigningConfig = hasKeystoreFile &&
+    envKeystorePassword != null && !envKeystorePassword.isEmpty() &&
+    envKeyAlias != null && !envKeyAlias.isEmpty() &&
+    envKeyPassword != null && !envKeyPassword.isEmpty()
 
 android {
     namespace "com.nexus.filemanager"
@@ -23,17 +30,19 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
-             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf2b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
     signingConfigs {
-        if (hasReleaseKeystore) {
+        if (hasReleaseSigningConfig) {
             release {
-                storeFile = file(envKeystorePath.trim())
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+                storeFile = file(envKeystorePath)
+                storePassword = envKeystorePassword
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
@@ -44,13 +53,44 @@ android {
         unitTests.returnDefaultValues = true
     }
     buildTypes {
+        debug {
+            // Debug builds stay completely isolated from production signing credentials.
+            debuggable true
+        }
         release {
-            if (hasReleaseKeystore) {
+            debuggable false
+            if (hasReleaseSigningConfig) {
                 signingConfig signingConfigs.release
             }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def releaseBuildRequested = taskGraph.allTasks.any { task ->
+        task.project == project && (
+            task.name.equalsIgnoreCase("assembleRelease") ||
+            task.name.equalsIgnoreCase("bundleRelease") ||
+            task.name.equalsIgnoreCase("packageRelease") ||
+            task.name.equalsIgnoreCase("signReleaseBundle")
+        )
+    }
+    if (releaseBuildRequested && !hasReleaseSigningConfig) {
+        def missingCategories = []
+        if (!hasKeystoreFile) {
+            missingCategories << "production keystore file"
+        }
+        if (envKeystorePassword == null || envKeystorePassword.isEmpty() ||
+            envKeyAlias == null || envKeyAlias.isEmpty() ||
+            envKeyPassword == null || envKeyPassword.isEmpty()) {
+            missingCategories << "production signing credentials"
+        }
+        throw new GradleException(
+            "Production release build blocked (fail-closed): missing or invalid ${missingCategories.join(' and ')}. " +
+            "Release builds never fall back to debug signing. Use './gradlew assembleDebug' for local/CI development builds."
+        )
     }
 }
 

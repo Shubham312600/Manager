@@ -1,8 +1,33 @@
-# Test & Verification Report — ZManager v2.4.0 (`versionCode 19`)
+# Test & Verification Report — ZManager
 
-> All results below reflect exact commands directly executed in this workspace after all `v2.4.0` Master File 3 (Tools & Utilities, APK Studio, Security, PDF Studio, Two-Way LAN, Local Version History & UX Expansion) changes were completed. No results are fabricated or inferred.
+## Current Verification — 2026-12-14 (`v2.5.0` / `versionCode 21`, Part 1: Release Safety & Repository Protection)
 
-## Executed Verification Commands
+> All results below reflect exact commands directly executed in `/app/applet` after Part 1 implementation changes. No results are fabricated or inferred.
+
+### Executed Verification Commands
+
+| Check | Exact Command Executed | Exit Code | Actual Result |
+| --- | --- | ---: | --- |
+| **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
+| **Full Automated Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **206 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including 12 new Part 1 release-policy tests in `src/lib/releasePolicy.test.ts` and updated workflow/Gradle checks in `src/lib/apkReleaseConfig.test.ts` |
+| **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
+| **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1938` modules transformed) |
+| **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, `@capacitor/status-bar`) |
+| **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** |
+
+### Not Run (Environment Constraints)
+- `npm ci` — Skipped destructive reinstall inside active container (`node_modules` already synchronized with `package-lock.json`); enforced in `.github/workflows/ci.yml` and `.github/workflows/android-apk-release.yml`.
+- `./gradlew testDebugUnitTest`, `./gradlew assembleDebug`, `./gradlew assembleRelease` (fail-closed check and signed build), `apksigner verify --verbose --print-certs`, and `aapt2 dump badging` — **Not run** because JDK (`java`), Gradle runtime, and Android SDK (`ANDROID_HOME`) are not installed in this Linux container (`BLOCKED BY EXTERNAL CONFIGURATION`).
+- Android Emulator & Physical Device QA — **Not run** because no emulator or physical Android device is attached to this container.
+- Live GitHub Releases / Branch Protection / Secrets inspection — **Not run** because `.git` metadata and `gh` CLI are absent in this container (`MANUAL ACTION REQUIRED`).
+
+---
+
+## Historical Verification Record — `v2.4.0` (`versionCode 19`)
+
+> Historical snapshot from `v2.4.0` Master File 3 verification.
+
+### Executed Verification Commands (`v2.4.0`)
 
 | Check | Exact Command Executed | Exit Code | Actual Result |
 | --- | --- | ---: | --- |

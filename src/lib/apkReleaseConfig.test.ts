@@ -118,7 +118,9 @@ test('Android Gradle project, FileProvider paths, and manifest are configured fo
     'versionCode must not use Groovy method-call parens with chained .toInteger() which evaluates to null'
   );
   assert.match(buildGradle, /signingConfigs\s*\{/);
-  assert.match(buildGradle, /if\s*\(hasReleaseKeystore\)/);
+  assert.match(buildGradle, /if\s*\(hasReleaseSigningConfig\)/);
+  assert.match(buildGradle, /gradle\.taskGraph\.whenReady/);
+  assert.match(buildGradle, /throw new GradleException/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PATH/);
   assert.match(buildGradle, /ANDROID_KEYSTORE_PASSWORD/);
   assert.match(buildGradle, /ANDROID_KEY_ALIAS/);
@@ -188,6 +190,11 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
     /softprops\/action-gh-release/,
     'CI workflow must NEVER publish a GitHub Release'
   );
+  assert.doesNotMatch(
+    ciWorkflow,
+    /secrets\.ANDROID_/,
+    'CI workflow must NEVER reference production signing secrets'
+  );
 
   const releaseWorkflow = readFile('.github/workflows/android-apk-release.yml');
   assert.doesNotMatch(
@@ -195,10 +202,18 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
     /publish-branch-release/,
     'Release workflow must not contain legacy publish-branch-release job'
   );
-  assert.match(releaseWorkflow, /branches:\s*\n\s*-\s*main/);
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /on:\s*\n\s*push:\s*\n\s*branches:/,
+    'Release workflow must NOT automatically publish releases on branch pushes'
+  );
   assert.match(releaseWorkflow, /tags:\s*\n\s*-\s*'v\*'/);
   assert.match(releaseWorkflow, /workflow_dispatch:/);
+  assert.match(releaseWorkflow, /confirm_production_release:/);
+  assert.match(releaseWorkflow, /environment:\s*production-android-release/);
+  assert.match(releaseWorkflow, /contents:\s*read/);
   assert.match(releaseWorkflow, /contents:\s*write/);
+  assert.match(releaseWorkflow, /ANDROID_SIGNING_CERT_SHA256/);
   assert.match(releaseWorkflow, /android-actions\/setup-android@v3/);
   assert.match(releaseWorkflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
   assert.match(releaseWorkflow, /npm ci/);
@@ -209,12 +224,22 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
   assert.match(releaseWorkflow, /verify --verbose --print-certs/);
   assert.match(releaseWorkflow, /aapt2/);
   assert.match(releaseWorkflow, /SHA256SUMS\.txt/);
+  assert.match(releaseWorkflow, /VERIFICATION_REPORT\.txt/);
   assert.match(releaseWorkflow, /CHANGELOG\.md/);
   assert.match(releaseWorkflow, /README\.md/);
   assert.match(releaseWorkflow, /softprops\/action-gh-release@v2/);
-  assert.match(releaseWorkflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
+  assert.match(releaseWorkflow, /tr -d '\[:space:\]' \| base64 --decode/);
   assert.match(releaseWorkflow, /zmanager-\$\{ANDROID_VERSION_NAME\}-release\.apk/);
-  assert.match(releaseWorkflow, /zmanager-\$\{ANDROID_VERSION_NAME\}-debug\.apk/);
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /-debug\.apk/i,
+    'Release workflow must never fall back to or publish a Debug APK'
+  );
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /assembleDebug/,
+    'Release workflow must never invoke assembleDebug'
+  );
   assert.doesNotMatch(
     releaseWorkflow,
     /keytool -genkeypair/,
@@ -234,6 +259,8 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /workspace_data\//);
   assert.match(gitignore, /\*\.jks/);
   assert.match(gitignore, /\*\.keystore/);
+  assert.match(gitignore, /\*\.p12/);
+  assert.match(gitignore, /\*\.pfx/);
 });
 
 test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 76 Tools are configured', () => {
