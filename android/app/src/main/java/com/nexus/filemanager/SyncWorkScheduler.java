@@ -79,10 +79,13 @@ public final class SyncWorkScheduler {
             boolean unmeteredOnly = config.optBoolean("requiresUnmeteredNetwork", true);
             boolean batteryNotLow = config.optBoolean("requiresBatteryNotLow", true);
             boolean chargingOnly = config.optBoolean("requiresCharging", false);
+            String accountId = config.optString("accountId", "").trim();
             String localPath = config.optString("localPath", "").trim();
             String localTreeUri = config.optString("localTreeUri", "").trim();
             String remoteEndpointUrl = config.optString("remoteEndpointUrl", "").trim();
             String direction = config.optString("direction", "two_way").trim();
+            String conflictPolicy = config.optString("conflictPolicy", "keep_both").trim();
+            String syncMode = config.optString("syncMode", BackgroundSyncWorker.MODE_SYNC).trim();
 
             if ("cloud_webdav".equals(providerId)) {
                 String urlErr = BackgroundSyncWorker.validateRemoteSyncEndpoint(remoteEndpointUrl);
@@ -93,13 +96,17 @@ public final class SyncWorkScheduler {
                 }
             }
 
+            // Never place passwords, tokens, or encryption keys in WorkManager input Data
             Data inputData = new Data.Builder()
                 .putString(BackgroundSyncWorker.KEY_JOB_ID, jobId)
                 .putString(BackgroundSyncWorker.KEY_PROVIDER_ID, providerId)
+                .putString(BackgroundSyncWorker.KEY_ACCOUNT_ID, accountId)
                 .putString(BackgroundSyncWorker.KEY_LOCAL_PATH, localPath)
                 .putString(BackgroundSyncWorker.KEY_LOCAL_TREE_URI, localTreeUri)
                 .putString(BackgroundSyncWorker.KEY_REMOTE_ENDPOINT_URL, remoteEndpointUrl)
                 .putString(BackgroundSyncWorker.KEY_DIRECTION, direction)
+                .putString(BackgroundSyncWorker.KEY_CONFLICT_POLICY, conflictPolicy)
+                .putString(BackgroundSyncWorker.KEY_SYNC_MODE, syncMode)
                 .build();
 
             Constraints constraints = buildConstraints(unmeteredOnly, batteryNotLow, chargingOnly);
@@ -152,10 +159,13 @@ public final class SyncWorkScheduler {
             boolean unmeteredOnly = config.optBoolean("requiresUnmeteredNetwork", false);
             boolean batteryNotLow = config.optBoolean("requiresBatteryNotLow", false);
             boolean chargingOnly = config.optBoolean("requiresCharging", false);
+            String accountId = config.optString("accountId", "").trim();
             String localPath = config.optString("localPath", "").trim();
             String localTreeUri = config.optString("localTreeUri", "").trim();
             String remoteEndpointUrl = config.optString("remoteEndpointUrl", "").trim();
             String direction = config.optString("direction", "two_way").trim();
+            String conflictPolicy = config.optString("conflictPolicy", "keep_both").trim();
+            String syncMode = config.optString("syncMode", BackgroundSyncWorker.MODE_SYNC).trim();
 
             if ("cloud_webdav".equals(providerId)) {
                 String urlErr = BackgroundSyncWorker.validateRemoteSyncEndpoint(remoteEndpointUrl);
@@ -166,13 +176,17 @@ public final class SyncWorkScheduler {
                 }
             }
 
+            // Never place passwords, tokens, or encryption keys in WorkManager input Data
             Data inputData = new Data.Builder()
                 .putString(BackgroundSyncWorker.KEY_JOB_ID, jobId)
                 .putString(BackgroundSyncWorker.KEY_PROVIDER_ID, providerId)
+                .putString(BackgroundSyncWorker.KEY_ACCOUNT_ID, accountId)
                 .putString(BackgroundSyncWorker.KEY_LOCAL_PATH, localPath)
                 .putString(BackgroundSyncWorker.KEY_LOCAL_TREE_URI, localTreeUri)
                 .putString(BackgroundSyncWorker.KEY_REMOTE_ENDPOINT_URL, remoteEndpointUrl)
                 .putString(BackgroundSyncWorker.KEY_DIRECTION, direction)
+                .putString(BackgroundSyncWorker.KEY_CONFLICT_POLICY, conflictPolicy)
+                .putString(BackgroundSyncWorker.KEY_SYNC_MODE, syncMode)
                 .build();
 
             Constraints constraints = buildConstraints(unmeteredOnly, batteryNotLow, chargingOnly);
@@ -314,6 +328,11 @@ public final class SyncWorkScheduler {
                         if (outErrCode != null) item.put("errorCode", outErrCode);
                         if (outErrMsg != null) item.put("errorMessage", outErrMsg);
                         item.put("itemsProcessed", out.getInt(BackgroundSyncWorker.KEY_ITEMS_PROCESSED, 0));
+                        item.put("uploadedCount", out.getInt(BackgroundSyncWorker.KEY_UPLOADED_COUNT, 0));
+                        item.put("downloadedCount", out.getInt(BackgroundSyncWorker.KEY_DOWNLOADED_COUNT, 0));
+                        item.put("verifiedCount", out.getInt(BackgroundSyncWorker.KEY_VERIFIED_COUNT, 0));
+                        item.put("conflictCount", out.getInt(BackgroundSyncWorker.KEY_CONFLICT_COUNT, 0));
+                        item.put("failedCount", out.getInt(BackgroundSyncWorker.KEY_FAILED_COUNT, 0));
                     } else {
                         item.put("state", auditObj != null
                             ? auditObj.optString("lastStatus", "unknown").toLowerCase(Locale.US)
@@ -322,6 +341,11 @@ public final class SyncWorkScheduler {
                         item.put("progressPercent", 0);
                         item.put("progressStage", "");
                         item.put("itemsProcessed", auditObj != null ? auditObj.optInt("itemsProcessed", 0) : 0);
+                        item.put("uploadedCount", auditObj != null ? auditObj.optInt("uploadedCount", 0) : 0);
+                        item.put("downloadedCount", auditObj != null ? auditObj.optInt("downloadedCount", 0) : 0);
+                        item.put("verifiedCount", auditObj != null ? auditObj.optInt("verifiedCount", 0) : 0);
+                        item.put("conflictCount", auditObj != null ? auditObj.optInt("conflictCount", 0) : 0);
+                        item.put("failedCount", auditObj != null ? auditObj.optInt("failedCount", 0) : 0);
                     }
 
                     if (auditObj != null) {

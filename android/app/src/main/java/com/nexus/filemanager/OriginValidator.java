@@ -178,6 +178,38 @@ public final class OriginValidator {
         return isDebugBuild && DEVELOPMENT_ONLY_ORIGINS.contains(parsed);
     }
 
+    /**
+     * Enforces BOTH the WebViewClient navigation/redirect trust guard AND the live WebView URL.
+     * Prevents race conditions during redirects or untrusted navigations where webView.getUrl()
+     * has not yet transitioned away from a previously trusted origin.
+     */
+    public static boolean evaluateBridgeOriginTrust(
+        boolean navigationGuardTrusted,
+        String liveUrl,
+        boolean isDebugBuild
+    ) {
+        if (!navigationGuardTrusted) {
+            return false;
+        }
+        return isTrustedOrigin(liveUrl, isDebugBuild);
+    }
+
+    /**
+     * Restricts WebView top-level navigation to trusted first-party origins or clean HTTPS URLs
+     * (e.g. OAuth sign-in pages), explicitly blocking file://, content://, data:, javascript:,
+     * intent:, blob:, embedded credentials, control characters, and plain HTTP to untrusted hosts.
+     */
+    public static boolean isAllowedNavigationUrl(String rawUrl, boolean isDebugBuild) {
+        if (isTrustedOrigin(rawUrl, isDebugBuild)) {
+            return true;
+        }
+        OriginTuple parsed = parseOrigin(rawUrl);
+        if (parsed == null) {
+            return false;
+        }
+        return "https".equals(parsed.scheme);
+    }
+
     public static Set<OriginTuple> getProductionOrigins() {
         return PRODUCTION_ORIGINS;
     }

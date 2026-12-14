@@ -6,11 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import mime from 'mime-types';
-import type { LanShareStatus } from '../../src/types/fileManager';
+import type { LanShareMode, LanShareStatus } from '../../src/types/fileManager';
 import { INTERNAL_ROOT, normalizeRelPath } from './storageService';
 import { assertRealPathWithinRoot, buildContentDisposition, resolveSafeSubpath } from './security';
 
-export type { LanShareStatus };
+export type { LanShareMode, LanShareStatus };
 
 const MAX_URL_LENGTH = 2048;
 const MAX_HEADER_COUNT = 32;
@@ -20,7 +20,8 @@ const HEADER_READ_TIMEOUT_MS = 5000;
 const TRANSFER_IDLE_TIMEOUT_MS = 30000;
 const IDLE_EXPIRY_MS = 15 * 60 * 1000;
 const MAX_DOWNLOAD_FILE_BYTES = 512 * 1024 * 1024; // 512 MB cap
-const MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024; // 50 MB upload cap in opt-in two-way receive mode
+const MAX_UPLOAD_FILE_BYTES = 256 * 1024 * 1024; // 256 MB streaming upload cap in receive/two-way modes
+const MAX_CONCURRENT_UPLOADS = 3;
 const DIRECTORY_PAGE_SIZE = 100;
 const MAX_DIRECTORY_SCAN = 2000;
 const MAX_TRACKED_PEERS = 32;
@@ -53,10 +54,13 @@ const EXCLUDED_IFACE_PREFIXES = [
 const PREFERRED_LAN_IFACE_PREFIXES = ['wlan', 'swlan', 'wifi', 'ap', 'eth', 'en'];
 
 const UNENCRYPTED_WARNING_RO =
-  'HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi/LAN network. Read-only mode; access token rotates on every start and is revoked immediately on stop.';
+  'HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi/LAN network. Send-only (read-only) mode; access token rotates on every start and is revoked immediately on stop.';
+
+const UNENCRYPTED_WARNING_RECEIVE =
+  'HTTP LAN Share is unencrypted in Receive-Only mode. Downloads and directory browsing are disabled; authenticated peers may upload files (≤256 MB, non-overwriting) into the selected folder.';
 
 const UNENCRYPTED_WARNING_RW =
-  'HTTP LAN Share is unencrypted with Two-Way Receive (browser upload) explicitly enabled. Uploads are restricted strictly to the selected subfolder with 50 MB per-file cap and non-overwriting collision renaming.';
+  'HTTP LAN Share is unencrypted in Two-Way mode (download + authenticated upload). Uploads are restricted strictly to the selected subfolder with a 256 MB per-file cap and non-overwriting collision renaming.';
 
 interface LanCandidateInterface {
   name: string;
@@ -74,7 +78,10 @@ interface ActiveShareState {
   bindMode: 'interface_bound' | 'loopback_only';
   port: number;
   token: string;
+  mode: LanShareMode;
   allowUpload: boolean;
+  allowDownload: boolean;
+  activeUploads: number;
   startedAt: number;
   expiresAt: number;
   lastActivityAt: number;
@@ -85,6 +92,17 @@ interface ActiveShareState {
   expiryTimer: NodeJS.Timeout;
   idleTimer: NodeJS.Timeout;
   authFailures: Map<string, { count: number; windowStart: number }>;
+}
+
+function normalizeLanShareMode(mode?: string, allowUpload?: boolean): LanShareMode {
+  if (mode) {
+    const lower = mode.trim().toLowerCase();
+    if (lower === 'send_only' || lower === 'read_only') return 'send_only';
+    if (lower === 'receive_only') return 'receive_only';
+    if (lower === 'two_way') return 'two_way';
+    throw new Error('Invalid LAN Share mode. Expected send_only, receive_only, or two_way.');
+  }
+  return allowUpload ? 'two_way' : 'send_only';
 }
 
 let activeShare: ActiveShareState | null = null;
@@ -225,6 +243,7 @@ export function getLanShareStatus(): LanShareStatus {
       activeInterface: null,
       bindAddress: null,
       bindMode: 'stopped',
+      mode: 'send_only',
       readOnly: true,
       allowUpload: false,
       unencryptedWarning: UNENCRYPTED_WARNING_RO,
@@ -257,6 +276,7 @@ export function getLanShareStatus(): LanShareStatus {
         activeInterface: null,
         bindAddress: null,
         bindMode: 'stopped',
+        mode: 'send_only',
         readOnly: true,
         allowUpload: false,
         unencryptedWarning: UNENCRYPTED_WARNING_RO,
@@ -270,6 +290,12 @@ export function getLanShareStatus(): LanShareStatus {
   const primaryUrl = `http://${activeShare.bindAddress}:${activeShare.port}/?token=${encodeURIComponent(
     activeShare.token
   )}`;
+  const warning =
+    activeShare.mode === 'receive_only'
+      ? UNENCRYPTED_WARNING_RECEIVE
+      : activeShare.mode === 'two_way'
+        ? UNENCRYPTED_WARNING_RW
+        : UNENCRYPTED_WARNING_RO;
   return {
     active: true,
     folderPath: activeShare.folderRel,
@@ -286,9 +312,10 @@ export function getLanShareStatus(): LanShareStatus {
     activeInterface: activeShare.activeInterface,
     bindAddress: activeShare.bindAddress,
     bindMode: activeShare.bindMode,
+    mode: activeShare.mode,
     readOnly: !activeShare.allowUpload,
     allowUpload: activeShare.allowUpload,
-    unencryptedWarning: activeShare.allowUpload ? UNENCRYPTED_WARNING_RW : UNENCRYPTED_WARNING_RO,
+    unencryptedWarning: warning,
     lifecyclePolicy: 'foreground_session_with_ttl_and_idle_expiry',
     idleTimeoutMinutes: Math.round(IDLE_EXPIRY_MS / 60000),
     networkChanged: false,
@@ -328,12 +355,17 @@ export async function startLanShare(options: {
   folderRelPath: string;
   port?: number;
   ttlMinutes?: number;
+  mode?: LanShareMode;
   allowUpload?: boolean;
   bindHostOverride?: '127.0.0.1';
 }): Promise<LanShareStatus> {
   if (activeShare) {
     await stopLanShare();
   }
+
+  const mode = normalizeLanShareMode(options.mode, options.allowUpload);
+  const allowUpload = mode === 'receive_only' || mode === 'two_way';
+  const allowDownload = mode === 'send_only' || mode === 'two_way';
 
   const rawFolder = (options.folderRelPath || '').trim();
   const folderRel = normalizeRelPath(rawFolder);
@@ -376,7 +408,6 @@ export async function startLanShare(options: {
   }
 
   const ttlMinutes = Math.max(1, Math.min(120, Math.floor(Number(options.ttlMinutes || 15))));
-  const allowUpload = Boolean(options.allowUpload);
   const token = crypto.randomBytes(24).toString('base64url');
   const startedAt = Date.now();
   const expiresAt = startedAt + ttlMinutes * 60 * 1000;
@@ -443,7 +474,8 @@ export async function startLanShare(options: {
       const queryToken = urlObj.searchParams.get('token') || '';
       const authHeader = req.headers.authorization || '';
       const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const suppliedToken = bearerToken || queryToken;
+      const headerToken = typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'].trim() : '';
+      const suppliedToken = bearerToken || headerToken || queryToken;
 
       if (!suppliedToken || !constantTimeTokenEquals(state.token, suppliedToken)) {
         recordAuthFailure(state, clientIp);
@@ -460,14 +492,21 @@ export async function startLanShare(options: {
       res.setHeader('Referrer-Policy', 'no-referrer');
       res.setHeader('X-Frame-Options', 'DENY');
 
-      // Opt-in Two-Way Receive endpoint: POST /upload?token=...&name=...
+      // Opt-in Receive / Two-Way endpoint: POST /upload?name=... (or X-File-Name header)
       if (method === 'POST') {
         if (!state.allowUpload || urlObj.pathname !== '/upload') {
           res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET, HEAD' });
           res.end('Method Not Allowed');
           return;
         }
-        const safeName = sanitizeUploadFileName(urlObj.searchParams.get('name') || '');
+        const rawHeaderName = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : '';
+        let decodedHeaderName = rawHeaderName;
+        try {
+          if (rawHeaderName) decodedHeaderName = decodeURIComponent(rawHeaderName);
+        } catch {
+          // keep raw
+        }
+        const safeName = sanitizeUploadFileName(urlObj.searchParams.get('name') || decodedHeaderName || '');
         if (!safeName) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: 'Invalid or missing file name.' }));
@@ -477,53 +516,77 @@ export async function startLanShare(options: {
         const declaredLength = Number(req.headers['content-length'] || 0);
         if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_FILE_BYTES) {
           res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Uploaded file exceeds 50 MB LAN receive cap.' }));
+          res.end(JSON.stringify({ error: 'Uploaded file exceeds 256 MB LAN receive cap.' }));
           return;
         }
 
+        if (state.activeUploads >= MAX_CONCURRENT_UPLOADS) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Too many concurrent uploads in progress. Retry shortly.' }));
+          return;
+        }
+
+        state.activeUploads++;
         const tmpPath = path.join(state.folderFull, `.zlan_upload_${crypto.randomUUID()}.tmp`);
+        const hasher = crypto.createHash('sha256');
         let receivedBytes = 0;
         let aborted = false;
 
-        await new Promise<void>((resolve, reject) => {
-          const ws = fs.createWriteStream(tmpPath, { flags: 'wx' });
-          req.on('data', (chunk: Buffer) => {
-            if (aborted) return;
-            receivedBytes += chunk.byteLength;
-            if (activeShare === state) {
-              state.lastActivityAt = Date.now();
-            }
-            if (receivedBytes > MAX_UPLOAD_FILE_BYTES) {
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const ws = fs.createWriteStream(tmpPath, { flags: 'wx' });
+            req.on('data', (chunk: Buffer) => {
+              if (aborted) return;
+              receivedBytes += chunk.byteLength;
+              if (activeShare === state) {
+                state.lastActivityAt = Date.now();
+              }
+              if (receivedBytes > MAX_UPLOAD_FILE_BYTES) {
+                aborted = true;
+                ws.destroy();
+                req.pause();
+                reject(new Error('PAYLOAD_TOO_LARGE'));
+                return;
+              }
+              hasher.update(chunk);
+              ws.write(chunk);
+            });
+            req.on('end', () => {
+              if (!aborted) ws.end();
+            });
+            req.on('error', (err) => {
               aborted = true;
               ws.destroy();
-              req.pause();
-              reject(new Error('PAYLOAD_TOO_LARGE'));
-              return;
-            }
-            ws.write(chunk);
+              reject(err);
+            });
+            ws.on('finish', resolve);
+            ws.on('error', reject);
           });
-          req.on('end', () => {
-            if (!aborted) ws.end();
-          });
-          req.on('error', (err) => {
-            aborted = true;
-            ws.destroy();
-            reject(err);
-          });
-          ws.on('finish', resolve);
-          ws.on('error', reject);
-        }).catch(async (err: Error) => {
+        } catch (err) {
+          state.activeUploads = Math.max(0, state.activeUploads - 1);
           await fsp.unlink(tmpPath).catch(() => {});
-          if (err.message === 'PAYLOAD_TOO_LARGE') {
+          if (err instanceof Error && err.message === 'PAYLOAD_TOO_LARGE') {
             res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ error: 'Uploaded file exceeds 50 MB LAN receive cap.' }));
+            res.end(JSON.stringify({ error: 'Uploaded file exceeds 256 MB LAN receive cap.' }));
             return;
           }
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: 'Upload interrupted.' }));
-        });
+          return;
+        }
 
-        if (res.headersSent) return;
+        state.activeUploads = Math.max(0, state.activeUploads - 1);
+        const actualSha256 = hasher.digest('hex');
+        const expectedSha256 =
+          typeof req.headers['x-content-sha256'] === 'string'
+            ? req.headers['x-content-sha256'].trim().toLowerCase()
+            : '';
+        if (expectedSha256 && expectedSha256 !== actualSha256) {
+          await fsp.unlink(tmpPath).catch(() => {});
+          res.writeHead(422, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Uploaded file SHA-256 integrity verification failed.' }));
+          return;
+        }
 
         const destFull = await resolveNonOverwritingDest(state.folderFull, safeName);
         await assertRealPathWithinRoot(state.folderFull, path.dirname(destFull));
@@ -535,13 +598,19 @@ export async function startLanShare(options: {
             ok: true,
             savedName: path.basename(destFull),
             bytes: receivedBytes,
+            sha256: actualSha256,
           })
         );
         return;
       }
 
       if (urlObj.pathname === '/download') {
-        const relFile = normalizeRelPath(urlObj.searchParams.get('file') || '');
+        if (!state.allowDownload) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Downloads are disabled in receive-only mode.');
+          return;
+        }
+        const relFile = normalizeRelPath(urlObj.searchParams.get('file') || urlObj.searchParams.get('path') || '');
         if (!relFile) {
           res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Missing file parameter.');
@@ -588,6 +657,50 @@ export async function startLanShare(options: {
         stream.on('error', () => res.destroy());
         res.on('close', () => stream.destroy());
         stream.pipe(res);
+        return;
+      }
+
+      if (!state.allowDownload) {
+        if (urlObj.pathname === '/browse') {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Directory browsing is disabled in receive-only mode.');
+          return;
+        }
+        const receiveHtml = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZManager LAN Receive</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}
+h1{font-size:20px;margin-bottom:4px}p{color:#475569;font-size:13px}</style></head>
+<body><h1>ZManager LAN Receive-Only Drop Box</h1>
+<p>Destination folder: ${escapeHtml(state.folderRel)} (receive-only mode — downloads and folder listing are disabled; token-protected unencrypted HTTP on local LAN)</p>
+<section style="background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:14px 16px;margin-top:16px">
+  <div style="font-weight:700;font-size:14px;margin-bottom:6px">Send File to Device (Max 256 MB)</div>
+  <input id="f" type="file" style="font-size:13px">
+  <button id="b" type="button" style="margin-left:8px;padding:6px 12px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:600;cursor:pointer">Upload</button>
+  <div id="st" style="font-size:12px;color:#475569;margin-top:6px"></div>
+  <script>
+    document.getElementById('b').onclick = async function() {
+      var fi = document.getElementById('f');
+      var st = document.getElementById('st');
+      if (!fi.files || !fi.files[0]) { st.textContent = 'Select a file first.'; return; }
+      var file = fi.files[0];
+      st.textContent = 'Uploading ' + file.name + '...';
+      try {
+        var res = await fetch('/upload?name=' + encodeURIComponent(file.name), {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + ${JSON.stringify(state.token)} },
+          body: file
+        });
+        var data = await res.json();
+        if (!res.ok) { st.textContent = 'Error: ' + (data.error || res.status); return; }
+        st.textContent = 'Saved as ' + data.savedName + ' (' + data.bytes + ' bytes).';
+        fi.value = '';
+      } catch (e) { st.textContent = 'Upload failed.'; }
+    };
+  </script>
+</section></body></html>`;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(method === 'HEAD' ? undefined : receiveHtml);
         return;
       }
 
@@ -755,7 +868,10 @@ ${uploadSection}<ul>${parentRow}${rows.join('') || '<li><span>This folder is emp
     bindMode,
     port: actualPort,
     token,
+    mode,
     allowUpload,
+    allowDownload,
+    activeUploads: 0,
     startedAt,
     expiresAt,
     lastActivityAt: startedAt,

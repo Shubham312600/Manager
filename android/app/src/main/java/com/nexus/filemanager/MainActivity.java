@@ -2,6 +2,7 @@ package com.nexus.filemanager;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -17,6 +18,7 @@ import android.graphics.Canvas;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -30,6 +32,7 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -165,7 +168,12 @@ public class MainActivity extends BridgeActivity {
             settings.setAllowContentAccess(false);
             settings.setAllowFileAccessFromFileURLs(false);
             settings.setAllowUniversalAccessFromFileURLs(false);
+            settings.setGeolocationEnabled(false);
+            settings.setSaveFormData(false);
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                settings.setSafeBrowsingEnabled(true);
+            }
 
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
@@ -179,9 +187,9 @@ public class MainActivity extends BridgeActivity {
 
     /**
      * Wraps Capacitor's BridgeWebViewClient so every navigation and redirect immediately
-     * updates navigationOriginTrusted. While navigating to external HTTPS pages (such as
-     * Google OAuth redirect flows), navigation proceeds normally while native bridge calls
-     * are strictly blocked until returning to a trusted first-party origin.
+     * updates navigationOriginTrusted, blocks unsafe URL schemes, and cancels SSL errors.
+     * External HTTPS pages (such as Google OAuth sign-in) can navigate while native bridge
+     * access stays strictly denied until returning to a trusted first-party origin.
      */
     private class OriginGuardingWebViewClient extends BridgeWebViewClient {
         OriginGuardingWebViewClient(Bridge bridge) {
@@ -191,11 +199,12 @@ public class MainActivity extends BridgeActivity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri url = request != null ? request.getUrl() : null;
-            if (url != null) {
-                navigationOriginTrusted.set(isOriginStringTrusted(url.toString()));
-            } else {
+            String rawUrl = url != null ? url.toString() : null;
+            if (!OriginValidator.isAllowedNavigationUrl(rawUrl, BuildConfig.DEBUG)) {
                 navigationOriginTrusted.set(false);
+                return true;
             }
+            navigationOriginTrusted.set(isOriginStringTrusted(rawUrl));
             return super.shouldOverrideUrlLoading(view, request);
         }
 
@@ -215,6 +224,14 @@ public class MainActivity extends BridgeActivity {
         public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
             navigationOriginTrusted.set(isOriginStringTrusted(url));
             super.doUpdateVisitedHistory(view, url, isReload);
+        }
+
+        @Override
+        public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+            navigationOriginTrusted.set(false);
+            if (handler != null) {
+                handler.cancel();
+            }
         }
     }
 
@@ -271,11 +288,16 @@ public class MainActivity extends BridgeActivity {
     }
 
     /**
-     * Strictly verifies BOTH the navigation trust guard and the live WebView URL on the UI
+     * Strictly verifies BOTH the navigation trust guard AND the live WebView URL on the UI
      * thread before allowing any @JavascriptInterface call to proceed.
      */
     private boolean isTrustedWebViewOrigin() {
+        if (isFinishing() || isDestroyed()) return false;
         if (this.bridge == null || this.bridge.getWebView() == null) return false;
+        boolean navGuardTrusted = navigationOriginTrusted.get();
+        if (!navGuardTrusted) {
+            return false;
+        }
         WebView webView = this.bridge.getWebView();
         AtomicReference<String> urlRef = new AtomicReference<>(null);
         CountDownLatch latch = new CountDownLatch(1);
@@ -294,9 +316,15 @@ public class MainActivity extends BridgeActivity {
             Thread.currentThread().interrupt();
             return false;
         }
-        boolean liveTrusted = isOriginStringTrusted(urlRef.get());
-        navigationOriginTrusted.set(liveTrusted);
-        return liveTrusted;
+        boolean trusted = OriginValidator.evaluateBridgeOriginTrust(
+            navGuardTrusted,
+            urlRef.get(),
+            BuildConfig.DEBUG
+        );
+        if (!trusted) {
+            navigationOriginTrusted.set(false);
+        }
+        return trusted;
     }
 
     private boolean hasAllFilesAccessInternal() {
@@ -1871,8 +1899,14 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String startLanShare(String folderPath, int port, int ttlMinutes) {
             if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return startLanShareWithMode(folderPath, port, ttlMinutes, LanShareServer.MODE_SEND_ONLY);
+        }
+
+        @JavascriptInterface
+        public String startLanShareWithMode(String folderPath, int port, int ttlMinutes, String mode) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
             String clean = folderPath != null ? folderPath.trim() : "";
-            // Security requirement (§1.3): NEVER expose the entire storage root by default
+            // Security requirement: NEVER expose the entire storage root by default
             if (clean.isEmpty() || "/".equals(clean) || ".".equals(clean)) {
                 return errorJson(
                     "SCOPE_REQUIRED",
@@ -1890,7 +1924,11 @@ public class MainActivity extends BridgeActivity {
                 );
             }
             try {
-                return lanShareServer.start(target, clean, port, ttlMinutes).toString();
+                JSONObject status = lanShareServer.start(target, clean, port, ttlMinutes, mode);
+                JSONObject wrapper = new JSONObject();
+                wrapper.put("ok", true);
+                wrapper.put("status", status);
+                return wrapper.toString();
             } catch (IllegalStateException noLan) {
                 return errorJson("NO_LAN_INTERFACE", noLan.getMessage());
             } catch (IllegalArgumentException invalidArg) {
@@ -1903,13 +1941,64 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String stopLanShare() {
             if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
-            return lanShareServer.stop().toString();
+            try {
+                JSONObject wrapper = new JSONObject();
+                wrapper.put("ok", true);
+                wrapper.put("status", lanShareServer.stop());
+                return wrapper.toString();
+            } catch (Exception e) {
+                return errorJson("LAN_STOP_FAILED", "Unable to stop LAN Share server.");
+            }
         }
 
         @JavascriptInterface
         public String getLanShareStatus() {
             if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
-            return lanShareServer.getStatus().toString();
+            try {
+                JSONObject wrapper = new JSONObject();
+                wrapper.put("ok", true);
+                wrapper.put("status", lanShareServer.getStatus());
+                return wrapper.toString();
+            } catch (Exception e) {
+                return errorJson("LAN_STATUS_FAILED", "Unable to query LAN Share status.");
+            }
+        }
+
+        @JavascriptInterface
+        public String getVaultDeviceSecurityStatus() {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            try {
+                KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                boolean deviceSecure = km != null && km.isDeviceSecure();
+                PackageManager pm = getPackageManager();
+                boolean biometricHardware = pm != null && (
+                    pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+                        || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            && (pm.hasSystemFeature(PackageManager.FEATURE_FACE)
+                                || pm.hasSystemFeature(PackageManager.FEATURE_IRIS)))
+                );
+                boolean keystoreAvailable = false;
+                try {
+                    java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+                    ks.load(null);
+                    keystoreAvailable = true;
+                } catch (Exception ignored) {}
+
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("deviceScreenLockEnabled", deviceSecure);
+                out.put("biometricHardwarePresent", biometricHardware);
+                out.put("androidKeystoreAvailable", keystoreAvailable);
+                out.put(
+                    "summary",
+                    keystoreAvailable && deviceSecure
+                        ? "AndroidKeyStore and device lock screen are active. Vault files remain independently encrypted with AES-256-GCM + passphrase (zero bypasses)."
+                        : "Vault files are encrypted with AES-256-GCM + per-file passphrase. Enable Android screen lock for hardware-backed device credential protection."
+                );
+                return out.toString();
+            } catch (Exception e) {
+                return errorJson("VAULT_STATUS_FAILED", "Unable to inspect Android device security status.");
+            }
         }
     }
 }

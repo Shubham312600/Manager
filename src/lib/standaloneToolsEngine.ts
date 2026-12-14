@@ -35,17 +35,31 @@ import {
 } from './standaloneStorage';
 
 const VAULT_DIR = '.zmanager_vault';
+const VAULT_MANIFEST_PATH = '.zmanager_vault/.vault_index.json';
 const VAULT_INDEX_KEY = 'zmanager_standalone_vault_index_v1';
+const MAX_STANDALONE_VAULT_FILE_BYTES = 50 * 1024 * 1024; // 50 MB WebCrypto memory cap
+const MAX_STANDALONE_APK_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB APK inspection cap
 const vaultMemoryFallback = new Map<string, string>();
 
 interface StandaloneVaultRecord {
   id: string;
   label: string;
   originalName: string;
+  originalPath?: string;
   vaultFileName: string;
   encryptedBytes: number;
+  ciphertextSha256?: string;
+  originalSha256?: string;
+  recoveredOrphan?: boolean;
   createdAt: number;
   algorithm: 'AES-256-GCM';
+}
+
+export interface VaultLockFaultHooks {
+  failAfterEncrypt?: boolean;
+  failOnTempWrite?: boolean;
+  failOnCiphertextVerify?: boolean;
+  failOnIndexWrite?: boolean;
 }
 
 function loadVaultIndex(): StandaloneVaultRecord[] {
@@ -72,12 +86,30 @@ function saveVaultIndex(items: StandaloneVaultRecord[]): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(VAULT_INDEX_KEY, raw);
+      vaultMemoryFallback.set(VAULT_INDEX_KEY, raw);
       return;
     }
   } catch {
     // fallback
   }
   vaultMemoryFallback.set(VAULT_INDEX_KEY, raw);
+}
+
+async function persistVaultManifestFile(items: StandaloneVaultRecord[]): Promise<void> {
+  await standaloneMkdir(VAULT_DIR);
+  const raw = JSON.stringify(items, null, 2);
+  await standaloneWriteBytes(VAULT_MANIFEST_PATH, new TextEncoder().encode(raw), { asUtf8Text: true });
+}
+
+async function readVaultManifestFile(): Promise<StandaloneVaultRecord[]> {
+  try {
+    if (!(await standalonePathExists(VAULT_MANIFEST_PATH))) return [];
+    const bytes = await standaloneReadBytes(VAULT_MANIFEST_PATH);
+    const parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 function makeToolId(prefix: string): string {
@@ -1221,6 +1253,11 @@ export const standaloneToolsApi = {
   },
 
   async toolsAnalyzeApkUpload(file: File) {
+    if (file.size > MAX_STANDALONE_APK_UPLOAD_BYTES) {
+      throw new Error(
+        `APK file exceeds the ${Math.round(MAX_STANDALONE_APK_UPLOAD_BYTES / (1024 * 1024))} MB on-device analysis limit.`
+      );
+    }
     const bytes = new Uint8Array(await file.arrayBuffer());
     const report = await analyzeApkBytes(file.name, bytes);
     return { report };
@@ -1323,6 +1360,7 @@ export const standaloneToolsApi = {
     password: string;
     label?: string;
     removeOriginal?: boolean;
+    _faultHooks?: VaultLockFaultHooks;
   }): Promise<{
     item: {
       id: string;
@@ -1330,12 +1368,40 @@ export const standaloneToolsApi = {
       encryptedBytes: number;
       createdAt: number;
       algorithm: 'AES-256-GCM';
+      ciphertextSha256?: string;
     };
   }> {
+    const hooks = payload._faultHooks;
     const cleanSource = standaloneNormalizePath(payload.sourcePath);
+    if (!cleanSource) throw new Error('Source file path is required.');
     const originalName = standaloneGetBaseName(cleanSource);
+    const stat = await standaloneStatPath(cleanSource).catch(() => null);
+    if (stat && stat.isDirectory) {
+      throw new Error('Only regular files can be locked into the Secure Vault.');
+    }
+    if (stat && stat.size > MAX_STANDALONE_VAULT_FILE_BYTES) {
+      throw new Error(
+        `Vault file exceeds the ${Math.round(MAX_STANDALONE_VAULT_FILE_BYTES / (1024 * 1024))} MB browser/on-device encryption memory cap.`
+      );
+    }
+
     const plain = await standaloneReadBytes(cleanSource);
-    const envelope = JSON.stringify({ originalName, createdAt: Date.now() });
+    if (plain.byteLength > MAX_STANDALONE_VAULT_FILE_BYTES) {
+      throw new Error(
+        `Vault file exceeds the ${Math.round(MAX_STANDALONE_VAULT_FILE_BYTES / (1024 * 1024))} MB browser/on-device encryption memory cap.`
+      );
+    }
+
+    const id = makeToolId('vlt');
+    const createdAt = Date.now();
+    const originalSha256 = await standaloneSha256Hex(plain);
+    const envelope = JSON.stringify({
+      vaultId: id,
+      originalName,
+      originalPath: cleanSource,
+      originalSha256,
+      createdAt,
+    });
     const envBytes = new TextEncoder().encode(envelope);
     const packed = new Uint8Array(4 + envBytes.length + plain.length);
     const view = new DataView(packed.buffer);
@@ -1343,38 +1409,189 @@ export const standaloneToolsApi = {
     packed.set(envBytes, 4);
     packed.set(plain, 4 + envBytes.length);
 
+    // Step 1: Encrypt payload + authenticated metadata envelope
     const encrypted = await encryptBytesAesGcm(packed, payload.password);
-    const id = makeToolId('vlt');
-    const vaultFileName = `${id}.zmenc`;
-    await standaloneMkdir(VAULT_DIR);
-    await standaloneWriteBytes(standaloneJoinPath(VAULT_DIR, vaultFileName), encrypted);
+    if (hooks?.failAfterEncrypt) {
+      throw new Error('Simulated encryption stage failure before vault write.');
+    }
+    const expectedCiphertextSha256 = await standaloneSha256Hex(encrypted);
 
-    if (payload.removeOriginal) {
-      await standaloneDeletePath(cleanSource, false);
+    const vaultFileName = `${id}.zmenc`;
+    const tempVaultPath = standaloneJoinPath(VAULT_DIR, `${vaultFileName}.tmp`);
+    const finalVaultPath = standaloneJoinPath(VAULT_DIR, vaultFileName);
+
+    await standaloneMkdir(VAULT_DIR);
+
+    try {
+      // Step 2: Write encrypted payload to temporary staging file
+      if (hooks?.failOnTempWrite) {
+        throw new Error('Simulated temporary vault write failure.');
+      }
+      await standaloneWriteBytes(tempVaultPath, encrypted);
+
+      // Step 3: Verify written ciphertext bytes + SHA-256 digest before commit
+      if (hooks?.failOnCiphertextVerify) {
+        throw new Error('Simulated ciphertext verification mismatch.');
+      }
+      const writtenTemp = await standaloneReadBytes(tempVaultPath);
+      if (writtenTemp.byteLength !== encrypted.byteLength) {
+        throw new Error('Vault ciphertext length verification failed after write.');
+      }
+      const writtenSha256 = await standaloneSha256Hex(writtenTemp);
+      if (writtenSha256 !== expectedCiphertextSha256) {
+        throw new Error('Vault ciphertext SHA-256 integrity check failed after write.');
+      }
+
+      // Step 4: Commit temporary file to final vault blob path
+      await standaloneRenamePath(tempVaultPath, finalVaultPath);
+
+      // Step 5: Persist updated vault index (primary + redundant manifest) and re-read verify
+      const record: StandaloneVaultRecord = {
+        id,
+        label: (payload.label || originalName).trim(),
+        originalName,
+        originalPath: cleanSource,
+        vaultFileName,
+        encryptedBytes: encrypted.byteLength,
+        ciphertextSha256: expectedCiphertextSha256,
+        originalSha256,
+        createdAt,
+        algorithm: 'AES-256-GCM',
+      };
+      const previousIndex = loadVaultIndex();
+      const nextIndex = [record, ...previousIndex.filter((r) => r.id !== id)];
+
+      if (hooks?.failOnIndexWrite) {
+        throw new Error('Simulated vault index persistence failure.');
+      }
+      saveVaultIndex(nextIndex);
+      await persistVaultManifestFile(nextIndex);
+
+      // Step 6: Verify persisted index contains exact record & ciphertext digest before deleting original
+      const verifiedIndex = loadVaultIndex();
+      const verifiedEntry = verifiedIndex.find((item) => item.id === id);
+      if (
+        !verifiedEntry ||
+        verifiedEntry.vaultFileName !== vaultFileName ||
+        verifiedEntry.ciphertextSha256 !== expectedCiphertextSha256
+      ) {
+        throw new Error('Vault index persistence verification failed; original file preserved.');
+      }
+
+      // Step 7: ONLY NOW delete original if explicitly requested
+      if (payload.removeOriginal) {
+        await standaloneDeletePath(cleanSource, false);
+      }
+
+      standaloneRecordOperation(
+        'copy',
+        `Locked "${record.label}" in Secure Vault`,
+        cleanSource,
+        VAULT_DIR,
+        encrypted.byteLength
+      );
+
+      return {
+        item: {
+          id: record.id,
+          label: record.label,
+          encryptedBytes: record.encryptedBytes,
+          createdAt: record.createdAt,
+          algorithm: record.algorithm,
+          ciphertextSha256: record.ciphertextSha256,
+        },
+      };
+    } catch (err) {
+      // Transactional rollback: clean up temp/partial ciphertext and preserve original file untouched
+      await standaloneDeletePath(tempVaultPath, false).catch(() => {});
+      await standaloneDeletePath(finalVaultPath, false).catch(() => {});
+      throw err;
+    }
+  },
+
+  async toolsRecoverVault(): Promise<{
+    recoveredCount: number;
+    cleanedTempCount: number;
+    totalItems: number;
+    items: Array<{
+      id: string;
+      label: string;
+      encryptedBytes: number;
+      createdAt: number;
+      algorithm: 'AES-256-GCM';
+    }>;
+  }> {
+    await standaloneMkdir(VAULT_DIR);
+    const currentIndex = loadVaultIndex();
+    const manifestIndex = await readVaultManifestFile();
+    const byId = new Map<string, StandaloneVaultRecord>();
+    for (const rec of manifestIndex) {
+      if (rec?.id && rec?.vaultFileName) byId.set(rec.id, rec);
+    }
+    for (const rec of currentIndex) {
+      if (rec?.id && rec?.vaultFileName) byId.set(rec.id, rec);
     }
 
-    const record: StandaloneVaultRecord = {
-      id,
-      label: (payload.label || originalName).trim(),
-      originalName,
-      vaultFileName,
-      encryptedBytes: encrypted.byteLength,
-      createdAt: Date.now(),
-      algorithm: 'AES-256-GCM',
-    };
-    const index = loadVaultIndex();
-    index.unshift(record);
-    saveVaultIndex(index);
-    standaloneRecordOperation('copy', `Locked "${record.label}" in Secure Vault`, cleanSource, VAULT_DIR, encrypted.byteLength);
+    const existingEntries = await standaloneWalkTree(VAULT_DIR, {
+      includeHidden: true,
+      maxDepth: 1,
+      maxEntries: 2000,
+      skipSystemDirs: false,
+    }).catch(() => []);
+
+    let cleanedTempCount = 0;
+    let recoveredCount = 0;
+    const activeFiles = new Set<string>();
+
+    for (const entry of existingEntries) {
+      if (entry.isDirectory) continue;
+      if (entry.name.endsWith('.zmenc.tmp')) {
+        await standaloneDeletePath(entry.path, false).catch(() => {});
+        cleanedTempCount++;
+        continue;
+      }
+      if (entry.name.endsWith('.zmenc')) {
+        activeFiles.add(entry.name);
+        const derivedId = entry.name.slice(0, -6);
+        if (!byId.has(derivedId)) {
+          const bytes = await standaloneReadBytes(entry.path).catch(() => new Uint8Array());
+          const sha = bytes.byteLength > 0 ? await standaloneSha256Hex(bytes) : undefined;
+          byId.set(derivedId, {
+            id: derivedId,
+            label: `Recovered Vault Item (${derivedId.slice(-6)})`,
+            originalName: `${derivedId}.bin`,
+            vaultFileName: entry.name,
+            encryptedBytes: entry.size || bytes.byteLength,
+            ciphertextSha256: sha,
+            recoveredOrphan: true,
+            createdAt: entry.modifiedAt || Date.now(),
+            algorithm: 'AES-256-GCM',
+          });
+          recoveredCount++;
+        } else if (!currentIndex.some((r) => r.id === derivedId)) {
+          recoveredCount++;
+        }
+      }
+    }
+
+    const reconciled = Array.from(byId.values())
+      .filter((r) => activeFiles.has(r.vaultFileName))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    saveVaultIndex(reconciled);
+    await persistVaultManifestFile(reconciled).catch(() => {});
 
     return {
-      item: {
-        id: record.id,
-        label: record.label,
-        encryptedBytes: record.encryptedBytes,
-        createdAt: record.createdAt,
-        algorithm: record.algorithm,
-      },
+      recoveredCount,
+      cleanedTempCount,
+      totalItems: reconciled.length,
+      items: reconciled.map((item) => ({
+        id: item.id,
+        label: item.label,
+        encryptedBytes: item.encryptedBytes,
+        createdAt: item.createdAt,
+        algorithm: item.algorithm,
+      })),
     };
   },
 
@@ -1383,10 +1600,11 @@ export const standaloneToolsApi = {
     password: string;
     destinationFolder?: string;
     confirmOverwrite?: boolean;
+    conflictPolicy?: 'fail' | 'overwrite' | 'rename';
   }): Promise<{ restoredPath: string; bytes: number; originalName: string }> {
     const index = loadVaultIndex();
     const entry = index.find((i) => i.id === payload.vaultId);
-    if (!entry) throw new Error('Vault item not found.');
+    if (!entry) throw new Error('Vault item not found. Run Vault Recovery Scan if index was cleared.');
 
     const encrypted = await standaloneReadBytes(standaloneJoinPath(VAULT_DIR, entry.vaultFileName));
     const packed = await decryptBytesAesGcm(encrypted, payload.password);
@@ -1396,15 +1614,36 @@ export const standaloneToolsApi = {
     if (4 + metaLen > packed.length) throw new Error('Corrupted vault metadata.');
     const meta = JSON.parse(new TextDecoder('utf-8').decode(packed.subarray(4, 4 + metaLen))) as {
       originalName?: string;
+      originalSha256?: string;
     };
     const originalName = standaloneValidateItemName(meta.originalName || entry.originalName || 'restored.bin');
     const fileBytes = packed.subarray(4 + metaLen);
 
+    if (meta.originalSha256) {
+      const actualSha = await standaloneSha256Hex(fileBytes);
+      if (actualSha.toLowerCase() !== meta.originalSha256.toLowerCase()) {
+        throw new Error('Decrypted vault file failed SHA-256 integrity verification.');
+      }
+    }
+
     const destDir = standaloneNormalizePath(payload.destinationFolder || 'Restored_From_Vault');
     await standaloneMkdir(destDir);
-    const restoredPath = standaloneJoinPath(destDir, originalName);
-    if (!payload.confirmOverwrite && (await standalonePathExists(restoredPath))) {
-      throw new Error(`"${restoredPath}" already exists. Enable overwrite or pick another folder.`);
+    let restoredPath = standaloneJoinPath(destDir, originalName);
+    const policy = payload.conflictPolicy || (payload.confirmOverwrite ? 'overwrite' : 'fail');
+
+    if (await standalonePathExists(restoredPath)) {
+      if (policy === 'fail') {
+        throw new Error(`"${restoredPath}" already exists. Choose rename or overwrite to restore.`);
+      }
+      if (policy === 'rename') {
+        const dot = originalName.lastIndexOf('.');
+        const stem = dot > 0 ? originalName.slice(0, dot) : originalName;
+        const ext = dot > 0 ? originalName.slice(dot) : '';
+        let n = 1;
+        while (await standalonePathExists(restoredPath)) {
+          restoredPath = standaloneJoinPath(destDir, `${stem} (${n++})${ext}`);
+        }
+      }
     }
     await standaloneWriteBytes(restoredPath, fileBytes);
     standaloneRecordOperation('copy', `Unlocked "${originalName}" from Secure Vault`, VAULT_DIR, restoredPath, fileBytes.byteLength);
@@ -1426,6 +1665,7 @@ export const standaloneToolsApi = {
     }
     const remainingList = index.filter((i) => i.id !== vaultId);
     saveVaultIndex(remainingList);
+    await persistVaultManifestFile(remainingList).catch(() => {});
     return { ok: true, remaining: remainingList.length };
   },
 
@@ -1584,6 +1824,7 @@ export const standaloneToolsApi = {
     folderPath: string;
     port?: number;
     ttlMinutes?: number;
+    mode?: 'send_only' | 'receive_only' | 'two_way';
     allowUpload?: boolean;
   }) {
     const trimmed = (payload.folderPath || '').trim().replace(/^\/+|\/+$/g, '');
@@ -1592,7 +1833,9 @@ export const standaloneToolsApi = {
         'LAN Sharing requires selecting a specific subfolder. Sharing the entire storage root is blocked.'
       );
     }
-    const res = startNativeLanShare(trimmed, payload.port || 8095, payload.ttlMinutes || 30);
+    const resolvedMode: 'send_only' | 'receive_only' | 'two_way' =
+      payload.mode || (payload.allowUpload ? 'two_way' : 'send_only');
+    const res = startNativeLanShare(trimmed, payload.port || 8095, payload.ttlMinutes || 30, resolvedMode);
     if (!res.ok || !res.status) {
       throw new Error(res.error || 'LAN HTTP Share requires the native Android APK or local Node backend.');
     }
@@ -1621,6 +1864,7 @@ export const standaloneToolsApi = {
         activeInterface: null,
         bindAddress: null,
         bindMode: 'stopped',
+        mode: 'send_only' as const,
         readOnly: true,
         allowUpload: false,
         idleTimeoutMinutes: 15,

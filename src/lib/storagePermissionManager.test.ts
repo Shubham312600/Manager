@@ -164,3 +164,77 @@ test('StoragePermissionManager detects revoked SAF grants and handles SD Card di
   assert.equal(afterDisconnect.sdCardAvailable, false);
   assert.match(afterDisconnect.recoveryMessage || '', /SD Card was disconnected during copy/i);
 });
+
+test('StoragePermissionManager persists SAF grants across restarts, distinguishes external revocation from explicit release, and validates grants before operations', async () => {
+  const backingStore = new Map<string, string>();
+  const persistenceStore = {
+    getItem: (key: string) => backingStore.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      backingStore.set(key, value);
+    },
+  };
+
+  const safUriA = 'content://com.android.externalstorage.documents/tree/primary%3AProjects';
+  const safUriB = 'content://com.android.externalstorage.documents/tree/1234-5678%3ABackups';
+  const readOnlyUri = 'content://com.android.externalstorage.documents/tree/primary%3AReadOnlyDocs';
+
+  let currentTrees: NativeSafTree[] = [
+    { uri: safUriA, label: 'Projects', canRead: true, canWrite: true, persistedTime: 1_700_000_000_000 },
+    { uri: safUriB, label: 'Backups', canRead: true, canWrite: true, persistedTime: 1_700_000_000_100 },
+    { uri: readOnlyUri, label: 'ReadOnlyDocs', canRead: true, canWrite: false, persistedTime: 1_700_000_000_200 },
+  ];
+
+  const makeManager = () =>
+    new StoragePermissionManager({
+      isNativeAndroid: () => true,
+      hasAllFilesAccess: () => false,
+      getStorageStats: () => ({
+        internal: { path: '/storage/emulated/0', totalBytes: 64e9, freeBytes: 32e9, usedBytes: 32e9 },
+      }),
+      getPersistedSafTrees: () => currentTrees,
+      resolveActiveRoot: async () => ({ root: 'app_private_data', canRead: true, canWrite: true }),
+      invalidateStorageCache: () => {},
+      requestAllFilesAccess: () => true,
+      persistenceStore,
+    });
+
+  // Session 1: grant 3 SAF folders and explicitly release safUriB
+  const session1 = makeManager();
+  await session1.refresh('saf_grant');
+  assert.equal(session1.getPersistedSafHistory().length, 3);
+
+  // Pre-operation validation checks
+  assert.equal(session1.validateSafGrant(safUriA, true).valid, true);
+  const roCheck = session1.validateSafGrant(readOnlyUri, true);
+  assert.equal(roCheck.valid, false);
+  assert.equal(roCheck.errorCode, 'READ_ONLY_GRANT');
+  assert.equal(session1.validateSafGrant(readOnlyUri, false).valid, true);
+  const unknownCheck = session1.validateSafGrant('content://unknown/tree/foo', false);
+  assert.equal(unknownCheck.valid, false);
+  assert.equal(unknownCheck.errorCode, 'NOT_GRANTED');
+
+  // Explicitly release safUriB
+  session1.recordExplicitSafRelease(safUriB);
+  currentTrees = currentTrees.filter((t) => t.uri !== safUriB);
+  await session1.refresh('saf_revoke');
+
+  // Simulate app restart after Android externally revokes safUriA
+  currentTrees = currentTrees.filter((t) => t.uri !== safUriA);
+  const session2 = makeManager();
+  const afterRestart = await session2.refresh('initial');
+
+  // safUriA should be flagged as externally revoked across restart; safUriB was explicitly released so NOT flagged
+  assert.deepEqual(afterRestart.revokedSafUris, [safUriA]);
+  assert.match(afterRestart.recoveryMessage || '', /revoked by Android/i);
+
+  const revokedCheck = session2.validateSafGrant(safUriA, false);
+  assert.equal(revokedCheck.valid, false);
+  assert.equal(revokedCheck.revoked, true);
+  assert.equal(revokedCheck.errorCode, 'PERMISSION_REVOKED');
+
+  const releasedCheck = session2.validateSafGrant(safUriB, false);
+  assert.equal(releasedCheck.valid, false);
+  assert.equal(releasedCheck.revoked, false);
+  assert.equal(releasedCheck.errorCode, 'NOT_GRANTED');
+});
+

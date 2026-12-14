@@ -91,4 +91,37 @@ public class OriginValidatorTest {
         assertEquals("https://arched-axle-n6t0w.web.app", t1.toCanonicalString());
         assertNull(OriginValidator.parseOrigin("file:///etc/passwd"));
     }
+
+    @Test
+    public void evaluateBridgeOriginTrustRequiresBothNavigationGuardAndLiveOrigin() {
+        assertTrue(OriginValidator.evaluateBridgeOriginTrust(true, "https://arched-axle-n6t0w.web.app/files", false));
+        assertTrue(OriginValidator.evaluateBridgeOriginTrust(true, "https://localhost/index.html", false));
+        assertTrue(OriginValidator.evaluateBridgeOriginTrust(true, "http://10.0.2.2:3000/", true));
+
+        // Navigation guard untrusted must fail closed even if liveUrl still reports a trusted origin
+        assertFalse(OriginValidator.evaluateBridgeOriginTrust(false, "https://arched-axle-n6t0w.web.app/files", false));
+        assertFalse(OriginValidator.evaluateBridgeOriginTrust(false, "https://localhost/", true));
+
+        // Untrusted liveUrl must fail closed even if navigation guard flag is true
+        assertFalse(OriginValidator.evaluateBridgeOriginTrust(true, "https://evil.example.com/", false));
+        assertFalse(OriginValidator.evaluateBridgeOriginTrust(true, "http://localhost:3000/", false));
+        assertFalse(OriginValidator.evaluateBridgeOriginTrust(true, null, true));
+    }
+
+    @Test
+    public void isAllowedNavigationUrlBlocksDangerousSchemesAndAllowsCleanHttps() {
+        assertTrue(OriginValidator.isAllowedNavigationUrl("https://arched-axle-n6t0w.web.app/", false));
+        assertTrue(OriginValidator.isAllowedNavigationUrl("https://accounts.google.com/o/oauth2/v2/auth", false));
+        assertTrue(OriginValidator.isAllowedNavigationUrl("http://localhost:3000/", true));
+
+        assertFalse(OriginValidator.isAllowedNavigationUrl("http://evil.example.com/", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("http://evil.example.com/", true));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("file:///etc/passwd", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("content://com.nexus.filemanager/test", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("javascript:alert(1)", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("data:text/html,<script>alert(1)</script>", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("intent://evil/#Intent;end", false));
+        assertFalse(OriginValidator.isAllowedNavigationUrl("https://user:pass@accounts.google.com/", false));
+    }
 }
+

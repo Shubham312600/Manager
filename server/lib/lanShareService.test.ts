@@ -357,3 +357,166 @@ test('LAN Share opt-in Two-Way Receive (allowUpload: true) enforces token auth, 
   }
 });
 
+test('LAN Share enforces explicit send_only, receive_only, and two_way modes with X-Content-SHA256 verification and temp cleanup', async () => {
+  const crypto = await import('node:crypto');
+  const folderRel = `__lan_3mode_test_${Date.now()}`;
+  const folderAbs = path.join(INTERNAL_ROOT, folderRel);
+  await fs.mkdir(folderAbs, { recursive: true });
+  await fs.writeFile(path.join(folderAbs, 'shared.txt'), 'server-shared-data', 'utf8');
+
+  const postWithHeaders = (
+    port: number,
+    reqPath: string,
+    body: string,
+    extraHeaders: Record<string, string> = {}
+  ) =>
+    new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const buf = Buffer.from(body, 'utf8');
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: reqPath,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(buf.length),
+            ...extraHeaders,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            resolve({
+              statusCode: res.statusCode || 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+      req.write(buf);
+      req.end();
+    });
+
+  try {
+    // 1. send_only: download allowed, POST /upload rejected with 405
+    const sendStatus = await startLanShare({
+      folderRelPath: folderRel,
+      port: 0,
+      ttlMinutes: 10,
+      mode: 'send_only',
+      bindHostOverride: '127.0.0.1',
+    });
+    assert.equal(sendStatus.mode, 'send_only');
+    assert.equal(sendStatus.allowUpload, false);
+    assert.equal(sendStatus.readOnly, true);
+
+    const sendDl = await rawHttpRequest({
+      port: sendStatus.port!,
+      path: `/download?file=shared.txt&token=${encodeURIComponent(sendStatus.token!)}`,
+    });
+    assert.equal(sendDl.statusCode, 200);
+    assert.equal(sendDl.body, 'server-shared-data');
+
+    const sendUp = await postWithHeaders(
+      sendStatus.port!,
+      '/upload',
+      'blocked',
+      {
+        'X-Share-Token': sendStatus.token!,
+        'X-File-Name': 'nope.txt',
+      }
+    );
+    assert.equal(sendUp.statusCode, 405);
+
+    // 2. receive_only: download & browse blocked (403), header-auth upload with SHA-256 succeeds (201), bad SHA-256 fails (422) & cleans temp
+    const recvStatus = await startLanShare({
+      folderRelPath: folderRel,
+      port: 0,
+      ttlMinutes: 10,
+      mode: 'receive_only',
+      bindHostOverride: '127.0.0.1',
+    });
+    assert.equal(recvStatus.mode, 'receive_only');
+    assert.equal(recvStatus.allowUpload, true);
+    assert.equal(recvStatus.readOnly, false);
+
+    const recvDl = await rawHttpRequest({
+      port: recvStatus.port!,
+      path: `/download?file=shared.txt&token=${encodeURIComponent(recvStatus.token!)}`,
+    });
+    assert.equal(recvDl.statusCode, 403);
+
+    const recvBrowse = await rawHttpRequest({
+      port: recvStatus.port!,
+      path: `/browse?token=${encodeURIComponent(recvStatus.token!)}`,
+    });
+    assert.equal(recvBrowse.statusCode, 403);
+
+    const recvRoot = await rawHttpRequest({
+      port: recvStatus.port!,
+      path: `/?token=${encodeURIComponent(recvStatus.token!)}`,
+    });
+    assert.equal(recvRoot.statusCode, 200);
+    assert.match(recvRoot.body, /Receive-Only/i);
+    assert.doesNotMatch(recvRoot.body, /\/download\?file=shared\.txt/);
+
+    const payload = 'verified-receive-only-payload';
+    const validSha = crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+    const okRecvUp = await postWithHeaders(recvStatus.port!, '/upload', payload, {
+      'X-Share-Token': recvStatus.token!,
+      'X-File-Name': 'drop_box.txt',
+      'X-Content-SHA256': validSha,
+    });
+    assert.equal(okRecvUp.statusCode, 201);
+    assert.equal(await fs.readFile(path.join(folderAbs, 'drop_box.txt'), 'utf8'), payload);
+
+    const badShaUp = await postWithHeaders(recvStatus.port!, '/upload', 'tampered-bytes', {
+      'X-Share-Token': recvStatus.token!,
+      'X-File-Name': 'corrupted.txt',
+      'X-Content-SHA256': '0'.repeat(64),
+    });
+    assert.equal(badShaUp.statusCode, 422);
+
+    // Ensure no orphaned .tmp files or corrupted.txt remain
+    const filesAfterBadSha = await fs.readdir(folderAbs);
+    assert.equal(filesAfterBadSha.includes('corrupted.txt'), false);
+    assert.equal(filesAfterBadSha.some((f) => f.includes('.zm_upload_')), false);
+
+    // 3. two_way: both download and upload work simultaneously
+    const twoWayStatus = await startLanShare({
+      folderRelPath: folderRel,
+      port: 0,
+      ttlMinutes: 10,
+      mode: 'two_way',
+      bindHostOverride: '127.0.0.1',
+    });
+    assert.equal(twoWayStatus.mode, 'two_way');
+    assert.equal(twoWayStatus.allowUpload, true);
+    assert.equal(twoWayStatus.readOnly, false);
+
+    const twoWayDl = await rawHttpRequest({
+      port: twoWayStatus.port!,
+      path: `/download?file=drop_box.txt&token=${encodeURIComponent(twoWayStatus.token!)}`,
+    });
+    assert.equal(twoWayDl.statusCode, 200);
+    assert.equal(twoWayDl.body, payload);
+
+    const twoWayUp = await postWithHeaders(twoWayStatus.port!, '/upload', 'second-copy', {
+      'X-Share-Token': twoWayStatus.token!,
+      'X-File-Name': 'drop_box.txt',
+    });
+    assert.equal(twoWayUp.statusCode, 201);
+    const parsedTwoWay = JSON.parse(twoWayUp.body) as { savedName: string };
+    assert.notEqual(parsedTwoWay.savedName, 'drop_box.txt');
+    assert.equal(await fs.readFile(path.join(folderAbs, 'drop_box.txt'), 'utf8'), payload);
+    assert.equal(await fs.readFile(path.join(folderAbs, parsedTwoWay.savedName), 'utf8'), 'second-copy');
+  } finally {
+    await stopLanShare();
+    await fs.rm(folderAbs, { recursive: true, force: true });
+  }
+});
+
+

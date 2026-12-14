@@ -170,6 +170,7 @@ import {
   listVaultItems,
   lockFileIntoVault,
   organizeFolderFiles,
+  recoverVaultItems,
   searchFileContents,
   searchInsideArchives,
   splitFileOnDisk,
@@ -183,7 +184,7 @@ import {
 } from './server/lib/lanShareService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.5.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -2953,12 +2954,28 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   app.post('/api/tools/security/vault/unlock', requireAdmin, async (req, res) => {
     try {
+      const conflictPolicy =
+        req.body?.conflictPolicy === 'rename' ||
+        req.body?.conflictPolicy === 'overwrite' ||
+        req.body?.conflictPolicy === 'fail'
+          ? (req.body.conflictPolicy as 'rename' | 'overwrite' | 'fail')
+          : undefined;
       const result = await unlockVaultFile(
         String(req.body?.vaultId || ''),
         String(req.body?.password || ''),
         req.body?.destinationFolder ? String(req.body.destinationFolder) : '',
-        Boolean(req.body?.confirmOverwrite)
+        Boolean(req.body?.confirmOverwrite),
+        conflictPolicy
       );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/security/vault/recover', requireAdmin, async (_req, res) => {
+    try {
+      const result = await recoverVaultItems();
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -3025,6 +3042,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         folderRelPath: String(req.body?.folderPath || ''),
         port: parseFiniteNumber(req.body?.port, 0),
         ttlMinutes: parseFiniteNumber(req.body?.ttlMinutes, 15),
+        mode: req.body?.mode ? String(req.body.mode) as 'send_only' | 'receive_only' | 'two_way' : undefined,
         allowUpload: Boolean(req.body?.allowUpload),
       });
       res.json({ status });

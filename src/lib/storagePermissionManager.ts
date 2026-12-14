@@ -44,6 +44,21 @@ export interface StorageAccessSnapshot {
   nextAutoPromptAt: number | null;
 }
 
+export interface PersistedSafGrantRecord {
+  uri: string;
+  label: string;
+  canRead: boolean;
+  canWrite: boolean;
+  grantedAt: number;
+  lastVerifiedAt: number;
+  explicitlyReleased?: boolean;
+}
+
+export interface SafGrantPersistenceStore {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
 export interface StoragePermissionProbeAdapter {
   isNativeAndroid: () => boolean;
   hasAllFilesAccess: () => boolean;
@@ -57,9 +72,22 @@ export interface StoragePermissionProbeAdapter {
   invalidateStorageCache: () => void;
   requestAllFilesAccess: () => boolean;
   now?: () => number;
+  persistenceStore?: SafGrantPersistenceStore;
 }
 
 export const PERMISSION_DENIAL_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes between automatic prompts
+export const SAF_GRANT_HISTORY_STORAGE_KEY = 'zmanager_saf_grants_history_v1';
+
+function getDefaultPersistenceStore(): SafGrantPersistenceStore | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // storage unavailable
+  }
+  return null;
+}
 
 export function describeActiveStorageRoot(root: ActiveStorageRootKind): {
   label: string;
@@ -103,6 +131,8 @@ export function isStoragePermissionError(err: unknown): boolean {
 
 export class StoragePermissionManager {
   private adapter: StoragePermissionProbeAdapter;
+  private persistenceStore: SafGrantPersistenceStore | null;
+  private persistedSafRecords = new Map<string, PersistedSafGrantRecord>();
   private knownSafUris = new Set<string>();
   private lastRoot: ActiveStorageRootKind | null = null;
   private hadAllFilesBefore = false;
@@ -113,6 +143,9 @@ export class StoragePermissionManager {
 
   constructor(adapter: StoragePermissionProbeAdapter) {
     this.adapter = adapter;
+    this.persistenceStore = adapter.persistenceStore ?? getDefaultPersistenceStore();
+    this.loadPersistedSafHistory();
+
     const isNative = adapter.isNativeAndroid();
     const initialRoot: ActiveStorageRootKind = isNative ? 'app_private_data' : 'local_backend';
     const desc = describeActiveStorageRoot(initialRoot);
@@ -140,6 +173,111 @@ export class StoragePermissionManager {
 
   private now(): number {
     return this.adapter.now ? this.adapter.now() : Date.now();
+  }
+
+  private loadPersistedSafHistory(): void {
+    if (!this.persistenceStore) return;
+    try {
+      const raw = this.persistenceStore.getItem(SAF_GRANT_HISTORY_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as PersistedSafGrantRecord[];
+      if (!Array.isArray(parsed)) return;
+      for (const rec of parsed) {
+        if (rec && typeof rec.uri === 'string' && rec.uri.trim()) {
+          this.persistedSafRecords.set(rec.uri, rec);
+          if (!rec.explicitlyReleased) {
+            this.knownSafUris.add(rec.uri);
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted persistence
+    }
+  }
+
+  private savePersistedSafHistory(): void {
+    if (!this.persistenceStore) return;
+    try {
+      const records = Array.from(this.persistedSafRecords.values());
+      this.persistenceStore.setItem(SAF_GRANT_HISTORY_STORAGE_KEY, JSON.stringify(records));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  public getPersistedSafHistory(): PersistedSafGrantRecord[] {
+    return Array.from(this.persistedSafRecords.values());
+  }
+
+  /**
+   * Marks a SAF tree grant as intentionally released by the user so subsequent
+   * refreshes do not misclassify it as an external Android revocation.
+   */
+  public recordExplicitSafRelease(treeUri: string): void {
+    const clean = (treeUri || '').trim();
+    if (!clean) return;
+    const existing = this.persistedSafRecords.get(clean);
+    if (existing) {
+      this.persistedSafRecords.set(clean, {
+        ...existing,
+        explicitlyReleased: true,
+        lastVerifiedAt: this.now(),
+      });
+    }
+    this.knownSafUris.delete(clean);
+    this.savePersistedSafHistory();
+  }
+
+  /**
+   * Validates that a target SAF tree URI is still actively persisted by Android
+   * and holds required read/write flags BEFORE performing a sensitive operation.
+   * Never silently switches to another directory if the grant is missing or revoked.
+   */
+  public validateSafGrant(
+    treeUri: string,
+    requireWrite = false
+  ): {
+    valid: boolean;
+    revoked: boolean;
+    tree?: NativeSafTree;
+    errorCode?: 'NOT_GRANTED' | 'PERMISSION_REVOKED' | 'READ_ONLY_GRANT';
+    error?: string;
+  } {
+    const clean = (treeUri || '').trim();
+    if (!clean) {
+      return {
+        valid: false,
+        revoked: false,
+        errorCode: 'NOT_GRANTED',
+        error: 'No SAF folder URI was provided.',
+      };
+    }
+
+    const activeTrees = this.adapter.getPersistedSafTrees();
+    const match = activeTrees.find((t) => t.uri === clean);
+    if (!match) {
+      const wasKnown = this.knownSafUris.has(clean) || Boolean(this.persistedSafRecords.get(clean) && !this.persistedSafRecords.get(clean)?.explicitlyReleased);
+      return {
+        valid: false,
+        revoked: wasKnown,
+        errorCode: wasKnown ? 'PERMISSION_REVOKED' : 'NOT_GRANTED',
+        error: wasKnown
+          ? 'Folder access permission was revoked by Android or the storage volume was disconnected. Re-authorize this folder via SAF before retrying.'
+          : 'This folder does not have a persisted SAF access grant. Select the folder via Android folder picker first.',
+      };
+    }
+
+    if (requireWrite && !match.canWrite) {
+      return {
+        valid: false,
+        revoked: false,
+        tree: match,
+        errorCode: 'READ_ONLY_GRANT',
+        error: `SAF grant for "${match.label || clean}" is read-only. Re-grant read/write access to modify files.`,
+      };
+    }
+
+    return { valid: true, revoked: false, tree: match };
   }
 
   public getSnapshot(): StorageAccessSnapshot {
@@ -211,8 +349,9 @@ export class StoragePermissionManager {
 
   /**
    * Invalidates cached native directory state, re-probes All Files Access,
-   * active root, removable volumes, and persisted SAF grants.
-   * Never automatically moves user files when active root changes.
+   * active root, removable volumes, and persisted SAF grants (including grants
+   * remembered across app restarts). Never automatically moves user files when
+   * active root changes.
    */
   public async refresh(reason: StorageRefreshReason = 'manual'): Promise<StorageAccessSnapshot> {
     const now = this.now();
@@ -247,7 +386,7 @@ export class StoragePermissionManager {
     const currentTrees = this.adapter.getPersistedSafTrees();
     const currentTreeUris = new Set(currentTrees.map((t) => t.uri));
 
-    // Detect SAF folder grants revoked externally (unless explicitly released by user)
+    // Detect SAF folder grants revoked externally (including across app restarts/reboots)
     const revokedSafUris: string[] = [];
     if (reason !== 'saf_revoke') {
       for (const prevUri of this.knownSafUris) {
@@ -256,7 +395,36 @@ export class StoragePermissionManager {
         }
       }
     }
+
+    // Update durable SAF grant history
+    for (const tree of currentTrees) {
+      const existing = this.persistedSafRecords.get(tree.uri);
+      this.persistedSafRecords.set(tree.uri, {
+        uri: tree.uri,
+        label: tree.label || existing?.label || tree.uri,
+        canRead: Boolean(tree.canRead),
+        canWrite: Boolean(tree.canWrite),
+        grantedAt: existing?.grantedAt ?? (tree.persistedTime || now),
+        lastVerifiedAt: now,
+        explicitlyReleased: false,
+      });
+    }
+    if (reason === 'saf_revoke') {
+      for (const prevUri of this.knownSafUris) {
+        if (!currentTreeUris.has(prevUri)) {
+          const existing = this.persistedSafRecords.get(prevUri);
+          if (existing) {
+            this.persistedSafRecords.set(prevUri, {
+              ...existing,
+              explicitlyReleased: true,
+              lastVerifiedAt: now,
+            });
+          }
+        }
+      }
+    }
     this.knownSafUris = currentTreeUris;
+    this.savePersistedSafHistory();
 
     const resolved = await this.adapter.resolveActiveRoot();
     const rootChanged = this.lastRoot !== null && this.lastRoot !== resolved.root;

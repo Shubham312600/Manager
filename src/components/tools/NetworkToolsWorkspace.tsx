@@ -81,7 +81,7 @@ export function NetworkToolsWorkspace({
   }, [initialTab]);
   const [shareFolder, setShareFolder] = useState('');
   const [ttlMinutes, setTtlMinutes] = useState(15);
-  const [allowUpload, setAllowUpload] = useState(false);
+  const [shareMode, setShareMode] = useState<'send_only' | 'receive_only' | 'two_way'>('send_only');
   const [confirmUnencryptedHttp, setConfirmUnencryptedHttp] = useState(false);
   const [lanStatus, setLanStatus] = useState<LanShareStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -125,6 +125,13 @@ export function NetworkToolsWorkspace({
     return () => window.removeEventListener(LAN_SHARE_STATUS_EVENT, onExternalChange);
   }, []);
 
+  const activeModeLabel = (status: LanShareStatus | null): string => {
+    const mode = status?.mode || (status?.allowUpload ? 'two_way' : 'send_only');
+    if (mode === 'receive_only') return 'Receive-Only (Upload Drop Box)';
+    if (mode === 'two_way') return 'Two-Way (Download + Upload)';
+    return 'Send-Only (Read-Only)';
+  };
+
   const handleStartShare = async () => {
     if (!isValidSubfolder) {
       onNotify(
@@ -142,13 +149,16 @@ export function NetworkToolsWorkspace({
       const res = await api.toolsLanShareStart({
         folderPath: cleanShareFolder,
         ttlMinutes,
-        allowUpload,
+        mode: shareMode,
+        allowUpload: shareMode !== 'send_only',
       });
       broadcastLanStatus(res.status);
       onNotify(
-        allowUpload
-          ? 'Token-protected LAN share started with Two-Way Receive enabled.'
-          : 'Token-protected read-only LAN share server started.',
+        shareMode === 'receive_only'
+          ? 'Token-protected LAN Receive-Only drop box started.'
+          : shareMode === 'two_way'
+            ? 'Token-protected Two-Way LAN Share server started.'
+            : 'Token-protected Send-Only LAN Share server started.',
         'success'
       );
     } catch (err) {
@@ -215,7 +225,7 @@ export function NetworkToolsWorkspace({
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div className="flex items-center gap-2 text-sm font-bold">
                 <Radio className={`w-4 h-4 ${lanStatus?.active ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
-                Local HTTP LAN File Server ({lanStatus?.allowUpload ? 'Two-Way Receive' : 'Read-Only'})
+                Local HTTP LAN File Server ({activeModeLabel(lanStatus)})
               </div>
               <span
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
@@ -286,19 +296,50 @@ export function NetworkToolsWorkspace({
             </div>
 
             {!lanStatus?.active && (
-              <div className="space-y-2">
-                <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={allowUpload}
-                    onChange={(e) => setAllowUpload(e.target.checked)}
-                    className="w-4 h-4 mt-0.5 rounded accent-cyan-600"
-                  />
-                  <span className="inline-flex items-center gap-1.5 flex-wrap">
-                    <UploadCloud className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
-                    <strong>Enable Two-Way Receive (Opt-in):</strong> allow LAN browsers with the session token to upload files (≤50 MB, non-overwriting) into this subfolder.
-                  </span>
-                </label>
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <UploadCloud className="w-3.5 h-3.5 text-cyan-600" />
+                    Transfer Mode
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          id: 'send_only',
+                          title: 'Send Only (Read-Only)',
+                          desc: 'Peers browse & download files. Uploads are blocked (HTTP 405).',
+                        },
+                        {
+                          id: 'receive_only',
+                          title: 'Receive Only (Drop Box)',
+                          desc: 'Authenticated peers upload files (≤256 MB). Downloads & listings disabled.',
+                        },
+                        {
+                          id: 'two_way',
+                          title: 'Two-Way Sharing',
+                          desc: 'Authenticated download + streaming non-overwriting uploads (≤256 MB).',
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setShareMode(opt.id)}
+                        className={`text-left rounded-xl border p-2.5 transition-colors cursor-pointer ${
+                          shareMode === opt.id
+                            ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-950/35 text-slate-900 dark:text-white'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{opt.title}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                          {opt.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
                   <input
@@ -354,7 +395,7 @@ export function NetworkToolsWorkspace({
                     </span>
                   )}
                   <span>
-                    <strong>Mode:</strong> {lanStatus.allowUpload ? 'Two-Way (Download + Upload)' : 'Read-Only'}
+                    <strong>Mode:</strong> {activeModeLabel(lanStatus)}
                   </span>
                 </div>
                 <div className="font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 break-all">

@@ -157,8 +157,10 @@ interface NexusNativeBridgeInterface {
   openAppSystemSettings?: (packageName: string) => string;
   shareInstalledAppApk?: (packageName: string) => string;
   startLanShare?: (folderPath: string, port: number, ttlMinutes: number) => string;
+  startLanShareWithMode?: (folderPath: string, port: number, ttlMinutes: number, mode: string) => string;
   stopLanShare?: () => string;
   getLanShareStatus?: () => string;
+  checkDeviceLockStatus?: () => string;
   saveCloudCredential?: (
     providerId: string,
     accountId: string,
@@ -1444,11 +1446,15 @@ export interface NativeLanShareStatus {
   startedAt: number | null;
   expiresAt: number | null;
   downloadsCount: number;
+  uploadsCount?: number;
   requestsCount: number;
+  connectedPeers?: Array<{ ip: string; userAgent: string; lastSeenAt: number }>;
   activeInterface?: string | null;
   bindAddress?: string | null;
   bindMode?: string;
+  mode?: 'send_only' | 'receive_only' | 'two_way';
   readOnly?: boolean;
+  allowUpload?: boolean;
   unencryptedWarning?: string;
   lifecyclePolicy?: string;
   idleTimeoutMinutes?: number;
@@ -1459,16 +1465,50 @@ export interface NativeLanShareStatus {
 export function startNativeLanShare(
   folderPath: string,
   port = 8095,
-  ttlMinutes = 30
+  ttlMinutes = 30,
+  mode: 'send_only' | 'receive_only' | 'two_way' = 'send_only'
 ): { ok: boolean; status?: NativeLanShareStatus; error?: string; errorCode?: string } {
-  if (typeof window !== 'undefined' && window.NexusNative?.startLanShare) {
+  if (typeof window !== 'undefined' && window.NexusNative?.startLanShareWithMode) {
     try {
-      return JSON.parse(window.NexusNative.startLanShare(folderPath, port, ttlMinutes)) as {
-        ok: boolean;
+      const parsed = JSON.parse(
+        window.NexusNative.startLanShareWithMode(folderPath, port, ttlMinutes, mode)
+      ) as {
+        ok?: boolean;
         status?: NativeLanShareStatus;
+        active?: boolean;
         error?: string;
         errorCode?: string;
       };
+      if (parsed.error) {
+        return { ok: false, error: parsed.error, errorCode: parsed.errorCode };
+      }
+      const status = parsed.status || (typeof parsed.active === 'boolean' ? (parsed as unknown as NativeLanShareStatus) : undefined);
+      return { ok: Boolean(status?.active ?? parsed.ok), status, error: parsed.error, errorCode: parsed.errorCode };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to start LAN share server.' };
+    }
+  }
+  if (typeof window !== 'undefined' && window.NexusNative?.startLanShare) {
+    if (mode !== 'send_only') {
+      return {
+        ok: false,
+        errorCode: 'MODE_UNSUPPORTED',
+        error: 'Update Android native bridge to use receive_only or two_way LAN sharing.',
+      };
+    }
+    try {
+      const parsed = JSON.parse(window.NexusNative.startLanShare(folderPath, port, ttlMinutes)) as {
+        ok?: boolean;
+        status?: NativeLanShareStatus;
+        active?: boolean;
+        error?: string;
+        errorCode?: string;
+      };
+      if (parsed.error) {
+        return { ok: false, error: parsed.error, errorCode: parsed.errorCode };
+      }
+      const status = parsed.status || (typeof parsed.active === 'boolean' ? (parsed as unknown as NativeLanShareStatus) : undefined);
+      return { ok: Boolean(status?.active ?? parsed.ok), status, error: parsed.error, errorCode: parsed.errorCode };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Failed to start LAN share server.' };
     }

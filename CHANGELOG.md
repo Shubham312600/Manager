@@ -2,6 +2,18 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.5.0] — 2026-12-14 (Android `versionCode 21`)
+
+### Production Hardening, 3-Mode Two-Way LAN Sharing, Transactional Vault, WebDAV Sync & Bridge Security
+- **Fail-Closed Release & CI Workflows (`.github/workflows/android-apk-release.yml`, `.github/workflows/ci.yml`)**:
+  - Separated CI debug builds from production signed releases; tag/dispatch releases fail closed on missing signing secrets, verify APK signature certificates and `aapt2` metadata (`applicationId`, `versionCode`, `versionName`), and never publish debug APKs as production releases.
+- **Explicit 3-Mode LAN Sharing (`send_only`, `receive_only`, `two_way`)**:
+  - Upgraded both Android native `LanShareServer.java` and Node `server/lib/lanShareService.ts` + `NetworkToolsWorkspace.tsx` with explicit `Send Only`, `Receive Only`, and `Two-Way Sharing` modes, streaming authenticated uploads (256 MB cap, concurrency cap 3), `X-Content-SHA256` verification (422 on mismatch + temp cleanup), non-overwriting atomic commit, and `403`/`405` mode enforcement.
+- **Transactional Secure Vault & Recovery Scan (`standaloneToolsEngine.ts`, `toolsService.ts`, `SecurityToolsWorkspace.tsx`, `MainActivity.java`)**:
+  - Hardened vault locking to encrypt -> write temp -> verify ciphertext length & SHA-256 -> commit -> persist & verify index before deleting any original file, with full rollback on error. Added one-click **Scan & Recover Vault Index**, conflict-safe non-overwriting unlock (`conflictPolicy: 'rename'`), and real native `getVaultDeviceSecurityStatus()`.
+- **WebDAV Sync Hardening, Large-File Streaming, WebView Security & SAF Persistence**:
+  - Added ETag / `If-Match` optimistic conflict protection and delete reconciliation in WebDAV sync; switched ZIP creation in `archiveService.ts` to streaming `fs.createReadStream`; enforced dual-guard WebView bridge trust (`OriginValidator.evaluateBridgeOriginTrust`), navigation allowlisting, and SSL error cancellation in `MainActivity.java`; persisted SAF grant history across restarts with `validateSafGrant` pre-operation checks.
+
 ## [2.4.1] — 2026-12-13 (Android `versionCode 20`)
 
 ### GitHub Releases Automatic Android APK Publishing Fix

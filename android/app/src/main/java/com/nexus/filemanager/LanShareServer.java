@@ -4,6 +4,7 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -19,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -35,21 +36,29 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Hardened embedded read-only LAN HTTP file sharing server for ZManager Android.
+ * Hardened embedded LAN HTTP file sharing server for ZManager Android.
+ *
+ * Explicit sharing modes:
+ * - send_only:    Read-only browsing & downloading (GET/HEAD only; POST /upload returns 405).
+ * - receive_only: Authenticated uploads only (POST /upload + upload page on /; GET /download and /browse return 403).
+ * - two_way:      Authenticated browsing, downloading, AND streaming uploads.
  *
  * Security & reliability invariants:
  * - Binds directly to the active Wi-Fi/LAN IPv4 interface; rejects cellular, VPN,
- *   loopback, and link-local interfaces.
- * - Strictly read-only (GET and HEAD only). Rejects all mutating or unknown methods.
+ *   loopback, and link-local interfaces in production mode.
  * - Bounded ThreadPoolExecutor with bounded queue (returns 503 Service Unavailable on saturation).
  * - Strict request-line (2 KB), header count (32), and total header bytes (8 KB) limits.
  * - Distinct header-read timeout (5 s) and transfer idle timeout (30 s).
  * - Rotated 192-bit random session token compared in constant time; revoked on stop.
  * - Idle session expiry (15 min) + configurable total TTL + per-IP failed-token throttling.
+ * - Streaming uploads with 256 MB cap, concurrency cap (3), temp-file staging, fsync,
+ *   SHA-256 verification (optional X-Content-SHA256 header), non-overwriting atomic commit,
+ *   and temp-file cleanup on any error/abort.
  * - Paginated directory listings (100 entries/page, max 2000 scanned) with symlink-escape filtering.
  * - Streaming downloads with 512 MB transfer cap and immediate cancellation on stop/expiry.
  * - Secret-free: never logs tokens, query strings, credentials, or private paths.
@@ -57,9 +66,14 @@ import org.json.JSONObject;
  */
 public final class LanShareServer {
 
+    public static final String MODE_SEND_ONLY = "send_only";
+    public static final String MODE_RECEIVE_ONLY = "receive_only";
+    public static final String MODE_TWO_WAY = "two_way";
+
     public static final int DEFAULT_PORT = 8095;
     public static final int MAX_CONCURRENT_CONNECTIONS = 6;
     public static final int MAX_QUEUED_CONNECTIONS = 8;
+    public static final int MAX_CONCURRENT_UPLOADS = 3;
     public static final int MAX_REQUEST_LINE_BYTES = 2048;
     public static final int MAX_HEADER_COUNT = 32;
     public static final int MAX_TOTAL_HEADER_BYTES = 8192;
@@ -67,10 +81,12 @@ public final class LanShareServer {
     public static final int TRANSFER_IDLE_TIMEOUT_MS = 30_000;
     public static final long IDLE_SESSION_TIMEOUT_MS = 15L * 60L * 1000L;
     public static final long MAX_DOWNLOAD_FILE_BYTES = 512L * 1024L * 1024L;
+    public static final long MAX_UPLOAD_FILE_BYTES = 256L * 1024L * 1024L;
     public static final int PAGE_SIZE = 100;
     public static final int MAX_DIRECTORY_SCAN = 2000;
     public static final int MAX_AUTH_FAILURES_PER_MINUTE = 8;
     public static final long AUTH_WINDOW_MS = 60_000L;
+    public static final int MAX_TRACKED_PEERS = 32;
 
     public static final class LanInterfaceInfo {
         public final String name;
@@ -89,72 +105,184 @@ public final class LanShareServer {
         int failures;
     }
 
+    private static final class PeerRecord {
+        final String ip;
+        final String userAgent;
+        volatile long lastSeenAt;
+
+        PeerRecord(String ip, String userAgent, long lastSeenAt) {
+            this.ip = ip;
+            this.userAgent = userAgent;
+            this.lastSeenAt = lastSeenAt;
+        }
+    }
+
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger requestsCount = new AtomicInteger(0);
     private final AtomicInteger downloadsCount = new AtomicInteger(0);
+    private final AtomicInteger uploadsCount = new AtomicInteger(0);
+    private final AtomicLong uploadedBytesTotal = new AtomicLong(0L);
     private final AtomicInteger activeConnections = new AtomicInteger(0);
+    private final AtomicInteger activeUploads = new AtomicInteger(0);
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, AuthFailWindow> failedAuthByIp = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PeerRecord> connectedPeers = new ConcurrentHashMap<>();
 
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
     private volatile ThreadPoolExecutor workerPool;
     private volatile File shareRoot;
     private volatile String shareLabel;
+    private volatile String shareMode = MODE_SEND_ONLY;
     private volatile String sessionToken;
     private volatile int boundPort;
     private volatile String activeInterfaceName;
     private volatile String boundAddress;
+    private volatile boolean loopbackOnlyTestBind;
     private volatile long startedAt;
     private volatile long expiresAt;
     private volatile long lastActivityAt;
 
-    public synchronized JSONObject start(File rootDir, String label, int preferredPort, int ttlMinutes) throws Exception {
-        stop();
-
-        if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory() || !rootDir.canRead()) {
-            throw new IllegalArgumentException("Selected share folder does not exist or is not readable.");
+    public static String normalizeMode(String rawMode) {
+        if (rawMode == null || rawMode.trim().isEmpty()) {
+            return MODE_SEND_ONLY;
         }
+        String lower = rawMode.trim().toLowerCase(Locale.US);
+        if (MODE_SEND_ONLY.equals(lower) || "read_only".equals(lower)) {
+            return MODE_SEND_ONLY;
+        }
+        if (MODE_RECEIVE_ONLY.equals(lower)) {
+            return MODE_RECEIVE_ONLY;
+        }
+        if (MODE_TWO_WAY.equals(lower)) {
+            return MODE_TWO_WAY;
+        }
+        throw new IllegalArgumentException(
+            "Invalid LAN Share mode. Expected send_only, receive_only, or two_way."
+        );
+    }
 
+    public static boolean isUploadAllowedForMode(String mode) {
+        return MODE_RECEIVE_ONLY.equals(mode) || MODE_TWO_WAY.equals(mode);
+    }
+
+    public static boolean isDownloadAllowedForMode(String mode) {
+        return MODE_SEND_ONLY.equals(mode) || MODE_TWO_WAY.equals(mode);
+    }
+
+    public synchronized JSONObject start(File rootDir, String label, int preferredPort, int ttlMinutes) throws Exception {
+        return start(rootDir, label, preferredPort, ttlMinutes, MODE_SEND_ONLY);
+    }
+
+    public synchronized JSONObject start(
+        File rootDir,
+        String label,
+        int preferredPort,
+        int ttlMinutes,
+        String mode
+    ) throws Exception {
         List<LanInterfaceInfo> lanInterfaces = discoverEligibleLanInterfaces();
         if (lanInterfaces.isEmpty()) {
             throw new IllegalStateException(
                 "No active Wi-Fi or local LAN interface found. Connect to a trusted Wi-Fi network before starting LAN Share."
             );
         }
-
         LanInterfaceInfo primaryIface = lanInterfaces.get(0);
+        return startInternal(rootDir, label, preferredPort, ttlMinutes, mode, primaryIface.address, primaryIface.name, false);
+    }
+
+    /**
+     * Loopback-bound startup exclusively for deterministic JVM unit tests.
+     * Not exposed over the WebView JavaScript bridge.
+     */
+    public synchronized JSONObject startForLoopbackTest(
+        File rootDir,
+        String label,
+        int preferredPort,
+        int ttlMinutes,
+        String mode
+    ) throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        return startInternal(rootDir, label, preferredPort, ttlMinutes, mode, loopback, "lo", true);
+    }
+
+    int getBoundPortForTest() {
+        return this.boundPort;
+    }
+
+    String getSessionTokenForTest() {
+        return this.sessionToken;
+    }
+
+    String getShareModeForTest() {
+        return this.shareMode;
+    }
+
+    private synchronized JSONObject startInternal(
+        File rootDir,
+        String label,
+        int preferredPort,
+        int ttlMinutes,
+        String rawMode,
+        InetAddress bindInet,
+        String ifaceName,
+        boolean isLoopbackTest
+    ) throws Exception {
+        stop();
+
+        String normalizedMode = normalizeMode(rawMode);
+        if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory() || !rootDir.canRead()) {
+            throw new IllegalArgumentException("Selected share folder does not exist or is not readable.");
+        }
+        if (isUploadAllowedForMode(normalizedMode) && !rootDir.canWrite()) {
+            throw new IllegalArgumentException(
+                "Selected share folder is not writable. Choose a writable folder for receive or two-way LAN sharing."
+            );
+        }
+
         File canonicalRoot = rootDir.getCanonicalFile();
         int clampedTtl = Math.max(1, Math.min(120, ttlMinutes <= 0 ? 15 : ttlMinutes));
-        int candidatePort = (preferredPort >= 1024 && preferredPort <= 65535) ? preferredPort : DEFAULT_PORT;
+        int candidatePort = (preferredPort >= 1024 && preferredPort <= 65535)
+            ? preferredPort
+            : (preferredPort == 0 ? 0 : DEFAULT_PORT);
 
         ServerSocket ss = null;
-        for (int attempt = 0; attempt < 15; attempt++) {
-            try {
-                ss = new ServerSocket(candidatePort, 16, primaryIface.address);
-                break;
-            } catch (IOException busy) {
-                candidatePort = (candidatePort >= 65530) ? DEFAULT_PORT + attempt + 1 : candidatePort + 1;
+        if (candidatePort == 0) {
+            ss = new ServerSocket(0, 16, bindInet);
+        } else {
+            for (int attempt = 0; attempt < 15; attempt++) {
+                try {
+                    ss = new ServerSocket(candidatePort, 16, bindInet);
+                    break;
+                } catch (IOException busy) {
+                    candidatePort = (candidatePort >= 65530) ? DEFAULT_PORT + attempt + 1 : candidatePort + 1;
+                }
             }
-        }
-        if (ss == null) {
-            ss = new ServerSocket(0, 16, primaryIface.address);
+            if (ss == null) {
+                ss = new ServerSocket(0, 16, bindInet);
+            }
         }
 
         this.serverSocket = ss;
         this.boundPort = ss.getLocalPort();
-        this.activeInterfaceName = primaryIface.name;
-        this.boundAddress = primaryIface.address.getHostAddress();
+        this.activeInterfaceName = ifaceName;
+        this.boundAddress = bindInet.getHostAddress();
+        this.loopbackOnlyTestBind = isLoopbackTest;
         this.shareRoot = canonicalRoot;
         this.shareLabel = (label == null || label.trim().isEmpty()) ? canonicalRoot.getName() : label.trim();
+        this.shareMode = normalizedMode;
         this.sessionToken = generateToken();
         this.startedAt = System.currentTimeMillis();
         this.lastActivityAt = this.startedAt;
         this.expiresAt = this.startedAt + (clampedTtl * 60_000L);
         this.requestsCount.set(0);
         this.downloadsCount.set(0);
+        this.uploadsCount.set(0);
+        this.uploadedBytesTotal.set(0L);
         this.activeConnections.set(0);
+        this.activeUploads.set(0);
         this.failedAuthByIp.clear();
+        this.connectedPeers.clear();
 
         this.workerPool = new ThreadPoolExecutor(
             2,
@@ -203,14 +331,18 @@ public final class LanShareServer {
         this.acceptThread = null;
         this.shareRoot = null;
         this.shareLabel = null;
+        this.shareMode = MODE_SEND_ONLY;
         this.boundPort = 0;
         this.activeInterfaceName = null;
         this.boundAddress = null;
+        this.loopbackOnlyTestBind = false;
         this.startedAt = 0L;
         this.expiresAt = 0L;
         this.lastActivityAt = 0L;
         this.activeConnections.set(0);
+        this.activeUploads.set(0);
         this.failedAuthByIp.clear();
+        this.connectedPeers.clear();
 
         return getStatus();
     }
@@ -232,20 +364,29 @@ public final class LanShareServer {
     public JSONObject getStatus() {
         boolean active = isRunning();
         boolean networkChanged = false;
-        if (active && boundAddress != null) {
+        if (active && boundAddress != null && !loopbackOnlyTestBind) {
             if (!isAddressStillActive(boundAddress)) {
-                // Bound Wi-Fi/LAN interface dropped or IP changed — stop cleanly rather than staying stale
                 stop();
                 active = false;
                 networkChanged = true;
             }
         }
 
+        String currentMode = active ? this.shareMode : MODE_SEND_ONLY;
+        boolean uploadAllowed = active && isUploadAllowedForMode(currentMode);
+
         JSONObject obj = new JSONObject();
         try {
             obj.put("active", active);
-            obj.put("readOnly", true);
-            obj.put("unencryptedWarning", "HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi network.");
+            obj.put("mode", currentMode);
+            obj.put("readOnly", !uploadAllowed);
+            obj.put("allowUpload", uploadAllowed);
+            obj.put(
+                "unencryptedWarning",
+                uploadAllowed
+                    ? "HTTP LAN Share is unencrypted with authenticated uploads enabled (" + currentMode + "). Use only on a trusted local Wi-Fi network."
+                    : "HTTP LAN Share is unencrypted. Use only on a trusted local Wi-Fi network."
+            );
             obj.put("lifecyclePolicy", "Stops automatically when ZManager closes or after 15 minutes of inactivity.");
             obj.put("networkChanged", networkChanged);
 
@@ -257,12 +398,14 @@ public final class LanShareServer {
                 obj.put("primaryUrl", JSONObject.NULL);
                 obj.put("activeInterface", JSONObject.NULL);
                 obj.put("bindAddress", JSONObject.NULL);
-                obj.put("bindMode", "interface_bound");
+                obj.put("bindMode", "stopped");
                 obj.put("startedAt", JSONObject.NULL);
                 obj.put("expiresAt", JSONObject.NULL);
                 obj.put("idleTimeoutMinutes", IDLE_SESSION_TIMEOUT_MS / 60_000L);
                 obj.put("downloadsCount", downloadsCount.get());
+                obj.put("uploadsCount", uploadsCount.get());
                 obj.put("requestsCount", requestsCount.get());
+                obj.put("connectedPeers", new JSONArray());
                 obj.put("activeConnections", 0);
                 return obj;
             }
@@ -271,6 +414,17 @@ public final class LanShareServer {
             JSONArray urlArr = new JSONArray();
             urlArr.put(primaryUrl);
 
+            JSONArray peersArr = new JSONArray();
+            List<PeerRecord> peerList = new ArrayList<>(connectedPeers.values());
+            peerList.sort((a, b) -> Long.compare(b.lastSeenAt, a.lastSeenAt));
+            for (PeerRecord peer : peerList) {
+                JSONObject pObj = new JSONObject();
+                pObj.put("ip", peer.ip);
+                pObj.put("userAgent", peer.userAgent);
+                pObj.put("lastSeenAt", peer.lastSeenAt);
+                peersArr.put(pObj);
+            }
+
             obj.put("folderPath", shareLabel != null ? shareLabel : "");
             obj.put("port", boundPort);
             obj.put("token", sessionToken);
@@ -278,12 +432,14 @@ public final class LanShareServer {
             obj.put("primaryUrl", primaryUrl);
             obj.put("activeInterface", activeInterfaceName);
             obj.put("bindAddress", boundAddress);
-            obj.put("bindMode", "interface_bound");
+            obj.put("bindMode", loopbackOnlyTestBind ? "loopback_only" : "interface_bound");
             obj.put("startedAt", startedAt);
             obj.put("expiresAt", expiresAt);
             obj.put("idleTimeoutMinutes", IDLE_SESSION_TIMEOUT_MS / 60_000L);
             obj.put("downloadsCount", downloadsCount.get());
+            obj.put("uploadsCount", uploadsCount.get());
             obj.put("requestsCount", requestsCount.get());
+            obj.put("connectedPeers", peersArr);
             obj.put("activeConnections", activeConnections.get());
         } catch (Exception ignored) {}
         return obj;
@@ -364,13 +520,20 @@ public final class LanShareServer {
                 return;
             }
 
-            if (!"GET".equals(method) && !"HEAD".equals(method)) {
+            String mode = this.shareMode;
+            boolean uploadAllowed = isUploadAllowedForMode(mode);
+            boolean downloadAllowed = isDownloadAllowedForMode(mode);
+
+            if (!"GET".equals(method) && !"HEAD".equals(method) && !(uploadAllowed && "POST".equals(method))) {
+                String allowHeader = uploadAllowed ? "GET, HEAD, POST" : "GET, HEAD";
                 writeTextResponse(
                     out,
                     405,
                     "Method Not Allowed",
-                    "LAN Share is strictly read-only. Only GET and HEAD requests are permitted.",
-                    Collections.singletonMap("Allow", "GET, HEAD")
+                    uploadAllowed
+                        ? "Only GET, HEAD, and POST requests are permitted."
+                        : "LAN Share is currently in send-only (read-only) mode. Uploads are disabled.",
+                    Collections.singletonMap("Allow", allowHeader)
                 );
                 return;
             }
@@ -428,8 +591,11 @@ public final class LanShareServer {
             }
             Map<String, String> queryParams = parseQueryParams(queryPart);
 
-            // 4. Constant-time session token verification (Bearer header preferred, query fallback)
+            // 4. Constant-time session token verification (Bearer / X-Share-Token / query fallback)
             String presentedToken = extractBearerToken(headers.get("authorization"));
+            if (presentedToken == null || presentedToken.isEmpty()) {
+                presentedToken = headers.get("x-share-token");
+            }
             if (presentedToken == null || presentedToken.isEmpty()) {
                 presentedToken = queryParams.get("token");
             }
@@ -440,9 +606,10 @@ public final class LanShareServer {
                 return;
             }
 
-            // Authenticated request refreshes idle window
+            // Authenticated request refreshes idle window & records peer
             this.lastActivityAt = System.currentTimeMillis();
             requestsCount.incrementAndGet();
+            recordPeer(clientIp, headers.get("user-agent"));
 
             File root = this.shareRoot;
             if (root == null) {
@@ -452,10 +619,33 @@ public final class LanShareServer {
 
             // 5. Switch to transfer timeout
             client.setSoTimeout(TRANSFER_IDLE_TIMEOUT_MS);
+
+            if ("POST".equals(method)) {
+                if (!uploadAllowed || !"/upload".equals(pathPart)) {
+                    writeTextResponse(
+                        out,
+                        405,
+                        "Method Not Allowed",
+                        "Uploads are only accepted at POST /upload when receive or two-way mode is enabled.",
+                        Collections.singletonMap("Allow", uploadAllowed ? "GET, HEAD, POST" : "GET, HEAD")
+                    );
+                    return;
+                }
+                handleStreamingUpload(in, out, root, headers, queryParams, sawTransferEncoding);
+                return;
+            }
+
             boolean headOnly = "HEAD".equals(method);
 
             if ("/download".equals(pathPart)) {
+                if (!downloadAllowed) {
+                    writeTextResponse(out, 403, "Forbidden", "Downloads are disabled in receive-only mode.");
+                    return;
+                }
                 String rel = queryParams.get("path");
+                if (rel == null || rel.isEmpty()) {
+                    rel = queryParams.get("file");
+                }
                 File target = resolveConfinedTarget(root, rel);
                 if (target == null || !target.exists() || !target.isFile()) {
                     writeTextResponse(out, 404, "Not Found", "Requested file not found.");
@@ -477,8 +667,21 @@ public final class LanShareServer {
                 return;
             }
 
+            if ("/browse".equals(pathPart) && !downloadAllowed) {
+                writeTextResponse(out, 403, "Forbidden", "Directory browsing is disabled in receive-only mode.");
+                return;
+            }
+
             if ("/".equals(pathPart) || "/browse".equals(pathPart)) {
+                if (!downloadAllowed) {
+                    String html = renderReceiveOnlyHtml(activeToken);
+                    writeHtmlResponse(out, html, headOnly, true);
+                    return;
+                }
                 String rel = queryParams.get("path");
+                if (rel == null || rel.isEmpty()) {
+                    rel = queryParams.get("dir");
+                }
                 int page = parsePositiveInt(queryParams.get("page"), 1);
                 File dir = (rel == null || rel.isEmpty()) ? root : resolveConfinedTarget(root, rel);
                 if (dir == null || !dir.exists() || !dir.isDirectory()) {
@@ -486,21 +689,8 @@ public final class LanShareServer {
                     return;
                 }
                 String normalizedRel = normalizeRelPath(rel);
-                String html = renderDirectoryHtml(root, dir, normalizedRel, activeToken, page);
-                byte[] body = html.getBytes(StandardCharsets.UTF_8);
-                String headerBlock = "HTTP/1.1 200 OK\r\n"
-                    + "Content-Type: text/html; charset=utf-8\r\n"
-                    + "Content-Length: " + body.length + "\r\n"
-                    + "X-Content-Type-Options: nosniff\r\n"
-                    + "Referrer-Policy: no-referrer\r\n"
-                    + "Cache-Control: no-store\r\n"
-                    + "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n"
-                    + "Connection: close\r\n\r\n";
-                out.write(headerBlock.getBytes(StandardCharsets.US_ASCII));
-                if (!headOnly) {
-                    out.write(body);
-                }
-                out.flush();
+                String html = renderDirectoryHtml(root, dir, normalizedRel, activeToken, page, uploadAllowed);
+                writeHtmlResponse(out, html, headOnly, uploadAllowed);
                 return;
             }
 
@@ -516,6 +706,267 @@ public final class LanShareServer {
             activeSockets.remove(client);
             closeQuietly(client);
         }
+    }
+
+    /**
+     * Streams an authenticated upload directly to a temporary staging file inside shareRoot,
+     * validates size and optional X-Content-SHA256 digest, and atomically commits to a unique
+     * non-overwriting destination filename. Always cleans up temporary staging files on error.
+     */
+    private void handleStreamingUpload(
+        BufferedInputStream in,
+        OutputStream out,
+        File root,
+        Map<String, String> headers,
+        Map<String, String> queryParams,
+        boolean sawTransferEncoding
+    ) throws IOException {
+        if (sawTransferEncoding) {
+            writeJsonResponse(out, 411, "Length Required", "{\"error\":\"Chunked uploads are not accepted; specify Content-Length.\"}");
+            return;
+        }
+        String rawLength = headers.get("content-length");
+        if (rawLength == null || rawLength.isEmpty()) {
+            writeJsonResponse(out, 411, "Length Required", "{\"error\":\"Content-Length header is required for uploads.\"}");
+            return;
+        }
+        long contentLength;
+        try {
+            contentLength = Long.parseLong(rawLength.trim());
+        } catch (NumberFormatException e) {
+            writeJsonResponse(out, 400, "Bad Request", "{\"error\":\"Invalid Content-Length header.\"}");
+            return;
+        }
+        if (contentLength < 0) {
+            writeJsonResponse(out, 400, "Bad Request", "{\"error\":\"Negative Content-Length rejected.\"}");
+            return;
+        }
+        if (contentLength > MAX_UPLOAD_FILE_BYTES) {
+            writeJsonResponse(
+                out,
+                413,
+                "Payload Too Large",
+                "{\"error\":\"Uploaded file exceeds the 256 MB LAN Share upload limit.\"}"
+            );
+            return;
+        }
+
+        String rawName = queryParams.get("name");
+        if (rawName == null || rawName.isEmpty()) {
+            rawName = headers.get("x-file-name");
+            if (rawName != null && !rawName.isEmpty()) {
+                try {
+                    rawName = URLDecoder.decode(rawName, "UTF-8");
+                } catch (Exception ignored) {}
+            }
+        }
+        String safeName = sanitizeUploadFileName(rawName);
+        if (safeName == null) {
+            writeJsonResponse(
+                out,
+                400,
+                "Bad Request",
+                "{\"error\":\"Invalid or unsafe file name. Path separators and traversal segments are rejected.\"}"
+            );
+            return;
+        }
+
+        if (!root.exists() || !root.isDirectory() || !root.canWrite()) {
+            writeJsonResponse(
+                out,
+                503,
+                "Service Unavailable",
+                "{\"error\":\"Share destination folder is no longer accessible or writable.\"}"
+            );
+            return;
+        }
+
+        if (activeUploads.incrementAndGet() > MAX_CONCURRENT_UPLOADS) {
+            activeUploads.decrementAndGet();
+            writeJsonResponse(
+                out,
+                503,
+                "Service Unavailable",
+                "{\"error\":\"Too many concurrent uploads in progress. Retry shortly.\"}"
+            );
+            return;
+        }
+
+        File tmpFile = new File(root, ".zm_upload_" + UUID.randomUUID().toString() + ".tmp");
+        boolean committed = false;
+        try {
+            if (!isFileStrictlyWithinRoot(root, tmpFile)) {
+                writeJsonResponse(out, 403, "Forbidden", "{\"error\":\"Upload target outside shared root.\"}");
+                return;
+            }
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            long remaining = contentLength;
+            long received = 0L;
+            byte[] buf = new byte[32768];
+            try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                while (remaining > 0) {
+                    if (!isRunning()) {
+                        writeJsonResponse(out, 410, "Gone", "{\"error\":\"Share session stopped during upload.\"}");
+                        return;
+                    }
+                    int toRead = (int) Math.min(buf.length, remaining);
+                    int read = in.read(buf, 0, toRead);
+                    if (read == -1) {
+                        writeJsonResponse(out, 400, "Bad Request", "{\"error\":\"Upload stream truncated before Content-Length completed.\"}");
+                        return;
+                    }
+                    received += read;
+                    if (received > MAX_UPLOAD_FILE_BYTES) {
+                        writeJsonResponse(out, 413, "Payload Too Large", "{\"error\":\"Uploaded payload exceeded 256 MB cap.\"}");
+                        return;
+                    }
+                    fos.write(buf, 0, read);
+                    sha256.update(buf, 0, read);
+                    remaining -= read;
+                    this.lastActivityAt = System.currentTimeMillis();
+                }
+                fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (IOException ignored) {}
+            }
+
+            String actualSha256 = toHex(sha256.digest());
+            String expectedSha256 = headers.get("x-content-sha256");
+            if (expectedSha256 != null && !expectedSha256.trim().isEmpty()) {
+                if (!actualSha256.equalsIgnoreCase(expectedSha256.trim())) {
+                    writeJsonResponse(
+                        out,
+                        422,
+                        "Unprocessable Entity",
+                        "{\"error\":\"Uploaded file SHA-256 integrity verification failed.\"}"
+                    );
+                    return;
+                }
+            }
+
+            File destFile = resolveNonOverwritingDest(root, safeName);
+            if (destFile == null || !isFileStrictlyWithinRoot(root, destFile)) {
+                writeJsonResponse(out, 403, "Forbidden", "{\"error\":\"Destination path escaped share folder.\"}");
+                return;
+            }
+            if (!tmpFile.renameTo(destFile)) {
+                writeJsonResponse(out, 500, "Internal Server Error", "{\"error\":\"Failed to commit uploaded file atomically.\"}");
+                return;
+            }
+            committed = true;
+            uploadsCount.incrementAndGet();
+            uploadedBytesTotal.addAndGet(received);
+
+            String escapedSavedName = destFile.getName()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+            String jsonBody = "{\"ok\":true,\"savedName\":\"" + escapedSavedName
+                + "\",\"bytes\":" + received
+                + ",\"sha256\":\"" + actualSha256 + "\"}";
+            writeJsonResponse(out, 201, "Created", jsonBody);
+        } catch (Exception e) {
+            writeJsonResponse(out, 500, "Internal Server Error", "{\"error\":\"Upload failed before completion.\"}");
+        } finally {
+            activeUploads.decrementAndGet();
+            if (!committed && tmpFile.exists()) {
+                // Always clean up partial/failed staging file
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+        }
+    }
+
+    public static String sanitizeUploadFileName(String rawName) {
+        if (rawName == null) return null;
+        String trimmed = rawName.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 200) return null;
+        if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.indexOf('\0') >= 0
+            || ".".equals(trimmed) || "..".equals(trimmed) || trimmed.contains("..")) {
+            return null;
+        }
+        StringBuilder clean = new StringBuilder(trimmed.length());
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x1F || c == 0x7F) return null;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-' || c == ' ') {
+                clean.append(c);
+            } else {
+                clean.append('_');
+            }
+        }
+        String result = clean.toString().replaceAll("^\\.+", "").trim();
+        if (result.isEmpty() || ".".equals(result) || "..".equals(result)) return null;
+        return result;
+    }
+
+    private static synchronized File resolveNonOverwritingDest(File root, String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        String ext = dot > 0 ? fileName.substring(dot) : "";
+        for (int i = 0; i < 1000; i++) {
+            String candidateName = (i == 0) ? fileName : (stem + " (" + i + ")" + ext);
+            File candidate = new File(root, candidateName);
+            if (!candidate.exists()) {
+                return candidate;
+            }
+        }
+        return new File(root, stem + "_" + UUID.randomUUID().toString().substring(0, 8) + ext);
+    }
+
+    private void recordPeer(String ip, String userAgent) {
+        if (ip == null || ip.isEmpty()) return;
+        String ua = (userAgent == null || userAgent.isEmpty())
+            ? "Browser"
+            : userAgent.substring(0, Math.min(100, userAgent.length()));
+        if (connectedPeers.size() >= MAX_TRACKED_PEERS && !connectedPeers.containsKey(ip)) {
+            String oldestIp = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<String, PeerRecord> e : connectedPeers.entrySet()) {
+                if (e.getValue().lastSeenAt < oldestTs) {
+                    oldestTs = e.getValue().lastSeenAt;
+                    oldestIp = e.getKey();
+                }
+            }
+            if (oldestIp != null) connectedPeers.remove(oldestIp);
+        }
+        connectedPeers.put(ip, new PeerRecord(ip, ua, System.currentTimeMillis()));
+    }
+
+    private void writeHtmlResponse(OutputStream out, String html, boolean headOnly, boolean allowInlineScript) throws IOException {
+        byte[] body = html.getBytes(StandardCharsets.UTF_8);
+        String csp = allowInlineScript
+            ? "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
+            : "default-src 'none'; style-src 'unsafe-inline'";
+        String headerBlock = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: text/html; charset=utf-8\r\n"
+            + "Content-Length: " + body.length + "\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "X-Frame-Options: DENY\r\n"
+            + "Content-Security-Policy: " + csp + "\r\n"
+            + "Connection: close\r\n\r\n";
+        out.write(headerBlock.getBytes(StandardCharsets.US_ASCII));
+        if (!headOnly) {
+            out.write(body);
+        }
+        out.flush();
+    }
+
+    private void writeJsonResponse(OutputStream out, int status, String reason, String jsonBody) throws IOException {
+        byte[] body = jsonBody.getBytes(StandardCharsets.UTF_8);
+        String headerBlock = "HTTP/1.1 " + status + " " + reason + "\r\n"
+            + "Content-Type: application/json; charset=utf-8\r\n"
+            + "Content-Length: " + body.length + "\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
+            + "Cache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n";
+        out.write(headerBlock.getBytes(StandardCharsets.US_ASCII));
+        out.write(body);
+        out.flush();
     }
 
     private void streamFile(OutputStream out, File file, boolean headOnly) throws IOException {
@@ -555,12 +1006,64 @@ public final class LanShareServer {
         out.flush();
     }
 
-    private String renderDirectoryHtml(File root, File dir, String relPath, String token, int requestedPage) {
+    private String renderUploadWidgetHtml(String token, boolean reloadOnComplete) {
+        return "<section class='upload'>"
+            + "<div class='utitle'>Send File to Device (Max 256 MB &middot; Non-Overwriting)</div>"
+            + "<div class='urow'><input id='f' type='file'><button id='b' type='button'>Upload File</button></div>"
+            + "<div id='st' class='ustatus'></div>"
+            + "<script>(function(){"
+            + "var btn=document.getElementById('b'),fi=document.getElementById('f'),st=document.getElementById('st');"
+            + "btn.onclick=async function(){"
+            + "if(!fi.files||!fi.files[0]){st.textContent='Choose a file first.';return;}"
+            + "var file=fi.files[0];"
+            + "if(file.size>" + MAX_UPLOAD_FILE_BYTES + "){st.textContent='File exceeds 256 MB upload limit.';return;}"
+            + "btn.disabled=true;st.textContent='Uploading '+file.name+' ('+file.size+' bytes)...';"
+            + "try{"
+            + "var res=await fetch('/upload?name='+encodeURIComponent(file.name),{"
+            + "method:'POST',headers:{'Authorization':'Bearer " + escapeHtml(token) + "'},body:file});"
+            + "var data=await res.json();"
+            + "if(!res.ok){st.textContent='Upload failed: '+(data.error||res.status);btn.disabled=false;return;}"
+            + "st.textContent='Saved as '+data.savedName+' ('+data.bytes+' bytes, SHA-256 '+data.sha256.slice(0,12)+'...).';"
+            + (reloadOnComplete ? "setTimeout(function(){location.reload();},700);" : "fi.value='';btn.disabled=false;")
+            + "}catch(e){st.textContent='Upload interrupted or connection lost.';btn.disabled=false;}"
+            + "};})();</script></section>";
+    }
+
+    private String renderReceiveOnlyHtml(String token) {
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append("<!doctype html><html><head><meta charset='utf-8'>")
+            .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+            .append("<title>ZManager LAN Receive — /").append(escapeHtml(shareLabel != null ? shareLabel : "")).append("</title>")
+            .append("<style>body{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:20px;}")
+            .append(".wrap{max-width:720px;margin:0 auto;}h1{font-size:18px;margin:0 0 6px;}")
+            .append(".meta{color:#94a3b8;font-size:12px;margin-bottom:14px;}")
+            .append(".warn{background:#451a03;border:1px solid #b45309;color:#fde68a;padding:8px 12px;border-radius:8px;font-size:12px;margin-bottom:14px;}")
+            .append(".upload{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:16px;}")
+            .append(".utitle{font-weight:700;font-size:14px;margin-bottom:10px;}.urow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;}")
+            .append("button{background:#0284c7;color:#fff;border:none;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;}")
+            .append("button:disabled{opacity:.5;}.ustatus{margin-top:10px;font-size:12px;color:#38bdf8;}</style></head><body><div class='wrap'>")
+            .append("<h1>ZManager LAN Receive-Only Drop Box</h1>")
+            .append("<div class='warn'>Unencrypted HTTP session on local network — receive-only mode (downloads and folder listing are disabled).</div>")
+            .append("<div class='meta'>Destination folder: /").append(escapeHtml(shareLabel != null ? shareLabel : "")).append("</div>")
+            .append(renderUploadWidgetHtml(token, false))
+            .append("</div></body></html>");
+        return sb.toString();
+    }
+
+    private String renderDirectoryHtml(
+        File root,
+        File dir,
+        String relPath,
+        String token,
+        int requestedPage,
+        boolean uploadAllowed
+    ) {
         File[] rawChildren = dir.listFiles();
         List<File> safeChildren = new ArrayList<>();
         boolean truncatedScan = false;
         if (rawChildren != null) {
             for (File child : rawChildren) {
+                if (child.getName().startsWith(".zm_upload_")) continue;
                 if (safeChildren.size() >= MAX_DIRECTORY_SCAN) {
                     truncatedScan = true;
                     break;
@@ -591,12 +1094,21 @@ public final class LanShareServer {
             .append(".wrap{max-width:860px;margin:0 auto;}h1{font-size:18px;margin:0 0 6px;}")
             .append(".meta{color:#94a3b8;font-size:12px;margin-bottom:14px;}")
             .append(".warn{background:#451a03;border:1px solid #b45309;color:#fde68a;padding:8px 12px;border-radius:8px;font-size:12px;margin-bottom:14px;}")
+            .append(".upload{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;margin-bottom:14px;}")
+            .append(".utitle{font-weight:700;font-size:13px;margin-bottom:8px;}.urow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;}")
+            .append("button{background:#0284c7;color:#fff;border:none;border-radius:8px;padding:7px 14px;font-weight:600;cursor:pointer;}")
+            .append(".ustatus{margin-top:8px;font-size:12px;color:#38bdf8;}")
             .append("table{width:100%;border-collapse:collapse;background:#111827;border-radius:10px;overflow:hidden;}")
             .append("th,td{padding:10px 12px;border-bottom:1px solid #1f2937;text-align:left;font-size:13px;}")
             .append("a{color:#38bdf8;text-decoration:none;}a:hover{text-decoration:underline;}")
             .append(".pager{margin-top:14px;display:flex;gap:12px;align-items:center;font-size:12px;color:#94a3b8;}</style></head><body><div class='wrap'>");
-        sb.append("<h1>ZManager Read-Only LAN Share</h1>");
-        sb.append("<div class='warn'>Unencrypted HTTP session on local network — read-only mode.</div>");
+        sb.append("<h1>ZManager ").append(uploadAllowed ? "Two-Way" : "Send-Only").append(" LAN Share</h1>");
+        sb.append("<div class='warn'>Unencrypted HTTP session on local network — ")
+            .append(uploadAllowed ? "two-way mode (download + authenticated upload)." : "send-only (read-only) mode.")
+            .append("</div>");
+        if (uploadAllowed) {
+            sb.append(renderUploadWidgetHtml(token, true));
+        }
         sb.append("<div class='meta'>Scope: /").append(escapeHtml(shareLabel != null ? shareLabel : ""))
             .append(relPath.isEmpty() ? "" : "/" + escapeHtml(relPath))
             .append(" &middot; Showing ").append(totalItems == 0 ? 0 : startIdx + 1).append("–").append(endIdx)
@@ -943,6 +1455,10 @@ public final class LanShareServer {
     private static String generateToken() {
         byte[] bytes = new byte[24];
         new SecureRandom().nextBytes(bytes);
+        return toHex(bytes);
+    }
+
+    private static String toHex(byte[] bytes) {
         StringBuilder sb = new StringBuilder(bytes.length * 2);
         for (byte b : bytes) {
             sb.append(String.format(Locale.US, "%02x", b & 0xFF));

@@ -260,6 +260,8 @@ export interface CloudAccount {
   createdAt: number;
 }
 
+export type LanShareMode = 'send_only' | 'receive_only' | 'two_way';
+
 export interface LanShareStatus {
   active: boolean;
   folderPath: string | null;
@@ -274,6 +276,7 @@ export interface LanShareStatus {
   activeInterface?: string | null;
   bindAddress?: string | null;
   bindMode?: string;
+  mode?: LanShareMode;
   readOnly?: boolean;
   allowUpload?: boolean;
   uploadsCount?: number;

@@ -443,12 +443,14 @@ export function buildContentDisposition(disposition: 'inline' | 'attachment', fi
 }
 
 /**
- * Redacts credentials embedded in URLs, Bearer headers, .env keys, or absolute server paths.
+ * Redacts credentials embedded in URLs, Bearer/Basic headers, token query parameters, .env keys, or absolute server paths.
  */
 export function redactSensitiveForLogs(input: string): string {
   return String(input || '')
     .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/g, '$1$2:[REDACTED]@')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/Basic\s+[A-Za-z0-9+/]+=*/gi, 'Basic [REDACTED]')
+    .replace(/([?&](?:token|access_token|auth|key|password|secret)=)[^&#\s]+/gi, '$1[REDACTED]')
     .replace(
       /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|PRIVATE_KEY|ACCESS_KEY|API_KEY|APIKEY|AUTH|COOKIE)[A-Z0-9_]*)\s*[:=]\s*[^\s,;]+/gi,
       '$1=[REDACTED]'

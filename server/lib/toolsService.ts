@@ -1531,8 +1531,15 @@ export interface VaultItemRecord {
   id: string;
   label: string;
   encryptedBytes: number;
+  ciphertextSha256?: string;
+  originalSha256?: string;
   createdAt: number;
   algorithm: 'AES-256-GCM';
+}
+
+export interface ServerVaultLockFaultHooks {
+  failOnCiphertextVerify?: boolean;
+  failOnIndexWrite?: boolean;
 }
 
 async function readVaultIndex(): Promise<VaultItemRecord[]> {
@@ -1558,7 +1565,8 @@ export async function lockFileIntoVault(
   sourceRelPath: string,
   password: string,
   label?: string,
-  removeOriginal = false
+  removeOriginal = false,
+  faultHooks?: ServerVaultLockFaultHooks
 ): Promise<VaultItemRecord> {
   const { normalized: srcRel, fullPath: srcFull } = resolveInternal(sourceRelPath);
   await assertRealPathWithinRoot(INTERNAL_ROOT, srcFull);
@@ -1569,42 +1577,140 @@ export async function lockFileIntoVault(
   }
 
   const content = await fsp.readFile(srcFull);
-  // Envelope encrypts original name, path, and file payload together
+  const originalSha256 = crypto.createHash('sha256').update(content).digest('hex');
+  const id = `vault_${crypto.randomBytes(10).toString('hex')}`;
+  const createdAt = Date.now();
+  // Envelope encrypts original name, path, SHA-256 digest, and file payload together
   const envelope = Buffer.from(
     JSON.stringify({
+      vaultId: id,
       originalName: path.basename(srcFull),
       originalRelPath: srcRel,
+      originalSha256,
+      createdAt,
       contentBase64: content.toString('base64'),
     }),
     'utf8'
   );
   const encrypted = encryptBufferAesGcm(envelope, password);
-  const id = `vault_${crypto.randomBytes(10).toString('hex')}`;
-  await atomicWriteFile(path.join(SECURE_VAULT_DIR, `${id}.zmenc`), encrypted);
+  const expectedCiphertextSha256 = crypto.createHash('sha256').update(encrypted).digest('hex');
+  const finalBlobPath = path.join(SECURE_VAULT_DIR, `${id}.zmenc`);
 
-  const record: VaultItemRecord = {
-    id,
-    label: (label && label.trim().slice(0, 80)) || `Locked item (${id.slice(-6)})`,
-    encryptedBytes: encrypted.length,
-    createdAt: Date.now(),
-    algorithm: 'AES-256-GCM',
-  };
+  await fsp.mkdir(SECURE_VAULT_DIR, { recursive: true });
 
-  const index = await readVaultIndex();
-  index.unshift(record);
-  await writeVaultIndex(index);
+  try {
+    await atomicWriteFile(finalBlobPath, encrypted);
 
-  if (removeOriginal) {
-    await fsp.unlink(srcFull).catch(() => {});
+    // Verify persisted ciphertext length and SHA-256 before updating index
+    if (faultHooks?.failOnCiphertextVerify) {
+      throw new Error('Simulated ciphertext verification failure.');
+    }
+    const writtenCipher = await fsp.readFile(finalBlobPath);
+    const actualCipherSha = crypto.createHash('sha256').update(writtenCipher).digest('hex');
+    if (writtenCipher.length !== encrypted.length || actualCipherSha !== expectedCiphertextSha256) {
+      throw new Error('Vault ciphertext integrity check failed after write.');
+    }
+
+    const record: VaultItemRecord = {
+      id,
+      label: (label && label.trim().slice(0, 80)) || `Locked item (${id.slice(-6)})`,
+      encryptedBytes: encrypted.length,
+      ciphertextSha256: expectedCiphertextSha256,
+      originalSha256,
+      createdAt,
+      algorithm: 'AES-256-GCM',
+    };
+
+    if (faultHooks?.failOnIndexWrite) {
+      throw new Error('Simulated vault index persistence failure.');
+    }
+    const index = await readVaultIndex();
+    index.unshift(record);
+    await writeVaultIndex(index);
+
+    // Re-read vault index to confirm durable persistence before deleting original
+    const verifiedIndex = await readVaultIndex();
+    const persisted = verifiedIndex.find((item) => item.id === id);
+    if (!persisted || persisted.ciphertextSha256 !== expectedCiphertextSha256) {
+      throw new Error('Vault index persistence verification failed; original file preserved.');
+    }
+
+    if (removeOriginal) {
+      await fsp.unlink(srcFull);
+    }
+    return record;
+  } catch (err) {
+    // Transactional rollback: remove orphaned ciphertext and keep original intact
+    await fsp.unlink(finalBlobPath).catch(() => {});
+    throw err;
   }
-  return record;
+}
+
+export async function recoverVaultItems(): Promise<{
+  recoveredCount: number;
+  cleanedTempCount: number;
+  totalItems: number;
+  items: VaultItemRecord[];
+}> {
+  await fsp.mkdir(SECURE_VAULT_DIR, { recursive: true });
+  const currentIndex = await readVaultIndex();
+  const byId = new Map<string, VaultItemRecord>();
+  for (const item of currentIndex) {
+    if (item?.id) byId.set(item.id, item);
+  }
+
+  const dirEntries = await fsp.readdir(SECURE_VAULT_DIR, { withFileTypes: true });
+  const activeBlobIds = new Set<string>();
+  let cleanedTempCount = 0;
+  let recoveredCount = 0;
+
+  for (const ent of dirEntries) {
+    if (!ent.isFile()) continue;
+    const full = path.join(SECURE_VAULT_DIR, ent.name);
+    if (ent.name.includes('.tmp')) {
+      await fsp.unlink(full).catch(() => {});
+      cleanedTempCount++;
+      continue;
+    }
+    if (/^vault_[a-f0-9]{20}\.zmenc$/.test(ent.name)) {
+      const id = ent.name.slice(0, -6);
+      activeBlobIds.add(id);
+      if (!byId.has(id)) {
+        const st = await fsp.stat(full);
+        const raw = await fsp.readFile(full);
+        const sha = crypto.createHash('sha256').update(raw).digest('hex');
+        byId.set(id, {
+          id,
+          label: `Recovered Vault Item (${id.slice(-6)})`,
+          encryptedBytes: st.size,
+          ciphertextSha256: sha,
+          createdAt: Math.round(st.mtimeMs || Date.now()),
+          algorithm: 'AES-256-GCM',
+        });
+        recoveredCount++;
+      }
+    }
+  }
+
+  const reconciled = Array.from(byId.values())
+    .filter((item) => activeBlobIds.has(item.id))
+    .sort((a, b) => b.createdAt - a.createdAt);
+  await writeVaultIndex(reconciled);
+
+  return {
+    recoveredCount,
+    cleanedTempCount,
+    totalItems: reconciled.length,
+    items: reconciled,
+  };
 }
 
 export async function unlockVaultFile(
   vaultId: string,
   password: string,
   destinationFolder = '',
-  confirmOverwrite = false
+  confirmOverwrite = false,
+  conflictPolicy?: 'fail' | 'overwrite' | 'rename'
 ) {
   if (!/^vault_[a-f0-9]{20}$/.test(vaultId)) {
     throw new Error('Invalid vault item identifier.');
@@ -1617,22 +1723,48 @@ export async function unlockVaultFile(
   const parsed = JSON.parse(decrypted.toString('utf8')) as {
     originalName: string;
     originalRelPath: string;
+    originalSha256?: string;
     contentBase64: string;
   };
   const safeName = validateSingleName(parsed.originalName || 'restored_file.bin');
+  const fileBuf = Buffer.from(parsed.contentBase64, 'base64');
+  if (parsed.originalSha256) {
+    const actualSha = crypto.createHash('sha256').update(fileBuf).digest('hex');
+    if (actualSha.toLowerCase() !== parsed.originalSha256.toLowerCase()) {
+      throw new Error('Decrypted vault file failed SHA-256 integrity verification.');
+    }
+  }
+
   const destDirRel = normalizeRelPath(destinationFolder);
-  const outRel = destDirRel ? `${destDirRel}/${safeName}` : safeName;
-  const outFull = resolveSafeSubpath(INTERNAL_ROOT, outRel);
+  const policy = conflictPolicy || (confirmOverwrite ? 'overwrite' : 'fail');
+  let outRel = destDirRel ? `${destDirRel}/${safeName}` : safeName;
+  let outFull = resolveSafeSubpath(INTERNAL_ROOT, outRel);
 
   const exists = await fsp
     .access(outFull)
     .then(() => true)
     .catch(() => false);
-  if (exists && !confirmOverwrite) {
-    throw new Error(`Destination file already exists: ${outRel}. Confirm overwrite to restore.`);
+  if (exists) {
+    if (policy === 'fail') {
+      throw new Error(`Destination file already exists: ${outRel}. Confirm overwrite or use rename to restore.`);
+    }
+    if (policy === 'rename') {
+      const ext = path.extname(safeName);
+      const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+      let i = 1;
+      while (
+        await fsp
+          .access(outFull)
+          .then(() => true)
+          .catch(() => false)
+      ) {
+        const candidateName = `${stem} (${i++})${ext}`;
+        outRel = destDirRel ? `${destDirRel}/${candidateName}` : candidateName;
+        outFull = resolveSafeSubpath(INTERNAL_ROOT, outRel);
+      }
+    }
   }
 
-  const fileBuf = Buffer.from(parsed.contentBase64, 'base64');
   await atomicWriteFile(outFull, fileBuf);
   return { restoredPath: outRel, bytes: fileBuf.length, originalName: safeName };
 }

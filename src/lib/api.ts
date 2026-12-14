@@ -356,7 +356,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.4.1' };
+      return { ok: true, version: '2.5.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -2156,6 +2156,7 @@ export const api = {
     password: string;
     destinationFolder?: string;
     confirmOverwrite?: boolean;
+    conflictPolicy?: 'fail' | 'overwrite' | 'rename';
   }) =>
     withFallback(
       () =>
@@ -2167,6 +2168,24 @@ export const api = {
           }
         ),
       () => standaloneToolsApi.toolsUnlockVault(payload)
+    ),
+
+  toolsRecoverVault: () =>
+    withFallback(
+      () =>
+        request<{
+          recoveredCount: number;
+          cleanedTempCount: number;
+          totalItems: number;
+          items: Array<{
+            id: string;
+            label: string;
+            encryptedBytes: number;
+            createdAt: number;
+            algorithm: 'AES-256-GCM';
+          }>;
+        }>('/api/tools/security/vault/recover', { method: 'POST' }),
+      () => standaloneToolsApi.toolsRecoverVault()
     ),
 
   toolsDeleteVaultItem: (vaultId: string, confirmDelete: boolean) =>
@@ -2268,6 +2287,7 @@ export const api = {
     folderPath: string;
     port?: number;
     ttlMinutes?: number;
+    mode?: 'send_only' | 'receive_only' | 'two_way';
     allowUpload?: boolean;
   }) =>
     withFallback(

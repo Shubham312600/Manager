@@ -38,6 +38,49 @@ import {
 
 const CLOUD_STATE_KEY = 'zmanager_standalone_cloud_v1';
 const OFFLINE_CACHE_DIR = '.zmanager_offline_cache';
+export const MAX_STANDALONE_WEBDAV_TRANSFER_BYTES = 100 * 1024 * 1024; // 100 MB bounded browser/WebView ceiling
+const DEFAULT_WEBDAV_TIMEOUT_MS = 20_000;
+
+export type WebDavErrorCode =
+  | 'AUTH_FAILED'
+  | 'NOT_FOUND'
+  | 'SERVER_ERROR'
+  | 'TIMEOUT'
+  | 'MALFORMED_XML'
+  | 'INCOMPLETE_LISTING'
+  | 'PRECONDITION_FAILED'
+  | 'NETWORK_ERROR'
+  | 'SIZE_LIMIT'
+  | 'ABORTED';
+
+export class WebDavRequestError extends Error {
+  public readonly status: number;
+  public readonly code: WebDavErrorCode;
+
+  constructor(code: WebDavErrorCode, status: number, message: string) {
+    super(message);
+    this.name = 'WebDavRequestError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface WebDavSyncBaselineEntry {
+  localSha256: string;
+  localSize: number;
+  localModifiedAt: number;
+  remoteEtag: string;
+  remoteSize: number;
+  remoteModifiedAt: number;
+  verifiedAt: number;
+}
+
+export interface SyncFileStatusRecord {
+  relativePath: string;
+  action: 'uploaded' | 'downloaded' | 'skipped' | 'conflict' | 'failed';
+  verified: boolean;
+  detail: string;
+}
 
 interface StandaloneCloudAccountRecord extends CloudAccount {
   username?: string;
@@ -48,6 +91,7 @@ interface StandaloneCloudPersistedState {
   syncPairs: SyncPair[];
   syncHistory: SyncHistoryEntry[];
   offlineCache: Array<OfflineCacheEntry & { localCachePath: string }>;
+  syncBaselines: Record<string, Record<string, WebDavSyncBaselineEntry>>;
 }
 
 // Security: In browser-only mode, WebDAV passwords are kept strictly in runtime memory (never persisted to localStorage or sessionStorage).
@@ -81,7 +125,7 @@ function writeCloudRaw(val: string): void {
 function loadCloudState(): StandaloneCloudPersistedState {
   const raw = readCloudRaw();
   if (!raw) {
-    return { accounts: [], syncPairs: [], syncHistory: [], offlineCache: [] };
+    return { accounts: [], syncPairs: [], syncHistory: [], offlineCache: [], syncBaselines: {} };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<StandaloneCloudPersistedState>;
@@ -90,9 +134,11 @@ function loadCloudState(): StandaloneCloudPersistedState {
       syncPairs: Array.isArray(parsed.syncPairs) ? parsed.syncPairs : [],
       syncHistory: Array.isArray(parsed.syncHistory) ? parsed.syncHistory : [],
       offlineCache: Array.isArray(parsed.offlineCache) ? parsed.offlineCache : [],
+      syncBaselines:
+        parsed.syncBaselines && typeof parsed.syncBaselines === 'object' ? parsed.syncBaselines : {},
     };
   } catch {
-    return { accounts: [], syncPairs: [], syncHistory: [], offlineCache: [] };
+    return { accounts: [], syncPairs: [], syncHistory: [], offlineCache: [], syncBaselines: {} };
   }
 }
 
@@ -276,9 +322,38 @@ export function parseWebDavMultiStatusXml(
   accountId: string
 ): {
   items: StorageItem[];
+  etagsByPath: Record<string, string>;
   quotaUsedBytes: number | null;
   quotaAvailableBytes: number | null;
 } {
+  const trimmedXml = (xml || '').trim();
+  if (!trimmedXml) {
+    throw new WebDavRequestError(
+      'MALFORMED_XML',
+      207,
+      'WebDAV server returned an empty PROPFIND body. Sync aborted to prevent data loss.'
+    );
+  }
+  const hasOpenMultistatus = /<(?:[a-zA-Z0-9_-]+:)?multistatus\b[^>]*>/i.test(trimmedXml);
+  const hasCloseMultistatus = /<\/(?:[a-zA-Z0-9_-]+:)?multistatus\s*>/i.test(trimmedXml);
+  if (!hasOpenMultistatus || !hasCloseMultistatus) {
+    throw new WebDavRequestError(
+      'MALFORMED_XML',
+      207,
+      'WebDAV PROPFIND response is truncated or not a valid DAV:multistatus XML document.'
+    );
+  }
+
+  const openRespCount = (trimmedXml.match(/<(?:[a-zA-Z0-9_-]+:)?response\b[^>]*>/gi) || []).length;
+  const closeRespCount = (trimmedXml.match(/<\/(?:[a-zA-Z0-9_-]+:)?response\s*>/gi) || []).length;
+  if (openRespCount !== closeRespCount) {
+    throw new WebDavRequestError(
+      'INCOMPLETE_LISTING',
+      207,
+      'WebDAV PROPFIND listing contains unclosed <response> elements (truncated response).'
+    );
+  }
+
   const base = new URL(baseEndpointUrl);
   const basePath = base.pathname.replace(/\/+$/, '');
   const cleanReqDir = standaloneNormalizePath(requestedDirRel);
@@ -286,14 +361,40 @@ export function parseWebDavMultiStatusXml(
 
   const responseRegex = /<(?:[a-zA-Z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?response>/gi;
   const items: StorageItem[] = [];
+  const etagsByPath: Record<string, string> = {};
   let quotaUsedBytes: number | null = null;
   let quotaAvailableBytes: number | null = null;
+  let responseCount = 0;
 
   let match: RegExpExecArray | null;
-  while ((match = responseRegex.exec(xml)) !== null) {
+  while ((match = responseRegex.exec(trimmedXml)) !== null) {
+    responseCount += 1;
     const block = match[1];
+    // Reject response-level error statuses outside <propstat> (signals incomplete listing)
+    const blockWithoutPropstat = block.replace(
+      /<(?:[a-zA-Z0-9_-]+:)?propstat\b[^>]*>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?propstat>/gi,
+      ''
+    );
+    const responseLevelStatus = extractXmlTag(blockWithoutPropstat, 'status');
+    if (
+      responseLevelStatus &&
+      !/\b(200|207)\b/.test(responseLevelStatus)
+    ) {
+      throw new WebDavRequestError(
+        'INCOMPLETE_LISTING',
+        207,
+        `WebDAV listing included a non-OK response status (${responseLevelStatus}). Aborting to protect remote files.`
+      );
+    }
+
     const hrefRaw = extractXmlTag(block, 'href');
-    if (!hrefRaw) continue;
+    if (!hrefRaw) {
+      throw new WebDavRequestError(
+        'MALFORMED_XML',
+        207,
+        'WebDAV PROPFIND response entry is missing <href>.'
+      );
+    }
 
     // Extract quota if present on the directory response
     const usedRaw = extractXmlTag(block, 'quota-used-bytes');
@@ -334,9 +435,14 @@ export function parseWebDavMultiStatusXml(
     const lenStr = extractXmlTag(block, 'getcontentlength');
     const lastModStr = extractXmlTag(block, 'getlastmodified');
     const contentType = extractXmlTag(block, 'getcontenttype');
+    const etag = (extractXmlTag(block, 'getetag') || '').trim();
     const name = standaloneGetBaseName(relPath);
     const modifiedAt = lastModStr ? Date.parse(lastModStr) || Date.now() : Date.now();
     const size = !isCollection && lenStr && /^\d+$/.test(lenStr) ? Number(lenStr) : 0;
+
+    if (etag) {
+      etagsByPath[relPath] = etag;
+    }
 
     items.push({
       id: relPath,
@@ -359,7 +465,15 @@ export function parseWebDavMultiStatusXml(
     });
   }
 
-  return { items, quotaUsedBytes, quotaAvailableBytes };
+  if (responseCount === 0) {
+    throw new WebDavRequestError(
+      'INCOMPLETE_LISTING',
+      207,
+      'WebDAV PROPFIND multistatus contained zero <response> entries; refusing to treat as an empty folder.'
+    );
+  }
+
+  return { items, etagsByPath, quotaUsedBytes, quotaAvailableBytes };
 }
 
 function getAccountOrThrow(accountId: string | null): StandaloneCloudAccountRecord {
@@ -376,13 +490,150 @@ function getAccountOrThrow(accountId: string | null): StandaloneCloudAccountReco
   return found;
 }
 
+async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', copy);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback for environments without SubtleCrypto
+  return standaloneSha256Hex(standaloneBytesToBase64(bytes));
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_WEBDAV_TIMEOUT_MS,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new WebDavRequestError('ABORTED', 0, 'WebDAV operation was cancelled.');
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new WebDavRequestError('TIMEOUT', 0, `WebDAV request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    if (externalSignal?.aborted) {
+      throw new WebDavRequestError('ABORTED', 0, 'WebDAV operation was cancelled.');
+    }
+    if (err instanceof WebDavRequestError) throw err;
+    throw new WebDavRequestError(
+      'NETWORK_ERROR',
+      0,
+      err instanceof Error ? err.message : 'Network error contacting WebDAV server.'
+    );
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function readResponseBytesBounded(
+  res: Response,
+  maxBytes = MAX_STANDALONE_WEBDAV_TRANSFER_BYTES,
+  signal?: AbortSignal,
+  onProgress?: (loadedBytes: number, totalBytes: number | null) => void
+): Promise<Uint8Array> {
+  const declaredLenHeader = res.headers?.get?.('content-length');
+  const declaredLen = declaredLenHeader && /^\d+$/.test(declaredLenHeader) ? Number(declaredLenHeader) : null;
+  if (declaredLen !== null && declaredLen > maxBytes) {
+    throw new WebDavRequestError(
+      'SIZE_LIMIT',
+      413,
+      `Remote file (${Math.round(declaredLen / (1024 * 1024))} MB) exceeds the ${Math.round(
+        maxBytes / (1024 * 1024)
+      )} MB bounded transfer limit.`
+    );
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          throw new WebDavRequestError('ABORTED', 0, 'Download cancelled by user.');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new WebDavRequestError(
+              'SIZE_LIMIT',
+              413,
+              `Download stream exceeded the ${Math.round(maxBytes / (1024 * 1024))} MB bounded memory limit.`
+            );
+          }
+          chunks.push(value);
+          onProgress?.(total, declaredLen);
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+    if (declaredLen !== null && total !== declaredLen) {
+      throw new WebDavRequestError(
+        'INCOMPLETE_LISTING',
+        res.status,
+        `Incomplete WebDAV download: received ${total} of ${declaredLen} expected bytes.`
+      );
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  // Fallback for synthetic test Response objects without ReadableStream body
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new WebDavRequestError(
+      'SIZE_LIMIT',
+      413,
+      `Response payload exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB bounded transfer limit.`
+    );
+  }
+  onProgress?.(buf.byteLength, declaredLen ?? buf.byteLength);
+  return buf;
+}
+
 async function webDavPropfind(
   account: StandaloneCloudAccountRecord,
   relPath: string,
-  depth: '0' | '1' = '1'
+  depth: '0' | '1' = '1',
+  signal?: AbortSignal
 ): Promise<{
   status: number;
   items: StorageItem[];
+  etagsByPath: Record<string, string>;
   quotaUsedBytes: number | null;
   quotaAvailableBytes: number | null;
 }> {
@@ -390,66 +641,171 @@ async function webDavPropfind(
   const propfindBody =
     '<?xml version="1.0" encoding="utf-8"?>' +
     '<D:propfind xmlns:D="DAV:"><D:prop>' +
-    '<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getcontenttype/>' +
+    '<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getcontenttype/><D:getetag/>' +
     '<D:quota-used-bytes/><D:quota-available-bytes/>' +
     '</D:prop></D:propfind>';
 
-  const res = await fetch(url, {
-    method: 'PROPFIND',
-    headers: {
-      ...buildAuthHeadersForAccount(account),
-      Depth: depth,
-      'Content-Type': 'application/xml; charset=utf-8',
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'PROPFIND',
+      headers: {
+        ...buildAuthHeadersForAccount(account),
+        Depth: depth,
+        'Content-Type': 'application/xml; charset=utf-8',
+      },
+      body: propfindBody,
     },
-    body: propfindBody,
-  });
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    signal
+  );
 
   if (res.status === 401 || res.status === 403) {
-    throw new Error(
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
       `WebDAV authentication failed (HTTP ${res.status}). Re-enter credentials for "${account.displayName}".`
     );
   }
+  if (res.status === 404) {
+    throw new WebDavRequestError(
+      'NOT_FOUND',
+      404,
+      `WebDAV directory "${relPath || '/'}" not found (HTTP 404).`
+    );
+  }
+  if (res.status >= 500 || res.status === 408 || res.status === 429) {
+    throw new WebDavRequestError(
+      'SERVER_ERROR',
+      res.status,
+      `WebDAV server unavailable (HTTP ${res.status}) for "${relPath || '/'}".`
+    );
+  }
   if (!res.ok && res.status !== 207) {
-    throw new Error(`WebDAV server responded with HTTP ${res.status} for "${relPath || '/'}".`);
+    throw new WebDavRequestError(
+      'INCOMPLETE_LISTING',
+      res.status,
+      `WebDAV server responded with unexpected HTTP ${res.status} for "${relPath || '/'}".`
+    );
   }
 
-  const xml = await res.text();
+  const xmlBytes = await readResponseBytesBounded(res, 8 * 1024 * 1024, signal);
+  const xml = new TextDecoder('utf-8').decode(xmlBytes);
   const parsed = parseWebDavMultiStatusXml(xml, account.endpointUrl!, relPath, account.id);
   return { status: res.status, ...parsed };
 }
 
-async function webDavGetBytes(account: StandaloneCloudAccountRecord, relPath: string): Promise<Uint8Array> {
+async function webDavGetBytes(
+  account: StandaloneCloudAccountRecord,
+  relPath: string,
+  signal?: AbortSignal
+): Promise<{ bytes: Uint8Array; etag: string }> {
   const url = buildWebDavUrl(account.endpointUrl!, relPath, false);
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: buildAuthHeadersForAccount(account),
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to download "${relPath}" from WebDAV (HTTP ${res.status}).`);
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'GET',
+      headers: buildAuthHeadersForAccount(account),
+    },
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    signal
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
+      `WebDAV authentication failed downloading "${relPath}" (HTTP ${res.status}).`
+    );
   }
-  return new Uint8Array(await res.arrayBuffer());
+  if (res.status === 404) {
+    throw new WebDavRequestError('NOT_FOUND', 404, `Remote file "${relPath}" not found (HTTP 404).`);
+  }
+  if (!res.ok) {
+    throw new WebDavRequestError(
+      res.status >= 500 ? 'SERVER_ERROR' : 'NETWORK_ERROR',
+      res.status,
+      `Failed to download "${relPath}" from WebDAV (HTTP ${res.status}).`
+    );
+  }
+  const bytes = await readResponseBytesBounded(res, MAX_STANDALONE_WEBDAV_TRANSFER_BYTES, signal);
+  const etag = (res.headers?.get?.('etag') || '').trim();
+  return { bytes, etag };
 }
 
 async function webDavPutBytes(
   account: StandaloneCloudAccountRecord,
   relPath: string,
-  bytes: Uint8Array,
-  contentType = 'application/octet-stream'
-): Promise<void> {
-  const url = buildWebDavUrl(account.endpointUrl!, relPath, false);
-  const bodyCopy = new Uint8Array(bytes.byteLength);
-  bodyCopy.set(bytes);
-  const res = await fetch(url, {
-    method: 'PUT',
-    headers: {
-      ...buildAuthHeadersForAccount(account),
-      'Content-Type': contentType,
-    },
-    body: bodyCopy,
-  });
-  if (!res.ok && res.status !== 201 && res.status !== 204) {
-    throw new Error(`Failed to upload "${relPath}" to WebDAV (HTTP ${res.status}).`);
+  bytesOrBlob: Uint8Array | Blob,
+  contentType = 'application/octet-stream',
+  options?: { ifMatch?: string; ifNoneMatch?: string; signal?: AbortSignal }
+): Promise<{ etag: string; status: number }> {
+  const byteSize = bytesOrBlob instanceof Blob ? bytesOrBlob.size : bytesOrBlob.byteLength;
+  if (byteSize > MAX_STANDALONE_WEBDAV_TRANSFER_BYTES) {
+    throw new WebDavRequestError(
+      'SIZE_LIMIT',
+      413,
+      `Upload file "${relPath}" (${Math.round(byteSize / (1024 * 1024))} MB) exceeds the ${Math.round(
+        MAX_STANDALONE_WEBDAV_TRANSFER_BYTES / (1024 * 1024)
+      )} MB bounded transfer limit.`
+    );
   }
+  const url = buildWebDavUrl(account.endpointUrl!, relPath, false);
+  const headers: Record<string, string> = {
+    ...buildAuthHeadersForAccount(account),
+    'Content-Type': contentType,
+  };
+  if (options?.ifNoneMatch) {
+    headers['If-None-Match'] = options.ifNoneMatch;
+  } else if (options?.ifMatch) {
+    headers['If-Match'] = options.ifMatch;
+  }
+
+  let body: BodyInit;
+  if (bytesOrBlob instanceof Blob) {
+    // Pass File/Blob directly so fetch streams without full-file ArrayBuffer duplication
+    body = bytesOrBlob;
+  } else {
+    const bodyCopy = new Uint8Array(bytesOrBlob.byteLength);
+    bodyCopy.set(bytesOrBlob);
+    body = bodyCopy;
+  }
+
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'PUT',
+      headers,
+      body,
+    },
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    options?.signal
+  );
+
+  if (res.status === 412) {
+    throw new WebDavRequestError(
+      'PRECONDITION_FAILED',
+      412,
+      `Conditional WebDAV write rejected for "${relPath}" (HTTP 412 Precondition Failed — remote version changed concurrently).`
+    );
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
+      `WebDAV authentication failed uploading "${relPath}" (HTTP ${res.status}).`
+    );
+  }
+  if (!res.ok && res.status !== 201 && res.status !== 204) {
+    throw new WebDavRequestError(
+      res.status >= 500 ? 'SERVER_ERROR' : 'NETWORK_ERROR',
+      res.status,
+      `Failed to upload "${relPath}" to WebDAV (HTTP ${res.status}).`
+    );
+  }
+  return {
+    etag: (res.headers?.get?.('etag') || '').trim(),
+    status: res.status,
+  };
 }
 
 async function webDavMkcol(account: StandaloneCloudAccountRecord, relPath: string): Promise<void> {
@@ -866,10 +1222,10 @@ export const standaloneCloudApi = {
     for (const file of Array.from(files)) {
       const safeName = standaloneValidateItemName(file.name);
       const target = standaloneJoinPath(parentPath, safeName);
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      await webDavPutBytes(acc, target, bytes, file.type || standaloneInferMimeType(safeName, false));
+      // Stream File directly via Fetch body without duplicating into an in-memory ArrayBuffer
+      await webDavPutBytes(acc, target, file, file.type || standaloneInferMimeType(safeName, false));
       uploaded.push(target);
-      totalBytes += bytes.byteLength;
+      totalBytes += file.size;
     }
     standaloneRecordOperation(
       'upload',
@@ -912,7 +1268,7 @@ export const standaloneCloudApi = {
   async readWebDavText(accountId: string | null, itemPath: string) {
     const acc = getAccountOrThrow(accountId);
     const clean = standaloneNormalizePath(itemPath);
-    const bytes = await webDavGetBytes(acc, clean);
+    const { bytes } = await webDavGetBytes(acc, clean);
     const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
     return {
       path: clean,
@@ -937,7 +1293,7 @@ export const standaloneCloudApi = {
   async readWebDavRaw(accountId: string | null, itemPath: string) {
     const acc = getAccountOrThrow(accountId);
     const clean = standaloneNormalizePath(itemPath);
-    const bytes = await webDavGetBytes(acc, clean);
+    const { bytes } = await webDavGetBytes(acc, clean);
     return {
       base64: standaloneBytesToBase64(bytes),
       mimeType: standaloneInferMimeType(clean, false),
@@ -977,7 +1333,7 @@ export const standaloneCloudApi = {
       try {
         const bytes =
           payload.sourceProviderId === 'cloud_webdav' && srcAcc
-            ? await webDavGetBytes(srcAcc, src)
+            ? (await webDavGetBytes(srcAcc, src)).bytes
             : await standaloneReadBytes(src);
 
         if (payload.destProviderId === 'cloud_webdav' && dstAcc) {
@@ -1079,7 +1435,14 @@ export const standaloneCloudApi = {
     return { pair };
   },
 
-  async runSyncPair(id: string): Promise<{ history: SyncHistoryEntry; conflicts: SyncConflictItem[] }> {
+  async runSyncPair(
+    id: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<{
+    history: SyncHistoryEntry;
+    conflicts: SyncConflictItem[];
+    fileResults: SyncFileStatusRecord[];
+  }> {
     const state = loadCloudState();
     const pair = state.syncPairs.find((p) => p.id === id);
     if (!pair) throw new Error('Sync pair not found.');
@@ -1089,65 +1452,394 @@ export const standaloneCloudApi = {
     let uploadedCount = 0;
     let downloadedCount = 0;
     const conflicts: SyncConflictItem[] = [];
+    const fileResults: SyncFileStatusRecord[] = [];
 
     await standaloneMkdir(pair.localPath);
-    const [localEntries, remoteRes] = await Promise.all([
-      standaloneListDirEntries(pair.localPath, false),
-      webDavPropfind(acc, pair.remotePath, '1').catch(async () => {
-        await webDavMkcol(acc, pair.remotePath).catch(() => {});
-        return { status: 207, items: [] as StorageItem[], quotaUsedBytes: null, quotaAvailableBytes: null };
-      }),
-    ]);
+    const localEntries = await standaloneListDirEntries(pair.localPath, false);
+
+    // Phase 3 Data-Integrity Rule:
+    // ONLY a confirmed HTTP 404 is treated as a missing remote directory.
+    // Auth (401/403), 5xx, timeout, malformed XML, or incomplete listing MUST abort
+    // immediately without ever treating the folder as empty or overwriting remote files.
+    let remoteRes: {
+      status: number;
+      items: StorageItem[];
+      etagsByPath: Record<string, string>;
+      quotaUsedBytes: number | null;
+      quotaAvailableBytes: number | null;
+    };
+    try {
+      remoteRes = await webDavPropfind(acc, pair.remotePath, '1', options?.signal);
+    } catch (err) {
+      if (err instanceof WebDavRequestError && err.code === 'NOT_FOUND' && err.status === 404) {
+        if (pair.direction === 'upload' || pair.direction === 'two_way') {
+          await webDavMkcol(acc, pair.remotePath);
+        }
+        remoteRes = {
+          status: 404,
+          items: [],
+          etagsByPath: {},
+          quotaUsedBytes: null,
+          quotaAvailableBytes: null,
+        };
+      } else {
+        const reason = err instanceof Error ? err.message : 'Remote WebDAV listing failed.';
+        const failedHistory: SyncHistoryEntry = {
+          id: makeCloudId('sh'),
+          syncPairId: pair.id,
+          syncPairName: pair.name,
+          startedAt,
+          completedAt: Date.now(),
+          uploadedCount: 0,
+          downloadedCount: 0,
+          conflictCount: 0,
+          status: 'failed',
+          summary: `Sync aborted safely without overwriting files: ${reason}`,
+        };
+        pair.lastRunAt = failedHistory.completedAt;
+        pair.lastStatus = failedHistory.summary;
+        state.syncHistory = [failedHistory, ...state.syncHistory].slice(0, 50);
+        saveCloudState(state);
+        throw err;
+      }
+    }
+
+    const pairBaseline: Record<string, WebDavSyncBaselineEntry> = {
+      ...(state.syncBaselines[pair.id] || {}),
+    };
+    const persistBaselineCheckpoint = () => {
+      state.syncBaselines[pair.id] = { ...pairBaseline };
+      saveCloudState(state);
+    };
 
     const localFiles = new Map(localEntries.filter((e) => !e.isDirectory).map((e) => [e.name, e]));
     const remoteFiles = new Map(remoteRes.items.filter((e) => !e.isDirectory).map((e) => [e.name, e]));
-    const allNames = new Set([...localFiles.keys(), ...remoteFiles.keys()]);
+    const allNames = Array.from(new Set([...localFiles.keys(), ...remoteFiles.keys()])).sort();
 
     for (const fileName of allNames) {
+      if (options?.signal?.aborted) {
+        persistBaselineCheckpoint();
+        throw new WebDavRequestError('ABORTED', 0, 'Sync cancelled by user.');
+      }
+
       const loc = localFiles.get(fileName);
       const rem = remoteFiles.get(fileName);
       const localFilePath = standaloneJoinPath(pair.localPath, fileName);
       const remoteFilePath = standaloneJoinPath(pair.remotePath, fileName);
+      const remoteEtag = rem ? remoteRes.etagsByPath[rem.path] || '' : '';
+      const base = pairBaseline[fileName];
 
       if (loc && !rem) {
         if (pair.direction === 'upload' || pair.direction === 'two_way') {
           const bytes = await standaloneReadBytes(loc.path);
-          await webDavPutBytes(acc, remoteFilePath, bytes, standaloneInferMimeType(fileName, false));
-          uploadedCount += 1;
+          const localSha = await computeBytesSha256Hex(bytes);
+          try {
+            const putRes = await webDavPutBytes(
+              acc,
+              remoteFilePath,
+              bytes,
+              standaloneInferMimeType(fileName, false),
+              { ifNoneMatch: '*', signal: options?.signal }
+            );
+            uploadedCount += 1;
+            pairBaseline[fileName] = {
+              localSha256: localSha,
+              localSize: bytes.byteLength,
+              localModifiedAt: loc.modifiedAt,
+              remoteEtag: putRes.etag,
+              remoteSize: bytes.byteLength,
+              remoteModifiedAt: Date.now(),
+              verifiedAt: Date.now(),
+            };
+            persistBaselineCheckpoint();
+            fileResults.push({
+              relativePath: fileName,
+              action: 'uploaded',
+              verified: true,
+              detail: 'Uploaded new local file with If-None-Match protection.',
+            });
+          } catch (putErr) {
+            if (putErr instanceof WebDavRequestError && putErr.code === 'PRECONDITION_FAILED') {
+              conflicts.push({
+                relativePath: fileName,
+                localSize: loc.size,
+                localModifiedAt: loc.modifiedAt,
+                remoteSize: 0,
+                remoteModifiedAt: Date.now(),
+                reason: 'Remote file appeared concurrently (HTTP 412 Precondition Failed); upload aborted to preserve remote version.',
+              });
+              fileResults.push({
+                relativePath: fileName,
+                action: 'conflict',
+                verified: false,
+                detail: 'Concurrent remote creation detected (HTTP 412).',
+              });
+            } else {
+              throw putErr;
+            }
+          }
+        } else {
+          fileResults.push({
+            relativePath: fileName,
+            action: 'skipped',
+            verified: true,
+            detail: 'Skipped local-only file in download-only mode.',
+          });
         }
-      } else if (!loc && rem) {
+        continue;
+      }
+
+      if (!loc && rem) {
         if (pair.direction === 'download' || pair.direction === 'two_way') {
-          const bytes = await webDavGetBytes(acc, rem.path);
-          await standaloneWriteBytes(localFilePath, bytes);
+          const dl = await webDavGetBytes(acc, rem.path, options?.signal);
+          const sha = await computeBytesSha256Hex(dl.bytes);
+          await standaloneWriteBytes(localFilePath, dl.bytes);
           downloadedCount += 1;
+          pairBaseline[fileName] = {
+            localSha256: sha,
+            localSize: dl.bytes.byteLength,
+            localModifiedAt: Date.now(),
+            remoteEtag: dl.etag || remoteEtag,
+            remoteSize: dl.bytes.byteLength,
+            remoteModifiedAt: rem.modifiedAt,
+            verifiedAt: Date.now(),
+          };
+          persistBaselineCheckpoint();
+          fileResults.push({
+            relativePath: fileName,
+            action: 'downloaded',
+            verified: true,
+            detail: 'Downloaded and verified new remote file.',
+          });
+        } else {
+          fileResults.push({
+            relativePath: fileName,
+            action: 'skipped',
+            verified: true,
+            detail: 'Skipped remote-only file in upload-only mode.',
+          });
         }
-      } else if (loc && rem && loc.size !== rem.size) {
-        if (pair.conflictPolicy === 'keep_local') {
-          const bytes = await standaloneReadBytes(loc.path);
-          await webDavPutBytes(acc, remoteFilePath, bytes, standaloneInferMimeType(fileName, false));
-          uploadedCount += 1;
-        } else if (pair.conflictPolicy === 'keep_remote') {
-          const bytes = await webDavGetBytes(acc, rem.path);
-          await standaloneWriteBytes(localFilePath, bytes);
+        continue;
+      }
+
+      if (loc && rem) {
+        const localBytes = await standaloneReadBytes(loc.path);
+        const localSha = await computeBytesSha256Hex(localBytes);
+
+        let localChanged = false;
+        let remoteChanged = false;
+        let prefetchedRemote: { bytes: Uint8Array; etag: string } | null = null;
+
+        if (base) {
+          localChanged = localSha !== base.localSha256 || loc.size !== base.localSize;
+          if (base.remoteEtag && remoteEtag) {
+            remoteChanged = remoteEtag !== base.remoteEtag || rem.size !== base.remoteSize;
+          } else {
+            // Without ETags, verify content via SHA-256 when size matches so same-size edits are NEVER missed
+            if (rem.size !== base.remoteSize || Math.abs(rem.modifiedAt - base.remoteModifiedAt) > 2000) {
+              remoteChanged = true;
+            } else {
+              prefetchedRemote = await webDavGetBytes(acc, rem.path, options?.signal);
+              const remoteSha = await computeBytesSha256Hex(prefetchedRemote.bytes);
+              remoteChanged = remoteSha !== base.localSha256;
+            }
+          }
+        } else {
+          // No prior baseline: NEVER assume equal file sizes mean equal contents!
+          if (loc.size !== rem.size) {
+            localChanged = true;
+            remoteChanged = true;
+          } else {
+            prefetchedRemote = await webDavGetBytes(acc, rem.path, options?.signal);
+            const remoteSha = await computeBytesSha256Hex(prefetchedRemote.bytes);
+            if (remoteSha === localSha) {
+              // Byte-for-byte identical — record verified baseline and skip
+              pairBaseline[fileName] = {
+                localSha256: localSha,
+                localSize: localBytes.byteLength,
+                localModifiedAt: loc.modifiedAt,
+                remoteEtag: prefetchedRemote.etag || remoteEtag,
+                remoteSize: prefetchedRemote.bytes.byteLength,
+                remoteModifiedAt: rem.modifiedAt,
+                verifiedAt: Date.now(),
+              };
+              persistBaselineCheckpoint();
+              fileResults.push({
+                relativePath: fileName,
+                action: 'skipped',
+                verified: true,
+                detail: 'SHA-256 content matches remote copy.',
+              });
+              continue;
+            }
+            // Same size, DIFFERENT content!
+            localChanged = true;
+            remoteChanged = true;
+          }
+        }
+
+        if (!localChanged && !remoteChanged) {
+          fileResults.push({
+            relativePath: fileName,
+            action: 'skipped',
+            verified: true,
+            detail: 'Unchanged since verified baseline.',
+          });
+          continue;
+        }
+
+        if (localChanged && !remoteChanged && (pair.direction === 'upload' || pair.direction === 'two_way')) {
+          try {
+            const putRes = await webDavPutBytes(
+              acc,
+              remoteFilePath,
+              localBytes,
+              standaloneInferMimeType(fileName, false),
+              { ifMatch: remoteEtag || undefined, signal: options?.signal }
+            );
+            uploadedCount += 1;
+            pairBaseline[fileName] = {
+              localSha256: localSha,
+              localSize: localBytes.byteLength,
+              localModifiedAt: loc.modifiedAt,
+              remoteEtag: putRes.etag || remoteEtag,
+              remoteSize: localBytes.byteLength,
+              remoteModifiedAt: Date.now(),
+              verifiedAt: Date.now(),
+            };
+            persistBaselineCheckpoint();
+            fileResults.push({
+              relativePath: fileName,
+              action: 'uploaded',
+              verified: true,
+              detail: 'Uploaded locally modified file with conditional ETag guard.',
+            });
+            continue;
+          } catch (putErr) {
+            if (!(putErr instanceof WebDavRequestError && putErr.code === 'PRECONDITION_FAILED')) {
+              throw putErr;
+            }
+            // Fall through into conflict handling if remote changed concurrently
+            remoteChanged = true;
+          }
+        }
+
+        if (!localChanged && remoteChanged && (pair.direction === 'download' || pair.direction === 'two_way')) {
+          const dl = prefetchedRemote || (await webDavGetBytes(acc, rem.path, options?.signal));
+          const remoteSha = await computeBytesSha256Hex(dl.bytes);
+          await standaloneWriteBytes(localFilePath, dl.bytes);
           downloadedCount += 1;
+          pairBaseline[fileName] = {
+            localSha256: remoteSha,
+            localSize: dl.bytes.byteLength,
+            localModifiedAt: Date.now(),
+            remoteEtag: dl.etag || remoteEtag,
+            remoteSize: dl.bytes.byteLength,
+            remoteModifiedAt: rem.modifiedAt,
+            verifiedAt: Date.now(),
+          };
+          persistBaselineCheckpoint();
+          fileResults.push({
+            relativePath: fileName,
+            action: 'downloaded',
+            verified: true,
+            detail: 'Downloaded remotely modified file.',
+          });
+          continue;
+        }
+
+        // Genuine conflict (both modified or content diverged without baseline)
+        if (pair.conflictPolicy === 'keep_local' && (pair.direction === 'upload' || pair.direction === 'two_way')) {
+          const putRes = await webDavPutBytes(
+            acc,
+            remoteFilePath,
+            localBytes,
+            standaloneInferMimeType(fileName, false),
+            { ifMatch: remoteEtag || undefined, signal: options?.signal }
+          );
+          uploadedCount += 1;
+          pairBaseline[fileName] = {
+            localSha256: localSha,
+            localSize: localBytes.byteLength,
+            localModifiedAt: loc.modifiedAt,
+            remoteEtag: putRes.etag || remoteEtag,
+            remoteSize: localBytes.byteLength,
+            remoteModifiedAt: Date.now(),
+            verifiedAt: Date.now(),
+          };
+          persistBaselineCheckpoint();
+          fileResults.push({
+            relativePath: fileName,
+            action: 'uploaded',
+            verified: true,
+            detail: 'Conflict resolved using keep_local policy.',
+          });
+        } else if (pair.conflictPolicy === 'keep_remote' && (pair.direction === 'download' || pair.direction === 'two_way')) {
+          const dl = prefetchedRemote || (await webDavGetBytes(acc, rem.path, options?.signal));
+          const remoteSha = await computeBytesSha256Hex(dl.bytes);
+          await standaloneWriteBytes(localFilePath, dl.bytes);
+          downloadedCount += 1;
+          pairBaseline[fileName] = {
+            localSha256: remoteSha,
+            localSize: dl.bytes.byteLength,
+            localModifiedAt: Date.now(),
+            remoteEtag: dl.etag || remoteEtag,
+            remoteSize: dl.bytes.byteLength,
+            remoteModifiedAt: rem.modifiedAt,
+            verifiedAt: Date.now(),
+          };
+          persistBaselineCheckpoint();
+          fileResults.push({
+            relativePath: fileName,
+            action: 'downloaded',
+            verified: true,
+            detail: 'Conflict resolved using keep_remote policy.',
+          });
         } else if (pair.conflictPolicy === 'keep_both') {
-          const bytes = await webDavGetBytes(acc, rem.path);
+          const dl = prefetchedRemote || (await webDavGetBytes(acc, rem.path, options?.signal));
           const dot = fileName.lastIndexOf('.');
-          const base = dot > 0 ? fileName.slice(0, dot) : fileName;
+          const baseName = dot > 0 ? fileName.slice(0, dot) : fileName;
           const ext = dot > 0 ? fileName.slice(dot) : '';
           await standaloneWriteBytes(
-            standaloneJoinPath(pair.localPath, `${base}_remote_${Date.now()}${ext}`),
-            bytes
+            standaloneJoinPath(pair.localPath, `${baseName}_remote_${Date.now()}${ext}`),
+            dl.bytes
           );
           downloadedCount += 1;
-        } else {
           conflicts.push({
             relativePath: fileName,
             localSize: loc.size,
             localModifiedAt: loc.modifiedAt,
             remoteSize: rem.size,
             remoteModifiedAt: rem.modifiedAt,
-            reason: 'File size differs between local folder and remote WebDAV folder.',
+            reason:
+              loc.size === rem.size
+                ? 'Same-size files have different SHA-256 content; preserved both versions.'
+                : 'Local and remote versions diverged; preserved both versions.',
+          });
+          fileResults.push({
+            relativePath: fileName,
+            action: 'conflict',
+            verified: true,
+            detail: 'Preserved both local and remote versions.',
+          });
+        } else {
+          // Explicit 'ask' or unsupported direction: preserve BOTH sides without overwriting
+          conflicts.push({
+            relativePath: fileName,
+            localSize: loc.size,
+            localModifiedAt: loc.modifiedAt,
+            remoteSize: rem.size,
+            remoteModifiedAt: rem.modifiedAt,
+            reason:
+              loc.size === rem.size
+                ? 'Same-size files have different SHA-256 content between local and remote WebDAV folder.'
+                : 'File content differs between local folder and remote WebDAV folder.',
+          });
+          fileResults.push({
+            relativePath: fileName,
+            action: 'conflict',
+            verified: true,
+            detail: 'Conflict recorded without overwriting either version.',
           });
         }
       }
@@ -1171,14 +1863,16 @@ export const standaloneCloudApi = {
     pair.lastRunAt = completedAt;
     pair.lastStatus = history.summary;
     state.syncHistory = [history, ...state.syncHistory].slice(0, 50);
+    state.syncBaselines[pair.id] = pairBaseline;
     saveCloudState(state);
     standaloneRecordOperation('sync', `Synced ${pair.name}`, pair.localPath, pair.remotePath);
-    return { history, conflicts };
+    return { history, conflicts, fileResults };
   },
 
   async deleteSyncPair(id: string): Promise<{ ok: boolean }> {
     const state = loadCloudState();
     state.syncPairs = state.syncPairs.filter((p) => p.id !== id);
+    delete state.syncBaselines[id];
     saveCloudState(state);
     return { ok: true };
   },
@@ -1202,7 +1896,8 @@ export const standaloneCloudApi = {
     let bytes: Uint8Array;
     if (providerId === 'cloud_webdav') {
       const acc = getAccountOrThrow(accountId);
-      bytes = await webDavGetBytes(acc, cleanRemote);
+      const dl = await webDavGetBytes(acc, cleanRemote);
+      bytes = dl.bytes;
     } else {
       bytes = await standaloneReadBytes(cleanRemote);
     }
@@ -1251,6 +1946,6 @@ export const standaloneCloudApi = {
 
   resetCloudStateForTests(): void {
     runtimePasswordStore.clear();
-    saveCloudState({ accounts: [], syncPairs: [], syncHistory: [], offlineCache: [] });
+    saveCloudState({ accounts: [], syncPairs: [], syncHistory: [], offlineCache: [], syncBaselines: {} });
   },
 };

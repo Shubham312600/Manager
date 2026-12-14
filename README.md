@@ -1,4 +1,4 @@
-# ZManager (Manager Android File Manager) — v2.4.1 (`versionCode 20`)
+# ZManager (Manager Android File Manager) — v2.5.0 (`versionCode 21`)
 
 A Material 3 full-stack file manager built against all three Manager Master Specifications, featuring a capability-aware 7-location storage architecture, native Android SAF SD/USB removable storage, a persistent 12-state Operations Center & verified Download Manager, non-destructive Folder Sync comparison engine, persistent user-controlled manual ordering, a full ZIP/7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/GZIP/BZIP2/XZ archive engine (`7z-wasm` + `tar@8.1.8`), live SFTP (SSH with SHA-256 host-key pinning), Google Drive & WebDAV integration, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, **76-tool Tools & Utilities hub** (including local PDF Studio, ELF/DEX/3-stage APK Studio, Auto-Lock Secure Vault with Android Keystore status, Local File Version History, and opt-in Two-Way LAN HTTP sharing), Storage Intelligence with interactive Visual Storage Treemap, and authenticated Express + SQLite local development.
 

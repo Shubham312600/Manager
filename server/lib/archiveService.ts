@@ -769,8 +769,7 @@ async function addDirectoryToZip(
           `Archive source size exceeded limit (${Math.round(limits.maxTotalUncompressedBytes / (1024 * 1024))} MB).`
         );
       }
-      const data = await fsp.readFile(full);
-      zip.file(rel, data);
+      zip.file(rel, fs.createReadStream(full));
     }
   }
 }
@@ -809,8 +808,7 @@ export async function createArchive(
               `Archive source size exceeded limit (${Math.round(limits.maxTotalUncompressedBytes / (1024 * 1024))} MB).`
             );
           }
-          const data = await fsp.readFile(src);
-          zip.file(base, data);
+          zip.file(base, fs.createReadStream(src));
         }
       }
       await pipeline(

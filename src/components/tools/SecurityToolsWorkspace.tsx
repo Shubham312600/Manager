@@ -495,6 +495,33 @@ export function SecurityToolsWorkspace({
           </div>
 
           <div className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+            <div className="p-3.5 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900/50 rounded-t-2xl">
+              <div className="font-bold text-slate-800 dark:text-slate-100">
+                Locked Vault Items ({vaultItems.length})
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const res = await api.toolsRecoverVault();
+                    setVaultItems(res.items);
+                    onNotify(
+                      `Vault scan complete: ${res.totalItems} item(s) verified, ${res.recoveredCount} recovered, ${res.cleanedTempCount} stale temp file(s) cleaned.`,
+                      res.recoveredCount > 0 ? 'success' : 'info'
+                    );
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'Vault recovery scan failed', 'error');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                Scan &amp; Recover Vault Index
+              </button>
+            </div>
             {vaultItems.length === 0 ? (
               <div className="p-5 text-center text-slate-500">Your Secure Vault is currently empty.</div>
             ) : (
@@ -526,7 +553,7 @@ export function SecurityToolsWorkspace({
                           const res = await api.toolsUnlockVault({
                             vaultId: item.id,
                             password: unlockPassById[item.id] || '',
-                            confirmOverwrite: true,
+                            conflictPolicy: 'rename',
                           });
                           setUnlockPassById((p) => {
                             const next = { ...p };

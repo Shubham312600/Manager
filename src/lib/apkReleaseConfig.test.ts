@@ -195,9 +195,14 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
     /publish-branch-release/,
     'Release workflow must not contain legacy publish-branch-release job'
   );
-  assert.match(releaseWorkflow, /branches:\s*\n\s*-\s*main/);
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /branches:\s*\n\s*-\s*main/,
+    'Production release workflow must not auto-publish on main branch pushes (CI handles main)'
+  );
   assert.match(releaseWorkflow, /tags:\s*\n\s*-\s*'v\*'/);
   assert.match(releaseWorkflow, /workflow_dispatch:/);
+  assert.match(releaseWorkflow, /confirm_production_release:/);
   assert.match(releaseWorkflow, /contents:\s*write/);
   assert.match(releaseWorkflow, /android-actions\/setup-android@v3/);
   assert.match(releaseWorkflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
@@ -205,16 +210,20 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
   assert.match(releaseWorkflow, /npx eslint firestore\.rules/);
   assert.match(releaseWorkflow, /npx cap sync android/);
   assert.match(releaseWorkflow, /\.\/gradlew testDebugUnitTest assembleRelease --no-daemon/);
-  assert.match(releaseWorkflow, /\.\/gradlew testDebugUnitTest assembleDebug --no-daemon/);
   assert.match(releaseWorkflow, /apksigner/);
   assert.match(releaseWorkflow, /verify --verbose --print-certs/);
+  assert.match(releaseWorkflow, /aapt2/);
   assert.match(releaseWorkflow, /SHA256SUMS\.txt/);
   assert.match(releaseWorkflow, /CHANGELOG\.md/);
   assert.match(releaseWorkflow, /README\.md/);
   assert.match(releaseWorkflow, /softprops\/action-gh-release@v2/);
   assert.match(releaseWorkflow, /tr -d ' \\n\\r\\t' \| base64 --decode/);
-  assert.match(releaseWorkflow, /zmanager-\$\{VER\}-release\.apk/);
-  assert.match(releaseWorkflow, /zmanager-\$\{VER\}-debug\.apk/);
+  assert.match(releaseWorkflow, /zmanager-\$\{ANDROID_VERSION_NAME\}-release\.apk/);
+  assert.doesNotMatch(
+    releaseWorkflow,
+    /assembleDebug/,
+    'Signed release workflow must never publish debug APKs as production GitHub Releases'
+  );
   assert.doesNotMatch(
     releaseWorkflow,
     /keytool -genkeypair/,
@@ -236,12 +245,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.keystore/);
 });
 
-test('Version bumped to 2.4.1 (versionCode 20) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 76 Tools are configured', () => {
+test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 76 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.4.1');
+  assert.equal(pkg.version, '2.5.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -251,8 +260,8 @@ test('Version bumped to 2.4.1 (versionCode 20) and hardened Android bridge, Keys
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.4\.1"/);
-  assert.match(buildGradle, /:\s*20\b/);
+  assert.match(buildGradle, /:\s*"2\.5\.0"/);
+  assert.match(buildGradle, /:\s*21\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);
@@ -335,8 +344,16 @@ test('Version bumped to 2.4.1 (versionCode 20) and hardened Android bridge, Keys
   assert.match(mainActivity, /openAppSystemSettings/);
   assert.match(mainActivity, /shareInstalledAppApk/);
   assert.match(mainActivity, /startLanShare/);
+  assert.match(mainActivity, /startLanShareWithMode/);
   assert.match(mainActivity, /stopLanShare/);
   assert.match(mainActivity, /getLanShareStatus/);
+  assert.match(mainActivity, /getVaultDeviceSecurityStatus/);
+  assert.match(mainActivity, /onReceivedSslError/);
+  assert.match(mainActivity, /evaluateBridgeOriginTrust/);
+
+  const originValidatorJava = readFile('android/app/src/main/java/com/nexus/filemanager/OriginValidator.java');
+  assert.match(originValidatorJava, /evaluateBridgeOriginTrust/);
+  assert.match(originValidatorJava, /isAllowedNavigationUrl/);
 
   const lanShareJava = readFile('android/app/src/main/java/com/nexus/filemanager/LanShareServer.java');
   assert.match(lanShareJava, /SecureRandom/);
@@ -344,6 +361,11 @@ test('Version bumped to 2.4.1 (versionCode 20) and hardened Android bridge, Keys
   assert.match(lanShareJava, /getCanonicalFile/);
   assert.match(lanShareJava, /Content-Security-Policy:\s*sandbox/);
   assert.match(lanShareJava, /Content-Disposition:\s*attachment/);
+  assert.match(lanShareJava, /MODE_SEND_ONLY/);
+  assert.match(lanShareJava, /MODE_RECEIVE_ONLY/);
+  assert.match(lanShareJava, /MODE_TWO_WAY/);
+  assert.match(lanShareJava, /X-Content-SHA256/i);
+  assert.match(lanShareJava, /startForLoopbackTest/);
 
   const apkInspectorJava = readFile('android/app/src/main/java/com/nexus/filemanager/ApkInspector.java');
   assert.match(apkInspectorJava, /getPackageArchiveInfo/);
