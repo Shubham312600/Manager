@@ -39,6 +39,7 @@ import { PdfCanvasViewer } from './PdfCanvasViewer';
 import { UniversalEditorShell } from './UniversalEditorShell';
 import { UniversalFormatStudio } from './UniversalFormatEditors';
 import { UniversalSmartSaveModal } from './UniversalSmartSaveModal';
+import { MobileSafeTextarea } from './MobileSafeTextarea';
 
 export type ViewerKind =
   | 'editor'
@@ -104,6 +105,8 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastUndoPushRef = useRef<number>(0);
   const childCloseGuardRef = useRef<(() => boolean) | null>(null);
+  const contentRef = useRef(content);
+  contentRef.current = content;
 
   const ext = (item.extension || item.name.split('.').pop() || '').toLowerCase();
   const supportsCodePreview = ['html', 'htm', 'md', 'markdown', 'svg'].includes(ext);
@@ -196,12 +199,15 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
 
   const handleEditorChange = (nextVal: string) => {
     if (readOnly) return;
+    const prevVal = contentRef.current;
+    if (nextVal === prevVal) return;
     const now = Date.now();
-    if (now - lastUndoPushRef.current > 350 || undoStack.length === 0) {
-      setUndoStack((prev) => [...prev.slice(-60), content]);
+    if (now - lastUndoPushRef.current > 350) {
+      setUndoStack((prev) => [...prev.slice(-60), prevVal]);
       lastUndoPushRef.current = now;
     }
     setRedoStack([]);
+    contentRef.current = nextVal;
     setContent(nextVal);
     setValidationMsg(null);
   };
@@ -572,12 +578,13 @@ export const BuiltInViewersModal: React.FC<BuiltInViewersModalProps> = ({
                         <div key={i}>{i + 1}</div>
                       ))}
                     </div>
-                    <textarea
+                    <MobileSafeTextarea
+                      key={`${item.storageProviderId}:${item.path}`}
                       ref={textareaRef}
                       aria-label="File content editor"
                       value={content}
                       readOnly={readOnly}
-                      onChange={(e) => handleEditorChange(e.target.value)}
+                      onValueChange={handleEditorChange}
                       spellCheck={false}
                       autoCorrect="off"
                       autoCapitalize="off"

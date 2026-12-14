@@ -30,6 +30,7 @@ import {
   type WebProjectFile,
 } from '../lib/universalFormatParsers';
 import type { StorageItem } from '../types/fileManager';
+import { MobileSafeTextarea } from './MobileSafeTextarea';
 
 interface AppBuilderViewProps {
   onOpenFile: (item: StorageItem) => void;
@@ -465,11 +466,11 @@ export const AppBuilderView: React.FC<AppBuilderViewProps> = ({
               <Loader2 className="w-5 h-5 animate-spin text-blue-500" /> Loading project...
             </div>
           ) : activeFile ? (
-            <textarea
+            <MobileSafeTextarea
+              key={activeFile.path}
               aria-label={`Source code for ${activeFile.path}`}
               value={activeFile.content}
-              onChange={(e) => {
-                const val = e.target.value;
+              onValueChange={(val) => {
                 setFiles((prev) =>
                   prev.map((f) => (f.path === activeFile.path ? { ...f, content: val } : f))
                 );

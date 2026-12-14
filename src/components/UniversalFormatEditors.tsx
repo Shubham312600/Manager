@@ -26,6 +26,7 @@ import {
   openItemWithExternalApp,
   uint8ArrayToBase64,
 } from '../lib/fileMediaLoader';
+import { MobileSafeTextarea } from './MobileSafeTextarea';
 import {
   formatHexRows,
   getFormatDefinition,
@@ -558,10 +559,11 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                 Smart Save Source
               </button>
             </div>
-            <textarea
+            <MobileSafeTextarea
+              key={`${item.storageProviderId}:${item.path}:source`}
               aria-label="Raw format source editor"
               value={textSource}
-              onChange={(e) => setTextSource(e.target.value)}
+              onValueChange={setTextSource}
               spellCheck={false}
               className="flex-1 min-h-[380px] w-full p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0b101d] font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
             />
@@ -983,11 +985,12 @@ export const UniversalFormatStudio: React.FC<UniversalStudioProps> = ({
                         <Save className="w-3.5 h-3.5" /> Smart Save Sketch
                       </button>
                     </div>
-                    <textarea
+                    <MobileSafeTextarea
+                      key={`${item.storageProviderId}:${item.path}:${selectedZipEntry}`}
                       aria-label="Sketch JSON source editor"
                       rows={10}
                       value={selectedZipText}
-                      onChange={(e) => setSelectedZipText(e.target.value)}
+                      onValueChange={setSelectedZipText}
                       className="w-full p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-950 text-slate-100 font-mono text-xs"
                     />
                   </div>

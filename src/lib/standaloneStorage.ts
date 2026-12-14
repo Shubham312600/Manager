@@ -390,15 +390,47 @@ function inferMimeType(name: string, isDirectory: boolean): string {
 function classifyCategory(
   ext: string
 ): 'documents' | 'images' | 'videos' | 'audio' | 'archives' | 'apps' | 'code' | 'other' {
-  if (['pdf', 'doc', 'docx', 'txt', 'md', 'rtf', 'csv', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext)) {
+  if (
+    [
+      'pdf',
+      'doc',
+      'docx',
+      'odt',
+      'txt',
+      'md',
+      'markdown',
+      'rtf',
+      'csv',
+      'tsv',
+      'xls',
+      'xlsx',
+      'ods',
+      'ppt',
+      'pptx',
+      'odp',
+      'epub',
+    ].includes(ext)
+  ) {
     return 'documents';
   }
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic'].includes(ext)) return 'images';
-  if (['mp4', 'mkv', 'webm', 'mov', 'avi'].includes(ext)) return 'videos';
-  if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a'].includes(ext)) return 'audio';
+  if (
+    ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'heic', 'heif', 'avif', 'tif', 'tiff', 'ico'].includes(
+      ext
+    )
+  ) {
+    return 'images';
+  }
+  if (['mp4', 'mkv', 'webm', 'mov', 'avi', '3gp', 'm4v', 'wmv', 'flv'].includes(ext)) return 'videos';
+  if (['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'opus', 'wma', 'amr', 'mid'].includes(ext)) {
+    return 'audio';
+  }
   if (['apk', 'aab', 'xapk', 'apkm'].includes(ext)) return 'apps';
-  if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar'].includes(ext)) return 'archives';
-  if (['js', 'ts', 'tsx', 'jsx', 'json', 'html', 'css', 'py', 'java', 'kt', 'xml', 'yaml', 'yml', 'sh'].includes(ext)) {
+  if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz', 'iso'].includes(ext)) return 'archives';
+  if (
+    ['js', 'ts', 'tsx', 'jsx', 'json', 'html', 'css', 'py', 'java', 'kt', 'xml', 'yaml', 'yml', 'sh'].includes(
+      ext
+    )
+  ) {
     return 'code';
   }
   return 'other';
@@ -683,9 +715,11 @@ async function collectFilesRecursive(
   basePath: string,
   state: StandaloneState,
   maxDepth = 3,
-  maxFiles = 800
+  maxFiles = 800,
+  showHiddenOverride?: boolean
 ): Promise<StorageItem[]> {
   const collected: StorageItem[] = [];
+  const effectiveShowHidden = showHiddenOverride ?? state.preferences.showHiddenFiles;
 
   const walk = async (currentPath: string, depth: number): Promise<void> => {
     if (depth > maxDepth || collected.length >= maxFiles) return;
@@ -693,7 +727,7 @@ async function collectFilesRecursive(
       providerId,
       null,
       currentPath,
-      state.preferences.showHiddenFiles,
+      effectiveShowHidden,
       state
     );
     const prioritized = [...entries].sort((a, b) => {
@@ -2683,7 +2717,14 @@ export const standaloneApi = {
     showHidden?: boolean;
   }): Promise<{ results: StorageItem[] }> {
     const state = loadState();
-    const all = await collectFilesRecursive(params.providerId, params.basePath || '', state, 4, 1000);
+    const all = await collectFilesRecursive(
+      params.providerId,
+      params.basePath || '',
+      state,
+      6,
+      3000,
+      params.showHidden
+    );
     const query = (params.q || '').trim().toLowerCase();
     const results = all.filter((item) => {
       if (!params.showHidden && item.isHidden) return false;

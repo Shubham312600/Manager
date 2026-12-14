@@ -36,6 +36,7 @@ import {
   saveEditorDraft,
 } from '../lib/fileCapabilityRegistry';
 import { loadFileAsUint8Array, uint8ArrayToBase64 } from '../lib/fileMediaLoader';
+import { MobileSafeTextarea } from './MobileSafeTextarea';
 import {
   buildDocxBytes,
   buildOdpBytes,
@@ -314,6 +315,8 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
   const [smartSaveTarget, setSmartSaveTarget] = useState<'primary' | 'rtf' | null>(null);
   const [unsavedPromptOpen, setUnsavedPromptOpen] = useState(false);
   const lastUndoRef = useRef(0);
+  const docTextRef = useRef(docText);
+  docTextRef.current = docText;
 
   useEffect(() => {
     let cancelled = false;
@@ -406,12 +409,15 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
   }, [beforeCloseGuardRef, isDirty]);
 
   const updateDocText = (next: string, immediateSnapshot = false) => {
+    const prevText = docTextRef.current;
+    if (next === prevText && !immediateSnapshot) return;
     const now = Date.now();
-    if (immediateSnapshot || now - lastUndoRef.current > 350 || undoStack.length === 0) {
-      setUndoStack((prev) => [...prev.slice(-40), docText]);
+    if (immediateSnapshot || now - lastUndoRef.current > 350) {
+      setUndoStack((prev) => [...prev.slice(-40), prevText]);
       lastUndoRef.current = now;
     }
     setRedoStack([]);
+    docTextRef.current = next;
     setDocText(next);
   };
 
@@ -528,11 +534,11 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
                 No readable XHTML chapters found in this EPUB.
               </p>
             ) : epubSourceMode ? (
-              <textarea
+              <MobileSafeTextarea
+                key={activeChapter.id}
                 aria-label="EPUB chapter XHTML editor"
                 value={activeChapter.html}
-                onChange={(e) => {
-                  const nextVal = e.target.value;
+                onValueChange={(nextVal) => {
                   setChapters((prev) =>
                     prev.map((c, i) => (i === activeChapterIdx ? { ...c, html: nextVal } : c))
                   );
@@ -780,7 +786,7 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
       )}
 
       <div className="flex-1 min-h-0 overflow-auto p-4 sm:p-6 bg-[#080614]">
-        <div className="max-w-3xl mx-auto min-h-full bg-[#120f26] border border-indigo-400/20 rounded-2xl shadow-lg p-5 sm:p-8">
+        <div className="max-w-3xl mx-auto min-h-full flex flex-col bg-[#120f26] border border-indigo-400/20 rounded-2xl shadow-lg p-5 sm:p-8">
           {previewMode ? (
             <article className="space-y-4 text-sm leading-7 text-slate-100">
               {docText.split(/\n{2,}/).map((para, idx) => (
@@ -793,12 +799,13 @@ export const DocumentStudioEditor: React.FC<EditorCommonProps> = ({
               ))}
             </article>
           ) : (
-            <textarea
+            <MobileSafeTextarea
+              key={`${item.storageProviderId}:${item.path}`}
               aria-label="Document body editor"
               value={docText}
-              onChange={(e) => updateDocText(e.target.value)}
+              onValueChange={(nextVal) => updateDocText(nextVal)}
               placeholder="Write or edit your document paragraphs (separate paragraphs with a blank line)..."
-              className="w-full min-h-[420px] h-full bg-transparent text-sm leading-7 text-slate-100 focus:outline-none resize-none"
+              className="flex-1 w-full min-h-[420px] bg-transparent text-sm leading-7 text-slate-100 focus:outline-none resize-none"
             />
           )}
         </div>
@@ -1844,11 +1851,12 @@ export const PresentationStudioEditor: React.FC<EditorCommonProps> = ({
               <label className="block text-xs font-semibold text-slate-300 mb-1">
                 Slide Points (one bullet per line)
               </label>
-              <textarea
+              <MobileSafeTextarea
+                key={`${item.path}-slide-${safeActiveIdx}-bullets`}
                 aria-label="Slide bullet points"
                 rows={4}
                 value={activeSlide.bullets.join('\n')}
-                onChange={(e) => updateSlide({ bullets: e.target.value.split('\n') })}
+                onValueChange={(nextVal) => updateSlide({ bullets: nextVal.split('\n') })}
                 className="w-full px-3 py-2 rounded-xl border border-indigo-400/25 bg-[#090716] text-sm text-white"
               />
             </div>
@@ -1856,11 +1864,12 @@ export const PresentationStudioEditor: React.FC<EditorCommonProps> = ({
               <label className="block text-xs font-semibold text-slate-300 mb-1">
                 Speaker Notes
               </label>
-              <textarea
+              <MobileSafeTextarea
+                key={`${item.path}-slide-${safeActiveIdx}-notes`}
                 aria-label="Speaker notes"
                 rows={2}
                 value={activeSlide.notes || ''}
-                onChange={(e) => updateSlide({ notes: e.target.value })}
+                onValueChange={(nextVal) => updateSlide({ notes: nextVal })}
                 placeholder="Optional presenter cues for slideshow mode..."
                 className="w-full px-3 py-2 rounded-xl border border-indigo-400/25 bg-[#090716] text-xs text-slate-200"
               />

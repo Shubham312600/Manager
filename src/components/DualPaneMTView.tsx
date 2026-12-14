@@ -34,6 +34,18 @@ import {
   X,
 } from 'lucide-react';
 import { api, type DirectoryResponse, type OverviewResponse } from '../lib/api';
+import {
+  hasNativeAllFilesAccess,
+  hasNativeMediaStoreBridge,
+  isNativeAndroid,
+  onNativeMediaPermissionsUpdated,
+  queryNativeMediaStoreCategory,
+  requestNativeMediaPermissions,
+  type MediaPermissionState,
+  type MediaStoreCategory,
+  type NativeMediaStoreItem,
+} from '../lib/capacitorNative';
+import { mediaStoreItemToStorageItem, toMediaStoreCategory } from '../lib/androidNativeHelpers';
 import { shareItemExternally } from '../lib/fileMediaLoader';
 import { formatBytes } from '../lib/format';
 import { applyManualOrder, reorderItemIds } from '../lib/manualOrdering';
@@ -111,10 +123,70 @@ function getParentPath(p: string): string {
   return idx === -1 ? '' : clean.slice(0, idx);
 }
 
+const RECURSIVE_CATEGORY_FILTERS = new Set([
+  'images',
+  'videos',
+  'audio',
+  'documents',
+  'archives',
+  'apps',
+  'downloads',
+]);
+
+const CATEGORY_LABELS: Record<string, string> = {
+  images: 'Images',
+  videos: 'Videos',
+  audio: 'Music & Audio',
+  documents: 'Documents',
+  archives: 'Archives',
+  apps: 'Apps & APKs',
+  downloads: 'Downloads',
+  folders: 'Folders',
+  files: 'Files',
+};
+
+function isRecursiveCategoryFilter(category: string): boolean {
+  return RECURSIVE_CATEGORY_FILTERS.has((category || '').trim().toLowerCase());
+}
+
+function mapNativeMediaItemsForDualPane(
+  existing: StorageItem[],
+  incoming: NativeMediaStoreItem[],
+  preferRelativeFsPaths: boolean
+): StorageItem[] {
+  const seen = new Set<string>();
+  const out: StorageItem[] = [];
+  for (const item of existing) {
+    const key = item.path || item.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  for (const raw of incoming) {
+    const base = mediaStoreItemToStorageItem(raw);
+    const cleanRel = (raw.relativePath || '').replace(/^\/+|\/+$/g, '');
+    const resolvedPath =
+      preferRelativeFsPaths && raw.name
+        ? cleanRel
+          ? `${cleanRel}/${raw.name}`
+          : raw.name
+        : base.path;
+    const mapped: StorageItem =
+      resolvedPath !== base.path
+        ? { ...base, id: resolvedPath, path: resolvedPath, parentId: cleanRel }
+        : base;
+    const key = mapped.path || mapped.id;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(mapped);
+  }
+  return out;
+}
+
 function matchesQuickFilter(item: StorageItem, category: string, query: string): boolean {
   if (query.trim()) {
     const q = query.trim().toLowerCase();
-    if (!item.name.toLowerCase().includes(q)) return false;
+    if (!item.name.toLowerCase().includes(q) && !item.path.toLowerCase().includes(q)) return false;
   }
   if (!category || category === 'all') return true;
   if (category === 'folders') return item.isDirectory;
@@ -122,16 +194,67 @@ function matchesQuickFilter(item: StorageItem, category: string, query: string):
   if (item.isDirectory) return false;
   const ext = (item.extension || '').toLowerCase();
   const mime = (item.mimeType || '').toLowerCase();
-  if (category === 'images')
-    return mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'heic'].includes(ext);
-  if (category === 'videos')
-    return mime.startsWith('video/') || ['mp4', 'mkv', 'mov', 'avi', 'webm', '3gp'].includes(ext);
-  if (category === 'audio')
-    return mime.startsWith('audio/') || ['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg'].includes(ext);
-  if (category === 'documents')
-    return ['pdf', 'doc', 'docx', 'txt', 'md', 'csv', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'json', 'xml'].includes(ext);
-  if (category === 'archives')
-    return ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'apk'].includes(ext);
+  if (category === 'images') {
+    return (
+      mime.startsWith('image/') ||
+      ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'heic', 'heif', 'avif', 'tif', 'tiff', 'ico'].includes(
+        ext
+      )
+    );
+  }
+  if (category === 'videos') {
+    return (
+      mime.startsWith('video/') ||
+      ['mp4', 'mkv', 'mov', 'avi', 'webm', '3gp', 'm4v', 'wmv', 'flv'].includes(ext)
+    );
+  }
+  if (category === 'audio') {
+    return (
+      mime.startsWith('audio/') ||
+      ['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'opus', 'wma', 'amr', 'mid'].includes(ext)
+    );
+  }
+  if (category === 'documents') {
+    return [
+      'pdf',
+      'doc',
+      'docx',
+      'odt',
+      'txt',
+      'md',
+      'markdown',
+      'csv',
+      'tsv',
+      'xls',
+      'xlsx',
+      'ods',
+      'ppt',
+      'pptx',
+      'odp',
+      'rtf',
+      'epub',
+      'json',
+      'xml',
+    ].includes(ext);
+  }
+  if (category === 'archives') {
+    return ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'iso'].includes(ext);
+  }
+  if (category === 'apps') {
+    return ['apk', 'aab', 'xapk', 'apkm'].includes(ext);
+  }
+  if (category === 'downloads') {
+    const lowerPath = (item.path || '').toLowerCase();
+    const lowerParent = (item.parentId || '').toLowerCase();
+    return (
+      lowerPath.startsWith('download/') ||
+      lowerPath.startsWith('downloads/') ||
+      lowerParent === 'download' ||
+      lowerParent.startsWith('download/') ||
+      lowerParent === 'downloads' ||
+      lowerParent.startsWith('downloads/')
+    );
+  }
   return true;
 }
 
@@ -153,7 +276,11 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   onNotify,
   onStorageMutated,
 }) => {
-  const startPath = initialPath !== undefined && initialPath !== '' ? initialPath : readSavedHomePath();
+  const startPath = initialCategoryFilter
+    ? initialPath || ''
+    : initialPath !== undefined && initialPath !== ''
+      ? initialPath
+      : readSavedHomePath();
 
   const [activeSide, setActiveSide] = useState<PaneSide>('left');
   const [showHidden, setShowHidden] = useState(defaultShowHidden);
@@ -171,6 +298,19 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   const [filterBarOpen, setFilterBarOpen] = useState(Boolean(initialCategoryFilter));
   const [filterCategory, setFilterCategory] = useState(initialCategoryFilter || 'all');
   const [filterQuery, setFilterQuery] = useState('');
+  const [categoryResults, setCategoryResults] = useState<{
+    left: StorageItem[] | null;
+    right: StorageItem[] | null;
+  }>({ left: null, right: null });
+  const [categoryLoading, setCategoryLoading] = useState(false);
+  const [mediaStoreMeta, setMediaStoreMeta] = useState<{
+    category: MediaStoreCategory;
+    permissionState: MediaPermissionState;
+    totalCount: number;
+    offset: number;
+    hasMore: boolean;
+  } | null>(null);
+  const [mediaPermissionTick, setMediaPermissionTick] = useState(0);
 
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
@@ -239,6 +379,13 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
     setShowHidden(defaultShowHidden);
   }, [defaultShowHidden]);
 
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    return onNativeMediaPermissionsUpdated(() => {
+      setMediaPermissionTick((t) => t + 1);
+    });
+  }, []);
+
   const loadPane = useCallback(
     async (side: PaneSide, targetPath: string) => {
       const reqId = ++paneLoadSeqRef.current[side];
@@ -275,6 +422,8 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
       setFilterBarOpen(true);
     } else {
       setFilterCategory('all');
+      setFilterQuery('');
+      setFilterBarOpen(false);
     }
   }, [initialCategoryFilter]);
 
@@ -306,6 +455,145 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
     void loadPane('left', panesRef.current.left.path);
     void loadPane('right', panesRef.current.right.path);
   }, [showHidden, refreshSignal, loadPane]);
+
+  const isCategoryMode = isRecursiveCategoryFilter(filterCategory);
+
+  // Recursive category & native Android MediaStore search when viewing a file category
+  // (e.g. tapping Images, Videos, Documents, Music, Apps, Downloads from Home or Filter bar)
+  useEffect(() => {
+    if (!isCategoryMode) {
+      setCategoryResults({ left: null, right: null });
+      setCategoryLoading(false);
+      setMediaStoreMeta(null);
+      return;
+    }
+
+    let cancelled = false;
+    setCategoryLoading(true);
+
+    const queryText = filterQuery.trim();
+    const leftPath = panes.left.path;
+    const rightPath = panes.right.path;
+    const preferRelFs = hasNativeAllFilesAccess();
+
+    const fetchForPath = async (
+      basePath: string,
+      updateMeta: boolean
+    ): Promise<StorageItem[]> => {
+      const nativeMediaCat =
+        basePath === '' && isNativeAndroid() && hasNativeMediaStoreBridge()
+          ? toMediaStoreCategory(filterCategory)
+          : null;
+
+      let mediaItems: StorageItem[] = [];
+      if (nativeMediaCat) {
+        const res = queryNativeMediaStoreCategory(nativeMediaCat, 150, 0, queryText);
+        if (updateMeta && !cancelled) {
+          setMediaStoreMeta({
+            category: nativeMediaCat,
+            permissionState: res.permissionState,
+            totalCount: res.totalCount,
+            offset: res.items.length,
+            hasMore: res.hasMore,
+          });
+        }
+        mediaItems = mapNativeMediaItemsForDualPane([], res.items, preferRelFs);
+        if (mediaItems.length > 0) {
+          return mediaItems;
+        }
+      } else if (updateMeta && !cancelled) {
+        setMediaStoreMeta(null);
+      }
+
+      try {
+        const res = await api.search({
+          providerId: 'local_internal',
+          accountId: null,
+          basePath,
+          q: queryText,
+          category: filterCategory,
+          showHidden,
+        });
+        return res.results || [];
+      } catch (err) {
+        if (!cancelled) {
+          onNotify(err instanceof Error ? err.message : 'Unable to scan category files.', 'error');
+        }
+        return mediaItems;
+      }
+    };
+
+    const timer = window.setTimeout(async () => {
+      if (leftPath === rightPath) {
+        const shared = await fetchForPath(leftPath, true);
+        if (!cancelled) {
+          setCategoryResults({ left: shared, right: shared });
+          setCategoryLoading(false);
+        }
+      } else {
+        const [leftRes, rightRes] = await Promise.all([
+          fetchForPath(leftPath, activeSide === 'left'),
+          fetchForPath(rightPath, activeSide === 'right'),
+        ]);
+        if (!cancelled) {
+          setCategoryResults({ left: leftRes, right: rightRes });
+          setCategoryLoading(false);
+        }
+      }
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isCategoryMode,
+    filterCategory,
+    filterQuery,
+    panes.left.path,
+    panes.right.path,
+    activeSide,
+    showHidden,
+    refreshSignal,
+    mediaPermissionTick,
+    onNotify,
+  ]);
+
+  const handleLoadMoreMediaStore = useCallback(() => {
+    if (!mediaStoreMeta || !mediaStoreMeta.hasMore) return;
+    const next = queryNativeMediaStoreCategory(
+      mediaStoreMeta.category,
+      150,
+      mediaStoreMeta.offset,
+      filterQuery.trim()
+    );
+    if (!next.ok) {
+      onNotify(next.error || 'Unable to load additional files.', 'error');
+      return;
+    }
+    const preferRelFs = hasNativeAllFilesAccess();
+    setCategoryResults((prev) => ({
+      left:
+        panesRef.current.left.path === ''
+          ? mapNativeMediaItemsForDualPane(prev.left || [], next.items, preferRelFs)
+          : prev.left,
+      right:
+        panesRef.current.right.path === ''
+          ? mapNativeMediaItemsForDualPane(prev.right || [], next.items, preferRelFs)
+          : prev.right,
+    }));
+    setMediaStoreMeta((prev) =>
+      prev
+        ? {
+            ...prev,
+            permissionState: next.permissionState,
+            totalCount: next.totalCount,
+            offset: prev.offset + next.items.length,
+            hasMore: next.hasMore,
+          }
+        : null
+    );
+  }, [mediaStoreMeta, filterQuery, onNotify]);
 
   const navigatePane = useCallback(
     (side: PaneSide, nextPath: string) => {
@@ -380,16 +668,24 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
   );
 
   const leftItems = useMemo(() => {
+    if (isCategoryMode) {
+      const catItems = categoryResults.left || [];
+      return orderItemsForPane(catItems, null);
+    }
     const raw = panes.left.listing?.items || [];
     const filtered = raw.filter((item) => matchesQuickFilter(item, filterCategory, filterQuery));
     return orderItemsForPane(filtered, panes.left.listing);
-  }, [panes.left.listing, filterCategory, filterQuery, orderItemsForPane]);
+  }, [isCategoryMode, categoryResults.left, panes.left.listing, filterCategory, filterQuery, orderItemsForPane]);
 
   const rightItems = useMemo(() => {
+    if (isCategoryMode) {
+      const catItems = categoryResults.right || [];
+      return orderItemsForPane(catItems, null);
+    }
     const raw = panes.right.listing?.items || [];
     const filtered = raw.filter((item) => matchesQuickFilter(item, filterCategory, filterQuery));
     return orderItemsForPane(filtered, panes.right.listing);
-  }, [panes.right.listing, filterCategory, filterQuery, orderItemsForPane]);
+  }, [isCategoryMode, categoryResults.right, panes.right.listing, filterCategory, filterQuery, orderItemsForPane]);
 
   const commitManualReorder = useCallback(
     async (side: PaneSide, draggedId: string, targetId: string) => {
@@ -947,42 +1243,80 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
             </button>
           )}
 
-          {pane.loading && !pane.listing ? (
+          {(pane.loading && !pane.listing) || (isCategoryMode && categoryLoading && items.length === 0) ? (
             <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
-              Loading...
+              {isCategoryMode
+                ? `Scanning ${CATEGORY_LABELS[filterCategory] || filterCategory}...`
+                : 'Loading...'}
             </div>
           ) : pane.error ? (
             <div className="p-3 text-xs text-rose-600 dark:text-rose-400">{pane.error}</div>
           ) : items.length === 0 ? (
-            <div className="p-4 text-center space-y-2">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Empty folder</div>
-              <div className="flex flex-wrap justify-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setActiveSide(side);
-                    setCreateDialog('folder');
-                    setCreateName('');
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-300/70 dark:hover:bg-slate-700 cursor-pointer"
-                >
-                  + Folder
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setActiveSide(side);
-                    setCreateDialog('file');
-                    setCreateName('');
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
-                >
-                  + File
-                </button>
+            filterCategory !== 'all' || filterQuery.trim() !== '' ? (
+              <div className="p-4 text-center space-y-2.5">
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  No matching {CATEGORY_LABELS[filterCategory] || 'files'} found
+                </div>
+                <div className="flex flex-wrap justify-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFilterCategory('all');
+                      setFilterQuery('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                  >
+                    Show All Files
+                  </button>
+                  {isCategoryMode &&
+                    mediaStoreMeta &&
+                    mediaStoreMeta.permissionState === 'denied' &&
+                    isNativeAndroid() && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestNativeMediaPermissions(mediaStoreMeta.category);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-[11px] font-semibold text-white hover:bg-amber-700 cursor-pointer"
+                      >
+                        Grant Media Access
+                      </button>
+                    )}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="p-4 text-center space-y-2">
+                <div className="text-xs text-slate-500 dark:text-slate-400">Empty folder</div>
+                <div className="flex flex-wrap justify-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveSide(side);
+                      setCreateDialog('folder');
+                      setCreateName('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-300/70 dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    + Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveSide(side);
+                      setCreateDialog('file');
+                      setCreateName('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-[11px] font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                  >
+                    + File
+                  </button>
+                </div>
+              </div>
+            )
           ) : (
             items.map((item) => {
               const isSelected = isActive && selectedIds.has(item.id);
@@ -1113,13 +1447,14 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                       {item.name}
                     </div>
                     <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate mt-0.5 select-none touch-no-callout">
-                      {formatCompactDate(item.modifiedAt)}
-                      {!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''}
+                      {isCategoryMode && item.parentId
+                        ? `${item.parentId}${!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''}`
+                        : `${formatCompactDate(item.modifiedAt)}${!item.isDirectory ? ` · ${formatBytes(item.size)}` : ''}`}
                     </div>
                   </button>
 
                   {/* Unified Touch + Mouse Drag Handle for Custom Rearrangement */}
-                  {paneIsManual && (
+                  {paneIsManual && !isCategoryMode && (
                     <button
                       type="button"
                       onPointerDown={(e) => startPointerDrag(side, item.id, e)}
@@ -1140,6 +1475,24 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
               );
             })
           )}
+
+          {isCategoryMode &&
+            pane.path === '' &&
+            mediaStoreMeta?.hasMore &&
+            items.length > 0 && (
+              <div className="p-2.5 text-center">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleLoadMoreMediaStore();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-300/70 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  Load more ({items.length} / {mediaStoreMeta.totalCount})
+                </button>
+              </div>
+            )}
         </div>
       </div>
     );
@@ -1397,6 +1750,8 @@ export const DualPaneMTView: React.FC<DualPaneMTViewProps> = ({
                 { id: 'audio', label: 'Audio' },
                 { id: 'documents', label: 'Docs' },
                 { id: 'archives', label: 'Archives' },
+                { id: 'apps', label: 'Apps' },
+                { id: 'downloads', label: 'Downloads' },
               ].map((cat) => (
                 <button
                   key={cat.id}
