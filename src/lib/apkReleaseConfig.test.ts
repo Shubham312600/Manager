@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import YAML from 'yaml';
 
 const ROOT = process.cwd();
 
@@ -253,6 +254,69 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
     /keytool -genkeypair/,
     'Release workflow must never generate ephemeral release signing keys'
   );
+  assert.match(
+    releaseWorkflow,
+    /!rel\.prerelease/,
+    'Release workflow versionCode rollback guard must exclude preview pre-releases'
+  );
+  assert.match(
+    releaseWorkflow,
+    /target_commitish:\s*\$\{\{\s*github\.sha\s*\}\}/,
+    'Release workflow must pin published tag to exact verified commit SHA'
+  );
+});
+
+test('All GitHub Actions workflows pass strict YAML 1.2 parsing, valid schema, and Debug Preview Pre-Release isolation', () => {
+  const workflowDir = path.join(ROOT, '.github/workflows');
+  const workflowFiles = fs
+    .readdirSync(workflowDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .sort();
+
+  assert.ok(
+    workflowFiles.includes('ci.yml') &&
+      workflowFiles.includes('android-apk-release.yml') &&
+      workflowFiles.includes('android-debug-prerelease.yml'),
+    `Expected all 3 workflow files, found: ${workflowFiles.join(', ')}`
+  );
+
+  for (const wfFile of workflowFiles) {
+    const raw = readFile(path.join('.github/workflows', wfFile));
+    const parsed = YAML.parse(raw, { strict: true }) as {
+      name?: string;
+      on?: Record<string, unknown>;
+      permissions?: Record<string, string>;
+      jobs?: Record<string, { runs_on?: string; 'runs-on'?: string; steps?: unknown[] }>;
+    };
+    assert.ok(parsed && typeof parsed === 'object', `${wfFile} must parse to a YAML object`);
+    assert.ok(typeof parsed.name === 'string' && parsed.name.trim().length > 0, `${wfFile} must define a workflow name`);
+    assert.ok(parsed.on && typeof parsed.on === 'object', `${wfFile} must define valid 'on' triggers`);
+    assert.equal(parsed.permissions?.contents, 'read', `${wfFile} must set top-level permissions.contents to read`);
+    const jobEntries = Object.entries(parsed.jobs || {});
+    assert.ok(jobEntries.length >= 1, `${wfFile} must define at least one job`);
+    for (const [jobId, job] of jobEntries) {
+      assert.ok(job['runs-on'], `${wfFile} job '${jobId}' must define runs-on`);
+      assert.ok(Array.isArray(job.steps) && job.steps.length > 0, `${wfFile} job '${jobId}' must define steps`);
+    }
+  }
+
+  const previewWorkflow = readFile('.github/workflows/android-debug-prerelease.yml');
+  assert.match(previewWorkflow, /PREVIEW_TAG="preview-v\$\{PKG_VERSION\}"/);
+  assert.match(previewWorkflow, /prerelease:\s*true/);
+  assert.match(previewWorkflow, /make_latest:\s*false/);
+  assert.match(previewWorkflow, /target_commitish:\s*\$\{\{\s*github\.sha\s*\}\}/);
+  assert.match(previewWorkflow, /softprops\/action-gh-release@v2/);
+  assert.match(previewWorkflow, /sha256sum -c SHA256SUMS\.txt/);
+  assert.doesNotMatch(
+    previewWorkflow,
+    /secrets\.ANDROID_/,
+    'Debug preview pre-release workflow must NEVER access production signing secrets'
+  );
+  assert.doesNotMatch(
+    previewWorkflow,
+    /production-android-release/,
+    'Debug preview pre-release workflow must NEVER reference production-android-release environment'
+  );
 });
 
 test('Server enforces authentication, Capacitor Android CORS origins, and .gitignore protects secrets', () => {
@@ -271,12 +335,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.pfx/);
 });
 
-test('Version bumped to 2.8.0 (versionCode 24) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
+test('Version bumped to 2.9.0 (versionCode 25) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.8.0');
+  assert.equal(pkg.version, '2.9.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -287,8 +351,8 @@ test('Version bumped to 2.8.0 (versionCode 24) and hardened Android bridge, SAF/
   assert.match(pkg.dependencies['multer'] || '', /^(\^|~)?2\./, 'multer must be upgraded to 2.x');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.8\.0"/);
-  assert.match(buildGradle, /:\s*24\b/);
+  assert.match(buildGradle, /:\s*"2\.9\.0"/);
+  assert.match(buildGradle, /:\s*25\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);

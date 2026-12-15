@@ -16,6 +16,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import YAML from 'yaml';
 
 const ROOT = process.cwd();
 const failures = [];
@@ -130,6 +131,54 @@ function main() {
       ciWorkflow.includes('lintDebug') &&
       ciWorkflow.includes('testDebugUnitTest'),
     '.github/workflows/ci.yml'
+  );
+
+  // 2b. Strict YAML 1.2 parsing and schema validation across all GitHub Actions workflows
+  const workflowDir = path.join(ROOT, '.github/workflows');
+  const workflowFiles = fs
+    .readdirSync(workflowDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .sort();
+  const yamlErrors = [];
+  for (const wfFile of workflowFiles) {
+    try {
+      const parsed = YAML.parse(readUtf8(path.join('.github/workflows', wfFile)), { strict: true });
+      if (!parsed || typeof parsed !== 'object') {
+        yamlErrors.push(`${wfFile}: empty document`);
+        continue;
+      }
+      if (typeof parsed.name !== 'string' || !parsed.name.trim()) {
+        yamlErrors.push(`${wfFile}: missing workflow name`);
+      }
+      if (!parsed.on || typeof parsed.on !== 'object') {
+        yamlErrors.push(`${wfFile}: missing 'on' triggers`);
+      }
+      if (!parsed.jobs || typeof parsed.jobs !== 'object' || Object.keys(parsed.jobs).length === 0) {
+        yamlErrors.push(`${wfFile}: missing jobs`);
+      }
+      if (parsed.permissions?.contents !== 'read') {
+        yamlErrors.push(`${wfFile}: top-level permissions.contents must be 'read'`);
+      }
+    } catch (err) {
+      yamlErrors.push(`${wfFile}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  check(
+    'All GitHub Actions workflows pass strict YAML 1.2 syntax & schema validation',
+    workflowFiles.length >= 3 && yamlErrors.length === 0,
+    yamlErrors.length ? yamlErrors.join('; ') : workflowFiles.join(', ')
+  );
+
+  const previewWorkflow = readUtf8('.github/workflows/android-debug-prerelease.yml');
+  check(
+    'Debug Preview Pre-Release workflow stays isolated from production signing secrets and uses prerelease preview-v* tags',
+    previewWorkflow.includes('prerelease: true') &&
+      previewWorkflow.includes('make_latest: false') &&
+      previewWorkflow.includes('PREVIEW_TAG="preview-v${PKG_VERSION}"') &&
+      previewWorkflow.includes('softprops/action-gh-release@v2') &&
+      !previewWorkflow.includes('secrets.ANDROID_') &&
+      !previewWorkflow.includes('production-android-release'),
+    '.github/workflows/android-debug-prerelease.yml'
   );
 
   // 3. Repository secret & keystore hygiene scan

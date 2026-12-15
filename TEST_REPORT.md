@@ -1,29 +1,40 @@
 # Test & Verification Report — ZManager
 
-## Current Verification — 2026-12-15 (`v2.8.0` / `versionCode 24`, Unified 6-Spec Build, Native Jetpack Libraries & Lint Hardening)
+## Current Verification — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Debug Preview Pre-Release Workflow & Strict YAML Validation)
 
-> All results below reflect exact commands directly executed in `/app/applet` after unifying all 6 specifications (`MANAGER_01`–`03`, `MANAGER_PART_1`, `MANAGER_PART_5`, `MANAGER_PART_6`), upgrading `multer` to `2.5.0`, integrating Jetpack `androidx.biometric` and `androidx.documentfile`, fixing 30 actionable Android Lint warnings, and hardening `.github/workflows/ci.yml`. Host/CI verification is strictly separated from unexecuted Android emulator, physical-device, and signed-release checks.
+> All results below reflect exact commands directly executed in `/app/applet` after fixing the fatal unindented heredoc YAML syntax error in `.github/workflows/android-apk-release.yml`, adding `.github/workflows/android-debug-prerelease.yml`, adding strict YAML 1.2 validation (`yaml@^2.7.0`) to both `npm test` and `npm run release:dry-run`, and bumping ZManager to `v2.9.0` (`versionCode 25`).
 
-### 1. Executed Host / CI Verification Commands (`v2.8.0` / `versionCode 24`)
+### 1. Executed Host / CI Verification Commands (`v2.9.0` / `versionCode 25`)
 
 | Check | Exact Command Executed | Exit Code | Actual Result |
 | --- | --- | ---: | --- |
 | **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
-| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **228 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including updated `src/lib/apkReleaseConfig.test.ts` assertions for `v2.8.0` (`versionCode 24`), `multer@2.x`, `androidx.biometric`, `androidx.documentfile`, and `dataExtractionRules` |
+| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **229 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including strict YAML 1.2 parsing & schema tests for all 3 `.github/workflows/*.yml` files and Debug Preview Pre-Release isolation assertions |
 | **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
-| **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** (`multer@2.5.0` upgraded; zero deprecation warnings) |
-| **Read-Only Release Dry-Run Validator** | `npm run release:dry-run` (`node scripts/validate-release-dry-run.mjs`) | `0` | **PASS** — **11/11 checks passed** (version parity `2.8.0`, positive `versionCode 24`, canonical `com.nexus.filemanager`, fail-closed Gradle & workflow guards, zero embedded keys/keystores) |
-| **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1942` modules transformed in `15.96s`) |
+| **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** (`yaml@^2.7.0` added strictly to `devDependencies`) |
+| **Read-Only Release Dry-Run Validator** | `npm run release:dry-run` (`node scripts/validate-release-dry-run.mjs`) | `0` | **PASS** — **13/13 checks passed** (version parity `2.9.0`, positive `versionCode 25`, canonical `com.nexus.filemanager`, strict YAML 1.2 parse of all 3 workflows, Preview Pre-Release secret isolation, fail-closed Gradle & workflow guards, zero embedded keys/keystores) |
+| **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1942` modules transformed in `15.22s`) |
 | **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, `@capacitor/status-bar`) |
-| **Fail-Closed Unsigned Release Check** | `env -u ANDROID_KEYSTORE_PATH -u ANDROID_KEYSTORE_PASSWORD -u ANDROID_KEY_ALIAS -u ANDROID_KEY_PASSWORD ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android assembleRelease --no-daemon` | `1` *(expected)* | **PASS (Fail-Closed Verified)** — Aborted with `GradleException`: *"Production release build blocked (fail-closed): missing or invalid production keystore file and production signing credentials."* |
-| **Android JVM Tests, Lint & Debug APK** | `ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android testDebugUnitTest lintDebug assembleDebug --no-daemon` | `0` | **PASS** — **35/35 Android JVM unit tests passed** (`ExampleUnitTest`: 1, `BiometricVaultManagerTest`: 5, `LanShareServerSecurityTest`: 6, `OriginValidatorTest`: 7, `Part5DiagnosticsAndApkTest`: 5, `SafStorageManagerTest`: 6, `WorkManagerAndMediaStoreTest`: 5); `lintDebug` **0 errors, 11 advisory template resource warnings** (down from 41; 0 Java/Manifest/Security/Monochrome icon warnings); built `android/app/build/outputs/apk/debug/app-debug.apk` (**8.2 MB**, SHA-256 `284381404eb9720853bf81e34c792df634f7cb707ac273223e802dcd4d58d494`) |
-| **Debug APK Manifest/Metadata Check** | `/opt/android/sdk/build-tools/34.0.0/aapt2 dump badging android/app/build/outputs/apk/debug/app-debug.apk` | `0` | **PASS** — `package: name='com.nexus.filemanager' versionCode='24' versionName='2.8.0'`, `sdkVersion:'23'`, `targetSdkVersion:'35'` |
+| **Android JVM Tests, Lint & Debug APK** | `ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android testDebugUnitTest lintDebug assembleDebug --no-daemon` | `0` | **PASS** — **35/35 Android JVM unit tests passed**; `lintDebug` **0 errors, 11 advisory template resource warnings**; built `android/app/build/outputs/apk/debug/app-debug.apk` (**8.2 MB**, SHA-256 `8e15241e26c040e883547c7e797200fa476d02dd7a0194960dea3aaec6009fa0`) |
+| **Debug APK Manifest/Metadata Check** | `/opt/android/sdk/build-tools/34.0.0/aapt2 dump badging android/app/build/outputs/apk/debug/app-debug.apk` | `0` | **PASS** — `package: name='com.nexus.filemanager' versionCode='25' versionName='2.9.0'`, `sdkVersion:'23'`, `targetSdkVersion:'35'` |
 
 ### 2. Verification Environment Separation (Strict Honesty)
-- **Host / CI Verification (`VERIFIED`)**: `npm run lint`, `npm test` (228/228), `npx eslint firestore.rules`, `npm audit --omit=dev` (0 vulnerabilities), `npm run release:dry-run` (11/11), `npm run build`, `npx cap sync android`, fail-closed `assembleRelease` check, `:app:testDebugUnitTest` (35/35), `:app:lintDebug` (0 errors, 11 template advisories), `:app:assembleDebug` (`app-debug.apk`), and `aapt2 dump badging`.
+- **Host / CI Verification (`VERIFIED`)**: `npm run lint`, `npm test` (229/229), `npx eslint firestore.rules`, `npm audit --omit=dev` (0 vulnerabilities), `npm run release:dry-run` (13/13), `npm run build`, `npx cap sync android`, `:app:testDebugUnitTest` (35/35), `:app:lintDebug` (0 errors, 11 template advisories), `:app:assembleDebug` (`app-debug.apk`), and `aapt2 dump badging`.
 - **Android Emulator (`NOT EXECUTED`)**: No Android emulator is installed or running in this Linux container.
 - **Physical Android Device (`NOT EXECUTED`)**: No physical Android device is attached to this container.
-- **Signed Production Release APK (`NOT EXECUTED` / `BLOCKED BY EXTERNAL CONFIGURATION`)**: Production signing secrets (`production-android-release` environment) are absent by design; no Git tag, GitHub Release, push, or deployment was executed.
+- **Signed Production Release APK (`NOT EXECUTED` / `BLOCKED BY EXTERNAL CONFIGURATION`)**: Production signing secrets (`production-android-release` environment) are absent by design; no Git tag, GitHub Release, push, or deployment was executed from this container.
+
+---
+
+## Historical Verification Record — `v2.8.0` (`versionCode 24`, 2026-12-15)
+
+| Check | Exact Command Executed | Exit Code | Actual Result |
+| --- | --- | ---: | --- |
+| **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
+| **Full Automated Node/TS Test Suite** | `npm test` | `0` | **PASS** — **228 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites) |
+| **Read-Only Release Dry-Run Validator** | `npm run release:dry-run` | `0` | **PASS** — **11/11 checks passed** (`v2.8.0` / `versionCode 24`) |
+| **Fail-Closed Unsigned Release Check** | `assembleRelease` without signing env vars | `1` *(expected)* | **PASS (Fail-Closed Verified)** |
+| **Android JVM Tests, Lint & Debug APK** | `testDebugUnitTest lintDebug assembleDebug` | `0` | **PASS** — **35/35 Android JVM tests passed**; `lintDebug` **0 errors, 11 warnings**; built `app-debug.apk` (**8.2 MB**, SHA-256 `284381404eb9720853bf81e34c792df634f7cb707ac273223e802dcd4d58d494`) |
 
 ---
 

@@ -1,6 +1,15 @@
 # Bug & Security Audit Report — ZManager
 
-## Current Security Audit Update — 2026-12-15 (`v2.8.0` / `versionCode 24`, Unified 6-Spec Build, Native Jetpack Libraries & Lint Hardening)
+## Current Security Audit Update — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Preview Pre-Release Isolation & Strict Workflow YAML Validation)
+
+| ID | Severity | Location | Finding / Remediation | Current Status | Verification Evidence |
+| --- | --- | --- | --- | --- | --- |
+| **CI-REL-01** | **HIGH** | `.github/workflows/android-apk-release.yml` | **Fatal YAML Block-Scalar Syntax Error Blocking Production Release Workflow**: Lines 381–392 used an unindented `cat <<EOF ... EOF` heredoc inside an indented `run: |` block, preventing GitHub Actions from parsing the workflow and causing failed runs on every commit. **Remediated:** replaced with properly indented `printf` generation, excluded `rel.prerelease` from stable `versionCode` rollback checks, and pinned `target_commitish: ${{ github.sha }}`. | `CI VERIFIED` | Strict YAML 1.2 parse in `src/lib/apkReleaseConfig.test.ts` & `npm run release:dry-run` (`13/13` passed) |
+| **CI-REL-02** | **MEDIUM** | `.github/workflows/android-debug-prerelease.yml`, `src/lib/apkReleaseConfig.test.ts`, `scripts/validate-release-dry-run.mjs` | **Secret-Isolated Debug Preview Pre-Release Channel & Automated Workflow Validation**: Added a dedicated two-job least-privilege Debug Preview Pre-Release workflow (`preview-v<version>`, `prerelease: true`, `make_latest: false`, zero access to production signing secrets or `production-android-release`) and added strict YAML 1.2 parsing (`yaml@^2.7.0` devDependency) across all workflows. | `CI VERIFIED` | `npm test` (`229/229`), `npm run release:dry-run` (`13/13`), `npm audit --omit=dev` (0 vulnerabilities) |
+
+---
+
+## Historical Security Audit Update — 2026-12-15 (`v2.8.0` / `versionCode 24`, Unified 6-Spec Build, Native Jetpack Libraries & Lint Hardening)
 
 | ID | Severity | Location | Finding / Remediation | Current Status | Verification Evidence |
 | --- | --- | --- | --- | --- | --- |

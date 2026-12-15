@@ -197,7 +197,7 @@ import { getHostDeviceDiagnostics } from './server/lib/deviceDiagnosticsService'
 import { runNetworkDiagnostics } from './server/lib/networkDiagnosticsService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.8.0';
+const APP_VERSION = '2.9.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB

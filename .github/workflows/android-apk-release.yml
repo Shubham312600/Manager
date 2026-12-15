@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Exact semantic version tag to release (e.g. v2.8.0). Must match package.json and android/app/build.gradle.'
+        description: 'Exact semantic version tag to release (e.g. v2.9.0). Must match package.json and android/app/build.gradle.'
         required: true
         type: string
       confirm_production_release:
@@ -138,7 +138,7 @@ jobs:
               if (!Array.isArray(items)) items = [];
               let maxCode = 0;
               for (const rel of items) {
-                if (rel && !rel.draft && typeof rel.body === "string") {
+                if (rel && !rel.draft && !rel.prerelease && typeof rel.body === "string") {
                   const m = rel.body.match(/versionCode\s+`?([0-9]+)`?/i);
                   if (m) {
                     const c = Number(m[1]);
@@ -377,19 +377,19 @@ jobs:
           APK_SHA256=$(sha256sum "release-staging/${APK_FILENAME}" | awk '{print $1}')
           (cd release-staging && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
 
-          cat > release-staging/VERIFICATION_REPORT.txt <<EOF
-ZManager Production Android APK Verification Report
-===================================================
-Release Tag:           ${RELEASE_TAG}
-Application ID:        ${APK_PKG}
-Version Name:          ${APK_VER_NAME}
-Version Code:          ${APK_VER_CODE}
-Artifact Filename:     ${APK_FILENAME}
-Artifact SHA-256:      ${APK_SHA256}
-Debuggable Flag:       false (verified via aapt2)
-apksigner Status:      PASSED (v1/v2/v3 verified)
-Certificate Check:     MATCHED expected production certificate SHA-256
-EOF
+          printf '%s\n' \
+            "ZManager Production Android APK Verification Report" \
+            "===================================================" \
+            "Release Tag:           ${RELEASE_TAG}" \
+            "Application ID:        ${APK_PKG}" \
+            "Version Name:          ${APK_VER_NAME}" \
+            "Version Code:          ${APK_VER_CODE}" \
+            "Artifact Filename:     ${APK_FILENAME}" \
+            "Artifact SHA-256:      ${APK_SHA256}" \
+            "Debuggable Flag:       false (verified via aapt2)" \
+            "apksigner Status:      PASSED (v1/v2/v3 verified)" \
+            "Certificate Check:     MATCHED expected production certificate SHA-256" \
+            > release-staging/VERIFICATION_REPORT.txt
 
           RELEASE_TAG="${RELEASE_TAG}" \
           ANDROID_VERSION_NAME="${ANDROID_VERSION_NAME}" \
@@ -483,6 +483,7 @@ EOF
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-and-verify-release.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           name: ZManager ${{ needs.build-and-verify-release.outputs.release_tag }} (Production Signed Android APK)
           body_path: release-staging/RELEASE_NOTES.md
           draft: false

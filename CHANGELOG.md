@@ -2,6 +2,18 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.9.0] — 2026-12-15 (Android `versionCode 25`)
+
+### GitHub Releases Repair, Debug Preview Pre-Release Workflow & Strict Workflow YAML Validation
+- **Fixed Fatal YAML Syntax Error in Production Release Workflow (`.github/workflows/android-apk-release.yml`)**:
+  - Replaced the unindented `cat <<EOF` heredoc block (lines 381–392) with properly indented `printf` report generation so GitHub Actions parses the workflow cleanly (`Release Signed Android APK`) and stops creating failed check runs on `main` pushes.
+  - Updated the `versionCode` rollback guard to exclude preview pre-releases (`!rel.prerelease`) so debug preview pre-releases never block promoting the same version to a verified production signed release.
+  - Added `target_commitish: ${{ github.sha }}` to `softprops/action-gh-release@v2` so manual `workflow_dispatch` releases pin the tag to the exact verified commit.
+- **Added Dedicated Debug Preview Pre-Release Workflow (`.github/workflows/android-debug-prerelease.yml`)**:
+  - Added a separate two-job least-privilege workflow (`build-debug-preview` with `contents: read` → `publish-debug-prerelease` with `contents: write`, zero access to production signing secrets) that builds, verifies (`aapt2` + `SHA256SUMS.txt`), and publishes clearly labeled GitHub **Pre-releases** (`preview-v<version>`, `prerelease: true`, `make_latest: false`) attaching `zmanager-<version>-debug.apk`, `SHA256SUMS.txt`, and `lint-results-debug.txt` on pushes to `main`/`master` and manual `workflow_dispatch`.
+- **Automated Strict YAML 1.2 Workflow Validation (`src/lib/apkReleaseConfig.test.ts`, `scripts/validate-release-dry-run.mjs`, `package.json`)**:
+  - Added `yaml@^2.7.0` (`devDependencies`) and automated strict YAML 1.2 parsing and schema checks across every file in `.github/workflows/` inside both `npm test` and `npm run release:dry-run`.
+
 ## [2.8.0] — 2026-12-15 (Android `versionCode 24`)
 
 ### Unified 6-Spec Consolidation, Dependency Upgrades, Android Lint Cleanup & CI APK Hardening

@@ -1356,7 +1356,7 @@ public class BackgroundSyncWorker extends Worker {
         }
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);
-        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.8.0");
+        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.9.0");
         if (authHeader != null && !authHeader.isEmpty()) {
             conn.setRequestProperty("Authorization", authHeader);
         }
