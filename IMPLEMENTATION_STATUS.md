@@ -1,8 +1,28 @@
 # Implementation Status — ZManager
 
-## Current Status — 2026-12-15 (`v2.6.0` / `versionCode 22`, Part 5: Advanced Tools, Utilities & Power-User Features)
+## Current Status — 2026-12-15 (`v2.7.0` / `versionCode 23`, Part 6: Security, Integration, Performance & Final Verification)
 
 Status vocabulary: `IMPLEMENTED`, `CI VERIFIED`, `EMULATOR VERIFIED`, `PHYSICAL DEVICE VERIFIED`, `PARTIALLY IMPLEMENTED`, `MANUAL ACTION REQUIRED`, `BLOCKED BY EXTERNAL CONFIGURATION`, `NOT IMPLEMENTED`.
+
+| Area | Status | Evidence & Notes |
+| --- | --- | --- |
+| **Auth, Cookie Logout Revocation & 4 MB Default JSON Limit** | `CI VERIFIED` | `server.ts` + `server/lib/authMiddleware.ts`: `POST /api/auth/logout` revokes both `Bearer` and `zm_session` cookie tokens; default Express JSON limit tightened to `4mb` with `50mb` scoped strictly to file-content save routes. Verified by `server/lib/part6Hardening.test.ts`. |
+| **Native WebView Origin Validation, Navigation & SSL Guard** | `CI VERIFIED` (JVM); `NOT DEVICE-TESTED` | `OriginValidator.java` + `MainActivity.java`: strict `(scheme, host, effectivePort)` tuple checks, `OriginGuardingWebViewClient`, SSL cancellation, dual-guard `@JavascriptInterface` origin trust. Verified by `OriginValidatorTest` (7/7 JVM passed). |
+| **WebDAV Origin/Path Confinement, Failure Matrix & Idempotent Sync** | `CI VERIFIED` | `BackgroundSyncWorker.java` (`validateAndExtractConfinedHrefPath`, SAF streaming upload/download) + `standaloneCloudEngine.ts` (idempotent `keep_both` `_remote_conflict_` baseline checkpointing + structured 401/429/500/abort failure handling). Verified by `part6Hardening.test.ts` & `WorkManagerAndMediaStoreTest` (5/5 JVM passed). |
+| **SAF Persistence, Revocation Recovery & Non-Overwriting Copy** | `CI VERIFIED` (Host/JVM); `NOT DEVICE-TESTED` | `SafStorageManager.java` (`resolveNonOverwritingLocalFile` preventing silent destination deletion) + `storagePermissionManager.ts` (persisted SAF grant history, external revocation detection, `validateSafGrant`). Verified by `SafStorageManagerTest` (5/5 JVM passed) & `storagePermissionManager.test.ts`. |
+| **Transactional Versioned SQLite Migrations (v4)** | `CI VERIFIED` | `server/lib/database.ts`: `CURRENT_SCHEMA_VERSION = 4` (`migration_audit`), automatic pre-upgrade `.bak` backup on upgrades, per-step `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` atomicity. Verified by `part6Hardening.test.ts`. |
+| **3-Mode LAN Share & Transactional Secure Vault** | `CI VERIFIED` (Host/JVM); `NOT DEVICE-TESTED` | `LanShareServer.java` (`LanShareServerSecurityTest` 6/6 JVM passed) + `server/lib/lanShareService.ts` (`send_only`/`receive_only`/`two_way`, constant-time tokens, `X-Content-SHA256`, non-overwriting atomic commit); transactional vault encrypt/recover/SHA-256 verification tested in `part6Hardening.test.ts` & `BiometricVaultManagerTest` (3/3 JVM passed). |
+| **Large-Folder Virtualization (10,000+ Items)** | `CI VERIFIED` | `src/lib/virtualList.ts` windowed list and multi-column grid calculations verified for 10,000-item folders in `part6Hardening.test.ts`. |
+| **Zero-Publish Release Dry-Run, Fail-Closed Signing & Android Lint** | `CI VERIFIED` | `npm run release:dry-run` (11/11 checks passed), `npm audit --omit=dev` (0 vulnerabilities), `npx eslint firestore.rules` (0 errors), `assembleRelease` verified fail-closed without production secrets, `testDebugUnitTest` (32/32 passed), `lintDebug` (0 errors, 41 warnings), and `assembleDebug` (`app-debug.apk` 8.1 MB, `v2.7.0` / `versionCode 23`). |
+| **Android Emulator & Physical Device Verification** | `NOT IMPLEMENTED` | No Android emulator or physical device is attached to this Linux container. Complete physical-device checklist is maintained in `TEST_REPORT.md`. |
+| **Production Signing Secrets & GitHub Branch/Tag Protection** | `BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED` | Production keystore secrets (`production-android-release` environment) and GitHub `main`/`v*` rulesets remain external to this container; no tags, pushes, or releases were created. |
+
+### Canonical Version Parity (`2.7.0` / `versionCode 23`)
+Authoritative version `2.7.0` (`versionCode 23`, `applicationId "com.nexus.filemanager"`) is consistent across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `server/lib/deviceDiagnosticsService.ts`, `src/lib/api.ts`, `BackgroundSyncWorker.java`, `CHANGELOG.md`, `README.md`, and verified by `npm run release:dry-run` and `src/lib/apkReleaseConfig.test.ts`.
+
+---
+
+## Historical Record — Part 5 (`v2.6.0` / `versionCode 22`, 2026-12-15)
 
 | Area | Status | Evidence & Notes |
 | --- | --- | --- |
@@ -15,14 +35,9 @@ Status vocabulary: `IMPLEMENTED`, `CI VERIFIED`, `EMULATOR VERIFIED`, `PHYSICAL 
 | **Batch Rename Engine & Verified Recovery Journal Undo** | `CI VERIFIED` | `src/lib/batchRenameEngine.ts` + `server/lib/toolsService.ts`: timestamp tokens (missing timestamps rejected without fabricating dates), whitespace cleanup, safe non-executing `{YYYY}{MM}{DD}_{name}_{n}.{ext}` patterns, reserved OS names & 255-byte checks, case-insensitive collision detection, persisted rename journal, and verified undo skipping externally modified files. |
 | **Metadata / EXIF Hardening & Post-Strip Verification** | `CI VERIFIED` | `src/lib/exifAndMediaEngine.ts` + `MediaToolsWorkspace.tsx`: bounds/cycle-checked JPEG/PNG/GIF/WebP header & EXIF parser with `MAX_JPEG_SEGMENTS`/`MAX_IFD_DEPTH` caps, parse warnings on malformed/cyclic IFDs, and `verifyExifStripped()` confirming metadata & GPS removal before reporting clean output. |
 | **APK, DEX & Binary Inspection + Native Installer Handoff** | `CI VERIFIED` | `server/lib/apkAnalyzerService.ts`, `src/lib/standaloneCryptoAndApk.ts`, `ApkInspector.java`, `ApkToolsWorkspace.tsx`: DEX header bounds/offset validation (`isDecompiled: false`, `headerValid`, `validationWarnings`), explicit `v1`–`v4` signature scheme reporting, trusted publisher SHA-256 comparison, device SDK/ABI compatibility check, bounded hex/ASCII byte search, conservative polyglot indicators, and explicit system APK installer handoff (`installApkWithConfirmation`, never silent). |
-| **Heuristic File Safety Check (Non-Antivirus)** | `CI VERIFIED` | `src/lib/fileSafetyEngine.ts` + `server/lib/fileSafetyService.ts` + `SecurityToolsWorkspace.tsx`: static read-only inspection for double extensions, magic/extension spoofing, polyglots, executables, active SVG/HTML/PDF scripts, and ZIP path-traversal/expansion/nested-archive audits with mandatory non-antivirus disclaimer. |
+| **Heuristic File Safety Check (Non-Antivirus)** | `CI VERIFIED` | `src/lib/fileSafetyEngine.ts` + `server/lib/fileSafetyService.ts` + `SecurityToolsWorkspace.tsx`: static read-only inspection for double extensions, magic/extension spoofing, polyglots, executables, active SVG/HTML/PDF scripts, and ZIP path-traversal/expansion-ratio/nested-archive audits with mandatory non-antivirus disclaimer. |
 | **Privacy-Safe Device Diagnostics & Secret-Redacted Network Diagnostics** | `CI VERIFIED` | `DeviceDiagnosticsManager.java` (JVM unit tested), `server/lib/deviceDiagnosticsService.ts`, `server/lib/networkDiagnosticsService.ts`, `StorageToolsWorkspace.tsx`, `NetworkToolsWorkspace.tsx`: separates whole-device RAM vs app-process memory and whole-volume vs app-accessible storage; never collects IMEI/serial/Ad ID; user-invoked non-destructive probes with strict redaction of Bearer/Basic tokens, cookies, passwords, private keys, and signed URL params. |
 | **Backup Verifier, Dry-Run Preview & Staged Restore Recovery** | `CI VERIFIED` | `server/lib/cloudAndBackupService.ts` + `StorageToolsWorkspace.tsx`: manifest & SHA-256 verification (`valid`/`invalid`/`unverified`), read-only dry-run restore preview, mandatory `confirmOverwrite: true`, pre-restore safety snapshot, and recovery state tracking. |
-| **Android JVM Unit Tests & Debug APK Build** | `CI VERIFIED` | Executed `npx cap sync android` and `sh android/gradlew -p android testDebugUnitTest assembleDebug --no-daemon`: **30/30 Android JVM unit tests passed** (including 5 new tests in `Part5DiagnosticsAndApkTest`) and `android/app/build/outputs/apk/debug/app-debug.apk` (8.1 MB, `v2.6.0` / `versionCode 22`) compiled cleanly. |
-| **Android Emulator & Physical Device Verification** | `NOT IMPLEMENTED` | No Android emulator or physical device is attached to this Linux container. Repeatable physical-device checklist is documented in `TEST_REPORT.md` (Section 19 coverage). |
-
-### Canonical Version Parity (`2.6.0` / `versionCode 22`)
-Authoritative version `2.6.0` (`versionCode 22`, `applicationId "com.nexus.filemanager"`) is consistent across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `src/lib/api.ts`, `src/components/SettingsView.tsx`, `CHANGELOG.md`, `README.md`, and automated parity tests (`src/lib/apkReleaseConfig.test.ts`, `server/lib/securityHardening.test.ts`).
 
 ---
 

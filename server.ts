@@ -130,6 +130,7 @@ import {
 import {
   clearSessionCookie,
   createRateLimiter,
+  extractSessionCookieToken,
   isAdminPasscodeConfigured,
   issueSessionToken,
   requireAdmin,
@@ -196,7 +197,7 @@ import { getHostDeviceDiagnostics } from './server/lib/deviceDiagnosticsService'
 import { runNetworkDiagnostics } from './server/lib/networkDiagnosticsService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.7.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -263,7 +264,20 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '50mb' }));
+  const defaultJsonParser = express.json({ limit: '4mb' });
+  const largeFileJsonParser = express.json({ limit: '50mb' });
+  const LARGE_JSON_ROUTES = new Set([
+    '/api/files/content',
+    '/api/files/binary',
+    '/api/files/smart-save',
+    '/api/files/file',
+  ]);
+  app.use((req, res, next) => {
+    if (LARGE_JSON_ROUTES.has(req.path)) {
+      return largeFileJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
   app.use(
     (
       err: unknown,
@@ -275,7 +289,7 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         const status = (err as { status?: number; type?: string }).status;
         const type = (err as { type?: string }).type;
         if (type === 'entity.too.large' || status === 413) {
-          return res.status(413).json({ error: 'Request JSON payload exceeds the 50 MB limit.' });
+          return res.status(413).json({ error: 'Request JSON payload exceeds the allowed size limit.' });
         }
         if (err instanceof SyntaxError && status === 400) {
           return res.status(400).json({ error: 'Malformed JSON request body.' });
@@ -446,6 +460,10 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
       revokeSessionToken(authHeader.slice('Bearer '.length).trim());
+    }
+    const cookieToken = extractSessionCookieToken(req.headers.cookie);
+    if (cookieToken) {
+      revokeSessionToken(cookieToken);
     }
     clearSessionCookie(res);
     res.json({ ok: true });

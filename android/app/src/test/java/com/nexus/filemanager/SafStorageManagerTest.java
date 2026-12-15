@@ -57,4 +57,27 @@ public class SafStorageManagerTest {
         assertEquals("000fff", SafStorageManager.bytesToHex(new byte[]{0x00, 0x0f, (byte) 0xff}));
         assertEquals("", SafStorageManager.bytesToHex(new byte[0]));
     }
+
+    @Test
+    public void resolvesNonOverwritingLocalFilesWithoutSilentOverwrite() throws Exception {
+        java.io.File tempDir = java.nio.file.Files.createTempDirectory("zmanager_saf_test").toFile();
+        try {
+            java.io.File desired = new java.io.File(tempDir, "report.pdf");
+            assertEquals(desired, SafStorageManager.resolveNonOverwritingLocalFile(desired));
+            assertTrue(desired.createNewFile());
+
+            java.io.File first = SafStorageManager.resolveNonOverwritingLocalFile(desired);
+            assertEquals("report (1).pdf", first.getName());
+            assertTrue(first.createNewFile());
+
+            java.io.File second = SafStorageManager.resolveNonOverwritingLocalFile(desired);
+            assertEquals("report (2).pdf", second.getName());
+        } finally {
+            java.io.File[] files = tempDir.listFiles();
+            if (files != null) {
+                for (java.io.File f : files) f.delete();
+            }
+            tempDir.delete();
+        }
+    }
 }

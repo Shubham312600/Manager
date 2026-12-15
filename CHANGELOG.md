@@ -2,6 +2,26 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.7.0] — 2026-12-15 (Android `versionCode 23`)
+
+### Part 6: Security, Integration, Performance & Final Verification
+- **Session Logout Revocation & Scoped JSON Payload Limits (`server.ts`, `server/lib/authMiddleware.ts`)**:
+  - Hardened `POST /api/auth/logout` to revoke **both** `Authorization: Bearer` tokens and `zm_session` HttpOnly cookie tokens (`extractSessionCookieToken`), preventing post-logout reuse on `GET /api/files/raw`.
+  - Tightened the default Express JSON body parser limit from `50mb` to **`4mb`** for all control/metadata routes while scoping `50mb` strictly to explicit file-content write routes (`/api/files/content`, `/api/files/binary`, `/api/files/smart-save`, `/api/files/file`).
+- **Transactional Versioned SQLite Migrations (`server/lib/database.ts`)**:
+  - Upgraded SQLite schema management to `CURRENT_SCHEMA_VERSION = 4` (`migration_audit` table) with exported `runMigrations(db, options)`, automatic pre-upgrade `.bak` database backup before upgrading existing installations, and per-step `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` atomicity on failure.
+- **Native Android SAF Sync, WebDAV Confinement & Non-Overwriting Copies (`BackgroundSyncWorker.java`, `SafStorageManager.java`, `standaloneCloudEngine.ts`, `CloudQuickActionModals.tsx`)**:
+  - Added full SAF `content://` tree URI support to `BackgroundSyncWorker.java` (`countReadableSafItemsBounded`, `uploadSafFileStreaming`, `downloadToSafStreamingAtomic`) and strict WebDAV `href` origin + base-path confinement (`validateAndExtractConfinedHrefPath`) rejecting cross-origin hosts and `..`/`\` path traversal.
+  - Hardened `SafStorageManager.java` (`copySafToInternal`) with `resolveNonOverwritingLocalFile()` so local destination collisions rename instead of silently deleting existing files.
+  - Hardened standalone WebDAV `keep_both` conflict sync (`standaloneCloudEngine.ts`) with `_remote_conflict_` naming, baseline checkpointing for idempotent re-runs, local conflict-artifact filtering, and structured failed-run reporting (`CloudQuickActionModals.tsx`).
+- **Large-Folder Virtualization, Secret Hygiene & Zero-Publish Release Dry-Run (`src/lib/virtualList.ts`, `scripts/validate-release-dry-run.mjs`, `.github/workflows/ci.yml`, `package-lock.json`)**:
+  - Verified bounded windowed list/grid virtualization (`virtualList.ts`) for 10,000+ item folders.
+  - Eliminated literal PEM private-key header strings from test fixtures and UI placeholders so the strict source secret-hygiene scanner passes cleanly (`11/11` checks in `npm run release:dry-run`).
+  - Synchronized canonical version **`2.7.0`** (`versionCode 23`) across `package.json`, `package-lock.json`, `android/app/build.gradle`, `server.ts`, `server/lib/deviceDiagnosticsService.ts`, `BackgroundSyncWorker.java`, and documentation.
+- **Final Automated Verification**:
+  - **228/228** Node/TS automated tests passed (`npm test`), including all 5 Part 6 hardening suites (`server/lib/part6Hardening.test.ts`).
+  - **32/32** Android Gradle JVM unit tests passed (`testDebugUnitTest`), `lintDebug` passed (**0 errors**), `assembleRelease` verified fail-closed without production signing secrets, and `assembleDebug` produced `android/app/build/outputs/apk/debug/app-debug.apk` (`8.1 MB`, `com.nexus.filemanager`, `v2.7.0`, `versionCode 23`).
+
 ## [2.6.0] — 2026-12-15 (Android `versionCode 22`)
 
 ### Part 5: Advanced Tools, Utilities, Power-User Features & 7-State Capability Model

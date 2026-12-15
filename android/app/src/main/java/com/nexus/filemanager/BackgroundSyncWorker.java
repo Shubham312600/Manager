@@ -1,10 +1,13 @@
 package com.nexus.filemanager;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.work.Data;
@@ -110,13 +113,19 @@ public class BackgroundSyncWorker extends Worker {
     public static final class LocalEntry {
         public final String name;
         public final File file;
+        public final Uri safDocUri;
         public final long size;
         public final long lastModified;
         public final String sha256;
 
         public LocalEntry(String name, File file, long size, long lastModified, String sha256) {
+            this(name, file, null, size, lastModified, sha256);
+        }
+
+        public LocalEntry(String name, File file, Uri safDocUri, long size, long lastModified, String sha256) {
             this.name = name;
             this.file = file;
+            this.safDocUri = safDocUri;
             this.size = size;
             this.lastModified = lastModified;
             this.sha256 = sha256;
@@ -266,6 +275,8 @@ public class BackgroundSyncWorker extends Worker {
 
         boolean needsLocalWrite = "download".equals(direction) || "two_way".equals(direction);
         File targetDir = null;
+        Uri safTreeUri = null;
+        String safRootDocId = null;
         if (!localTreeUri.isEmpty()) {
             if (!hasPersistedSafPermission(getApplicationContext(), localTreeUri, needsLocalWrite)) {
                 return failAndRecord(
@@ -276,12 +287,15 @@ public class BackgroundSyncWorker extends Worker {
                     0, 0, 0, 0, 0, 0
                 );
             }
-            if ("cloud_webdav".equals(providerId) && MODE_SYNC.equals(syncMode)) {
+            safTreeUri = Uri.parse(localTreeUri);
+            try {
+                safRootDocId = DocumentsContract.getTreeDocumentId(safTreeUri);
+            } catch (Exception e) {
                 return failAndRecord(
                     jobId,
                     providerId,
-                    ERROR_PROVIDER_UNAVAILABLE,
-                    "Background WebDAV file transfer into SAF tree URIs requires foreground SAF sync; configure an approved local folder path for WorkManager sync.",
+                    ERROR_INVALID_CONFIG,
+                    "Invalid SAF tree URI configured for background sync.",
                     0, 0, 0, 0, 0, 0
                 );
             }
@@ -307,9 +321,11 @@ public class BackgroundSyncWorker extends Worker {
             }
         }
 
-        // 3. Local-only indexing job
+        // 3. Local-only indexing job (supports both local directory and persisted SAF tree URI)
         if ("local_index".equals(providerId)) {
-            int scannedLocalItems = targetDir != null ? countReadableItemsBounded(targetDir, MAX_SYNC_FILES_PER_RUN, 0) : 0;
+            int scannedLocalItems = safTreeUri != null
+                ? countReadableSafItemsBounded(getApplicationContext(), safTreeUri, safRootDocId, MAX_SYNC_FILES_PER_RUN, 0)
+                : (targetDir != null ? countReadableItemsBounded(targetDir, MAX_SYNC_FILES_PER_RUN, 0) : 0);
             publishProgress(100, "local_index_completed", scannedLocalItems, 0, 0, 0);
             return succeedAndRecord(
                 jobId,
@@ -467,9 +483,11 @@ public class BackgroundSyncWorker extends Worker {
                 return failAndRecord(jobId, providerId, ERROR_CANCELLED, "Background sync cancelled after remote listing.", 0, 0, 0, 0, 0, 0);
             }
 
-            // 6. Enumerate local files and compute SHA-256 checksums
+            // 6. Enumerate local files (filesystem or persisted SAF tree) and compute SHA-256 checksums
             publishProgress(40, "scanning_local_files", 0, 0, 0, 0);
-            Map<String, LocalEntry> localMap = enumerateLocalFiles(targetDir);
+            Map<String, LocalEntry> localMap = safTreeUri != null
+                ? enumerateSafFiles(getApplicationContext(), safTreeUri, safRootDocId)
+                : enumerateLocalFiles(targetDir);
             if (isStopped()) {
                 return failAndRecord(jobId, providerId, ERROR_CANCELLED, "Background sync cancelled during local scan.", 0, 0, 0, 0, 0, 0);
             }
@@ -520,7 +538,9 @@ public class BackgroundSyncWorker extends Worker {
                             ? item.remote.etag
                             : null;
                         boolean requireNew = (item.remote == null);
-                        UploadResult up = uploadFileStreaming(targetUrl, authHeader, item.local.file, requireNew, ifMatch);
+                        UploadResult up = item.local.safDocUri != null
+                            ? uploadSafFileStreaming(targetUrl, authHeader, item.local.safDocUri, item.local.size, requireNew, ifMatch)
+                            : uploadFileStreaming(targetUrl, authHeader, item.local.file, requireNew, ifMatch);
                         if (up.transientFailure) {
                             sawTransientFailure = true;
                             failedCount++;
@@ -562,8 +582,17 @@ public class BackgroundSyncWorker extends Worker {
                             continue;
                         }
                         String sourceUrl = buildChildWebDavUrl(remoteEndpointUrl, item.name);
-                        File destFile = new File(targetDir, item.name);
-                        DownloadResult dl = downloadFileStreamingAtomic(sourceUrl, authHeader, targetDir, destFile, item.remote.size);
+                        DownloadResult dl;
+                        long updatedLocalMtime;
+                        if (safTreeUri != null) {
+                            Uri existingDocUri = item.local != null ? item.local.safDocUri : null;
+                            dl = downloadToSafStreamingAtomic(sourceUrl, authHeader, safTreeUri, safRootDocId, item.name, existingDocUri, item.remote.size);
+                            updatedLocalMtime = System.currentTimeMillis();
+                        } else {
+                            File destFile = new File(targetDir, item.name);
+                            dl = downloadFileStreamingAtomic(sourceUrl, authHeader, targetDir, destFile, item.remote.size);
+                            updatedLocalMtime = destFile.lastModified();
+                        }
                         if (dl.transientFailure) {
                             sawTransientFailure = true;
                             failedCount++;
@@ -583,7 +612,7 @@ public class BackgroundSyncWorker extends Worker {
                                 item.name,
                                 dl.sha256,
                                 dl.bytesWritten,
-                                destFile.lastModified(),
+                                updatedLocalMtime,
                                 !dl.etag.isEmpty() ? dl.etag : item.remote.etag,
                                 dl.bytesWritten,
                                 item.remote.lastModified
@@ -594,8 +623,14 @@ public class BackgroundSyncWorker extends Worker {
                         conflictCount++;
                         if (item.remote != null && item.remote.size <= MAX_SYNC_FILE_BYTES) {
                             String sourceUrl = buildChildWebDavUrl(remoteEndpointUrl, item.name);
-                            File conflictCopy = createConflictCopyFile(targetDir, item.name);
-                            DownloadResult dl = downloadFileStreamingAtomic(sourceUrl, authHeader, targetDir, conflictCopy, item.remote.size);
+                            DownloadResult dl;
+                            if (safTreeUri != null) {
+                                String conflictName = createConflictCopyName(item.name);
+                                dl = downloadToSafStreamingAtomic(sourceUrl, authHeader, safTreeUri, safRootDocId, conflictName, null, item.remote.size);
+                            } else {
+                                File conflictCopy = createConflictCopyFile(targetDir, item.name);
+                                dl = downloadFileStreamingAtomic(sourceUrl, authHeader, targetDir, conflictCopy, item.remote.size);
+                            }
                             if (dl.ok) {
                                 downloadedCount++;
                                 verifiedCount++;
@@ -854,7 +889,15 @@ public class BackgroundSyncWorker extends Worker {
                     );
                 }
 
-                String entryPath = extractNormalizedPathFromHref(href);
+                String entryPath = validateAndExtractConfinedHrefPath(href, baseEndpointUrl);
+                if (entryPath == null) {
+                    return new PropfindParseResult(
+                        false,
+                        ERROR_REMOTE_LISTING_INVALID,
+                        "WebDAV PROPFIND <href> escaped endpoint origin or base path. Sync aborted safely.",
+                        Collections.emptyList()
+                    );
+                }
                 if (entryPath.equals(basePath)) {
                     // Self directory entry
                     continue;
@@ -1047,6 +1090,69 @@ public class BackgroundSyncWorker extends Worker {
         }
     }
 
+    private UploadResult uploadSafFileStreaming(
+        String targetUrl,
+        String authHeader,
+        Uri sourceDocUri,
+        long totalBytes,
+        boolean requireNew,
+        String ifMatchEtag
+    ) throws IOException {
+        HttpURLConnection conn = openHardenedConnection(targetUrl, "PUT", authHeader);
+        try {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            if (requireNew) {
+                conn.setRequestProperty("If-None-Match", "*");
+            } else if (ifMatchEtag != null && !ifMatchEtag.isEmpty()) {
+                conn.setRequestProperty("If-Match", ifMatchEtag);
+            }
+            if (totalBytes >= 0) {
+                conn.setFixedLengthStreamingMode(totalBytes);
+            } else {
+                conn.setChunkedStreamingMode(STREAM_CHUNK_BYTES);
+            }
+
+            ContentResolver cr = getApplicationContext().getContentResolver();
+            try (InputStream rawIn = cr.openInputStream(sourceDocUri);
+                 OutputStream out = conn.getOutputStream()) {
+                if (rawIn == null) {
+                    return new UploadResult(false, false, "", "Unable to open SAF source document for upload.");
+                }
+                try (InputStream in = new BufferedInputStream(rawIn, STREAM_CHUNK_BYTES)) {
+                    byte[] buf = new byte[STREAM_CHUNK_BYTES];
+                    long sent = 0L;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (isStopped()) {
+                            return new UploadResult(false, false, "", "Upload cancelled.");
+                        }
+                        sent += n;
+                        if (sent > MAX_SYNC_FILE_BYTES) {
+                            return new UploadResult(false, false, "", "SAF file exceeded 128 MB background sync cap.");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+            }
+
+            int status = conn.getResponseCode();
+            if (status == 200 || status == 201 || status == 204) {
+                return new UploadResult(true, false, safeTrim(conn.getHeaderField("ETag")), "");
+            }
+            if (status == 412) {
+                return new UploadResult(false, false, "", "Remote file changed concurrently (HTTP 412 Precondition Failed).");
+            }
+            if (isRetryableHttpStatus(status)) {
+                return new UploadResult(false, true, "", "Transient HTTP " + status + " uploading SAF file.");
+            }
+            return new UploadResult(false, false, "", "WebDAV SAF upload failed with HTTP " + status + ".");
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private RemoteEntry verifyRemoteFileAfterUpload(String targetUrl, String authHeader, long expectedBytes) {
         HttpURLConnection conn = null;
         try {
@@ -1147,6 +1253,99 @@ public class BackgroundSyncWorker extends Worker {
         }
     }
 
+    private DownloadResult downloadToSafStreamingAtomic(
+        String sourceUrl,
+        String authHeader,
+        Uri treeUri,
+        String parentDocId,
+        String destName,
+        Uri existingDocUri,
+        long expectedSize
+    ) throws IOException {
+        HttpURLConnection conn = openHardenedConnection(sourceUrl, "GET", authHeader);
+        ContentResolver cr = getApplicationContext().getContentResolver();
+        Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
+        Uri tempDocUri = null;
+        try {
+            int status = conn.getResponseCode();
+            if (isRetryableHttpStatus(status)) {
+                return new DownloadResult(false, true, 0L, "", "", "Transient HTTP " + status + " downloading file to SAF.");
+            }
+            if (status < 200 || status >= 300) {
+                return new DownloadResult(false, false, 0L, "", "", "WebDAV SAF download failed with HTTP " + status + ".");
+            }
+
+            long contentLength = getContentLengthLongCompat(conn);
+            if (contentLength > MAX_SYNC_FILE_BYTES) {
+                return new DownloadResult(false, false, 0L, "", "", "Remote file exceeds 128 MB background sync cap.");
+            }
+
+            String tempName = ".zm_sync_" + UUID.randomUUID().toString().substring(0, 12) + ".tmp";
+            tempDocUri = DocumentsContract.createDocument(cr, parentUri, "application/octet-stream", tempName);
+            if (tempDocUri == null) {
+                return new DownloadResult(false, false, 0L, "", "", "SAF provider declined creating temporary sync file.");
+            }
+
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long written = 0L;
+            try (InputStream in = new BufferedInputStream(conn.getInputStream(), STREAM_CHUNK_BYTES);
+                 OutputStream out = cr.openOutputStream(tempDocUri, "w")) {
+                if (out == null) {
+                    return new DownloadResult(false, false, 0L, "", "", "Unable to open SAF output stream for download.");
+                }
+                byte[] buf = new byte[STREAM_CHUNK_BYTES];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (isStopped()) {
+                        return new DownloadResult(false, false, written, "", "", "Download cancelled.");
+                    }
+                    written += n;
+                    if (written > MAX_SYNC_FILE_BYTES) {
+                        return new DownloadResult(false, false, written, "", "", "Downloaded stream exceeded 128 MB cap.");
+                    }
+                    md.update(buf, 0, n);
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+
+            if (contentLength >= 0 && written != contentLength) {
+                return new DownloadResult(false, true, written, "", "", "Truncated SAF download detected (bytes mismatch Content-Length).");
+            }
+            if (expectedSize > 0 && contentLength < 0 && written != expectedSize) {
+                return new DownloadResult(false, true, written, "", "", "Downloaded SAF byte count did not match expected remote size.");
+            }
+
+            String expectedSha = toHex(md.digest());
+            String verifiedSha = computeSafStreamSha256(cr, tempDocUri);
+            if (!expectedSha.equalsIgnoreCase(verifiedSha)) {
+                return new DownloadResult(false, false, written, "", "", "Post-write SAF SHA-256 verification mismatch.");
+            }
+
+            if (existingDocUri != null) {
+                try {
+                    DocumentsContract.deleteDocument(cr, existingDocUri);
+                } catch (Exception ignored) {}
+            }
+            Uri committedUri = DocumentsContract.renameDocument(cr, tempDocUri, destName);
+            if (committedUri == null) {
+                return new DownloadResult(false, false, written, "", "", "Unable to commit verified SAF temp file to final name.");
+            }
+            tempDocUri = null; // committed safely; do not delete in finally
+            return new DownloadResult(true, false, written, verifiedSha, safeTrim(conn.getHeaderField("ETag")), "");
+        } catch (Exception e) {
+            if (e instanceof IOException) throw (IOException) e;
+            return new DownloadResult(false, false, 0L, "", "", "SAF download integrity verification failed.");
+        } finally {
+            conn.disconnect();
+            if (tempDocUri != null) {
+                try {
+                    DocumentsContract.deleteDocument(cr, tempDocUri);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private HttpURLConnection openHardenedConnection(String urlStr, String method, String authHeader) throws IOException {
         URL url = new URL(urlStr);
         if (!"https".equalsIgnoreCase(url.getProtocol())) {
@@ -1157,7 +1356,7 @@ public class BackgroundSyncWorker extends Worker {
         }
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);
-        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.5.0");
+        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.7.0");
         if (authHeader != null && !authHeader.isEmpty()) {
             conn.setRequestProperty("Authorization", authHeader);
         }
@@ -1197,6 +1396,54 @@ public class BackgroundSyncWorker extends Worker {
             }
         }
         return map;
+    }
+
+    private Map<String, LocalEntry> enumerateSafFiles(Context context, Uri treeUri, String parentDocId) {
+        Map<String, LocalEntry> map = new HashMap<>();
+        ContentResolver cr = context.getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[]{
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        };
+        int count = 0;
+        try (Cursor c = cr.query(childrenUri, projection, null, null, null)) {
+            if (c == null) return map;
+            while (c.moveToNext() && !isStopped() && count < MAX_SYNC_FILES_PER_RUN) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                long size = c.isNull(3) ? 0L : c.getLong(3);
+                long lastMod = c.isNull(4) ? 0L : c.getLong(4);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) continue;
+                if (!isSafeSingleFilename(name) || name.startsWith(".zm_")) continue;
+                try {
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    String sha = computeSafStreamSha256(cr, docUri);
+                    map.put(name, new LocalEntry(name, null, docUri, size, lastMod, sha));
+                    count++;
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    private static String computeSafStreamSha256(ContentResolver cr, Uri docUri) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream rawIn = cr.openInputStream(docUri)) {
+            if (rawIn == null) throw new IOException("Unable to open SAF document stream for hashing.");
+            try (InputStream in = new BufferedInputStream(rawIn, STREAM_CHUNK_BYTES)) {
+                byte[] buf = new byte[STREAM_CHUNK_BYTES];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+            }
+        }
+        return toHex(md.digest());
     }
 
     /* ==================== Persisted Manifest Recovery ==================== */
@@ -1452,6 +1699,37 @@ public class BackgroundSyncWorker extends Worker {
         return count;
     }
 
+    private static int countReadableSafItemsBounded(
+        Context context,
+        Uri treeUri,
+        String parentDocId,
+        int maxItems,
+        int depth
+    ) {
+        if (depth > 8 || context == null || treeUri == null || parentDocId == null || maxItems <= 0) {
+            return 0;
+        }
+        ContentResolver cr = context.getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[]{
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        int count = 0;
+        try (Cursor c = cr.query(childrenUri, projection, null, null, null)) {
+            if (c == null) return 0;
+            while (c.moveToNext() && count < maxItems) {
+                String docId = c.getString(0);
+                String mime = c.getString(1);
+                count++;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime) && count < maxItems && docId != null) {
+                    count += countReadableSafItemsBounded(context, treeUri, docId, maxItems - count, depth + 1);
+                }
+            }
+        } catch (Exception ignored) {}
+        return count;
+    }
+
     public static String validateRemoteSyncEndpoint(String endpointUrl) {
         if (endpointUrl == null || endpointUrl.trim().isEmpty()) {
             return "Remote WebDAV endpoint URL is required.";
@@ -1541,11 +1819,15 @@ public class BackgroundSyncWorker extends Worker {
         return base + encoded;
     }
 
-    private static File createConflictCopyFile(File dir, String originalName) {
+    private static String createConflictCopyName(String originalName) {
         int dot = originalName.lastIndexOf('.');
         String stem = dot > 0 ? originalName.substring(0, dot) : originalName;
         String ext = dot > 0 ? originalName.substring(dot) : "";
-        return new File(dir, stem + "_remote_conflict_" + System.currentTimeMillis() + ext);
+        return stem + "_remote_conflict_" + System.currentTimeMillis() + ext;
+    }
+
+    private static File createConflictCopyFile(File dir, String originalName) {
+        return new File(dir, createConflictCopyName(originalName));
     }
 
     private static String buildAuthHeaderFromSecretPayload(String secretPayload) {
@@ -1653,6 +1935,69 @@ public class BackgroundSyncWorker extends Worker {
             }
         }
         return false;
+    }
+
+    /**
+     * Validates that a WebDAV PROPFIND <href> belongs to the exact same origin (scheme, host,
+     * effective port) as baseEndpointUrl, contains no path traversal ("..") or backslashes,
+     * and stays confined within the base endpoint path. Returns null if untrusted.
+     */
+    public static String validateAndExtractConfinedHrefPath(String href, String baseEndpointUrl) {
+        if (href == null || baseEndpointUrl == null) return null;
+        String trimmed = href.trim();
+        if (trimmed.isEmpty() || trimmed.indexOf('\\') >= 0 || trimmed.indexOf('\0') >= 0) {
+            return null;
+        }
+        try {
+            URI baseUri = new URI(baseEndpointUrl.trim());
+            String baseScheme = baseUri.getScheme() != null ? baseUri.getScheme().toLowerCase(Locale.US) : "";
+            String baseHost = baseUri.getHost() != null ? baseUri.getHost().toLowerCase(Locale.US) : "";
+            int basePort = normalizeEffectivePort(baseScheme, baseUri.getPort());
+            String basePath = normalizeUrlPath(URLDecoder.decode(baseUri.getRawPath() != null ? baseUri.getRawPath() : "/", "UTF-8"));
+
+            String rawPath;
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                URI hrefUri = new URI(trimmed);
+                String hScheme = hrefUri.getScheme() != null ? hrefUri.getScheme().toLowerCase(Locale.US) : "";
+                String hHost = hrefUri.getHost() != null ? hrefUri.getHost().toLowerCase(Locale.US) : "";
+                int hPort = normalizeEffectivePort(hScheme, hrefUri.getPort());
+                if (!baseScheme.equals(hScheme) || !baseHost.equals(hHost) || basePort != hPort) {
+                    return null;
+                }
+                rawPath = hrefUri.getRawPath() != null ? hrefUri.getRawPath() : "/";
+            } else if (trimmed.startsWith("//") || trimmed.contains("://")) {
+                return null;
+            } else {
+                rawPath = trimmed;
+            }
+
+            String decoded = URLDecoder.decode(rawPath, "UTF-8");
+            if (decoded.indexOf('\\') >= 0 || decoded.indexOf('\0') >= 0) {
+                return null;
+            }
+            for (String seg : decoded.split("/")) {
+                if ("..".equals(seg) || ".".equals(seg)) {
+                    return null;
+                }
+            }
+            String normalized = normalizeUrlPath(decoded);
+            if ("/".equals(basePath)) {
+                return normalized;
+            }
+            if (normalized.equals(basePath) || normalized.startsWith(basePath + "/")) {
+                return normalized;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static int normalizeEffectivePort(String scheme, int rawPort) {
+        if (rawPort > 0) return rawPort;
+        if ("https".equals(scheme)) return 443;
+        if ("http".equals(scheme)) return 80;
+        return -1;
     }
 
     private static String extractNormalizedPathFromHref(String href) {

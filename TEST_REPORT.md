@@ -1,29 +1,46 @@
 # Test & Verification Report — ZManager
 
-## Current Verification — 2026-12-15 (`v2.6.0` / `versionCode 22`, Part 5: Advanced Tools, Utilities & Power-User Features)
+## Current Verification — 2026-12-15 (`v2.7.0` / `versionCode 23`, Part 6: Security, Integration, Performance & Final Verification)
 
-> All results below reflect exact commands directly executed in `/app/applet` after Part 5 implementation changes. Host/CI verification is strictly separated from unexecuted Android emulator and physical-device verification.
+> All results below reflect exact commands directly executed in `/app/applet` after Part 6 security, integration, migration, and hygiene fixes. Host/CI verification is strictly separated from unexecuted Android emulator, physical-device, and signed-release checks.
 
-### 1. Executed Host / CI Verification Commands
+### 1. Executed Host / CI Verification Commands (`v2.7.0` / `versionCode 23`)
+
+| Check | Exact Command Executed | Exit Code | Actual Result |
+| --- | --- | ---: | --- |
+| **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
+| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **228 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including all 5 Part 6 suites in `server/lib/part6Hardening.test.ts` (Auth/Cookie logout/4 MB JSON limit, Vault tamper/recovery, WebDAV security/conflict/failure matrix, Transactional SQLite v4 migrations, 10k-item UI virtualization) |
+| **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
+| **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** (`multer@1.4.5-lts.2` deprecation advisory noted in `KNOWN_LIMITATIONS.md`) |
+| **Read-Only Release Dry-Run Validator** | `npm run release:dry-run` (`node scripts/validate-release-dry-run.mjs`) | `0` | **PASS** — **11/11 checks passed** (version parity, positive `versionCode 23`, canonical `com.nexus.filemanager`, fail-closed Gradle & workflow guards, zero embedded keys/keystores) |
+| **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1942` modules transformed in `16.79s`) |
+| **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, `@capacitor/status-bar`) |
+| **Fail-Closed Unsigned Release Check** | `env -u ANDROID_KEYSTORE_PATH -u ANDROID_KEYSTORE_PASSWORD -u ANDROID_KEY_ALIAS -u ANDROID_KEY_PASSWORD ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android assembleRelease --no-daemon` | `1` *(expected)* | **PASS (Fail-Closed Verified)** — Aborted with `GradleException`: *"Production release build blocked (fail-closed): missing or invalid production keystore file and production signing credentials."* |
+| **Android JVM Tests, Lint & Debug APK** | `ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android testDebugUnitTest lintDebug assembleDebug --no-daemon` | `0` | **PASS** — **32/32 Android JVM unit tests passed** (`ExampleUnitTest`: 1, `BiometricVaultManagerTest`: 3, `LanShareServerSecurityTest`: 6, `OriginValidatorTest`: 7, `Part5DiagnosticsAndApkTest`: 5, `SafStorageManagerTest`: 5, `WorkManagerAndMediaStoreTest`: 5); `lintDebug` **0 errors** (41 warnings); built `android/app/build/outputs/apk/debug/app-debug.apk` (**8.1 MB**, SHA-256 `3c665f8debb486ff3b6b16cb87d7602c1544f5fac9877b5c0c239a1db29aaac0`) |
+| **Debug APK Manifest/Metadata Check** | `/opt/android/sdk/build-tools/34.0.0/aapt2 dump badging android/app/build/outputs/apk/debug/app-debug.apk` | `0` | **PASS** — `package: name='com.nexus.filemanager' versionCode='23' versionName='2.7.0'`, `sdkVersion:'23'`, `targetSdkVersion:'35'` |
+
+### 2. Verification Environment Separation (Strict Honesty)
+- **Host / CI Verification (`VERIFIED`)**: `npm run lint`, `npm test` (228/228), `npx eslint firestore.rules`, `npm audit --omit=dev`, `npm run release:dry-run` (11/11), `npm run build`, `npx cap sync android`, fail-closed `assembleRelease` check, `:app:testDebugUnitTest` (32/32), `:app:lintDebug` (0 errors), `:app:assembleDebug` (`app-debug.apk`), and `aapt2 dump badging`.
+- **Android Emulator (`NOT EXECUTED`)**: No Android emulator is installed or running in this Linux container.
+- **Physical Android Device (`NOT EXECUTED`)**: No physical Android device is attached to this container.
+- **Signed Production Release APK (`NOT EXECUTED` / `BLOCKED BY EXTERNAL CONFIGURATION`)**: Production signing secrets (`production-android-release` environment) are absent by design; no Git tag, GitHub Release, push, or deployment was executed.
+
+---
+
+## Historical Verification Record — Part 5 (`v2.6.0` / `versionCode 22`, 2026-12-15)
 
 | Check | Exact Command Executed | Exit Code | Actual Result |
 | --- | --- | ---: | --- |
 | **Clean Dependency Install** | `npm ci --no-audit --no-fund` | `0` | **PASS** — Installed 553 packages from synchronized `package-lock.json` (`v2.6.0`) |
 | **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
 | **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
-| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **223 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including 8 new client/registry tests in `src/lib/part5EnginesAndRegistry.test.ts` and 9 new backend/backup/diagnostics/APK tests in `server/lib/part5ToolsAndBackup.test.ts` |
+| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **223 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites) |
 | **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1942` modules transformed in `22.60s`) |
-| **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, `@capacitor/status-bar`) |
-| **Android JVM Unit Tests & Debug APK Build** | `sh android/gradlew -p android testDebugUnitTest assembleDebug --no-daemon` | `0` | **PASS** — **30/30 Android JVM unit tests passed** across 7 suites (`ExampleUnitTest`: 1, `BiometricVaultManagerTest`: 3, `LanShareServerSecurityTest`: 6, `OriginValidatorTest`: 7, `Part5DiagnosticsAndApkTest`: 5, `SafStorageManagerTest`: 4, `WorkManagerAndMediaStoreTest`: 4); built `android/app/build/outputs/apk/debug/app-debug.apk` (`8.1 MB`, `versionName 2.6.0`, `versionCode 22`) |
+| **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins |
+| **Android JVM Unit Tests & Debug APK Build** | `sh android/gradlew -p android testDebugUnitTest assembleDebug --no-daemon` | `0` | **PASS** — **30/30 Android JVM unit tests passed**; built `app-debug.apk` (`8.1 MB`, `v2.6.0`, `versionCode 22`) |
 | **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** |
 
-### 2. Android Verification Breakdown (Strict Separation)
-- **Host / CI JVM & Debug Build (`VERIFIED`)**: `npx cap sync android`, `:app:testDebugUnitTest` (30/30 passed), `:app:assembleDebug` (`app-debug.apk` assembled cleanly), and static API 23 compatibility checks in `src/lib/apkReleaseConfig.test.ts`.
-- **Android Emulator (`NOT EXECUTED`)**: No Android emulator is installed or running in this container.
-- **Physical Android Device (`NOT EXECUTED`)**: No physical Android device is attached to this container.
-- **Signed Release APK & `apksigner` / `aapt2` (`NOT EXECUTED`)**: Production signing secrets are intentionally excluded from this workspace (`BLOCKED BY EXTERNAL CONFIGURATION`).
-
-### 3. Repeatable Physical Android Device Verification Checklist (Part 5 §19)
+### 3. Repeatable Physical Android Device Verification Checklist (Part 5 §19 & Part 6 §17)
 Execute the following checklist after installing the built APK on Android 11, 13, 14, and 15 physical devices:
 1. **Storage & Media Permissions**: Verify Android 13+ granular media permissions (`READ_MEDIA_IMAGES`/`VIDEO`/`AUDIO`), Android 14+ Selected Photos Access partial grants, and All Files Access (`MANAGE_EXTERNAL_STORAGE`) grant + runtime revocation in Android Settings followed by resuming ZManager (confirm Storage Analyzer & Duplicate Finder invalidate stale cache and report accurate `partial` vs `complete` coverage).
 2. **Removable Volumes (SD Card & USB OTG)**: Attach a microSD card or USB OTG drive via SAF (`SafStorageManager`), grant persisted tree URI, inspect in Storage Analyzer & Device Info, revoke grant / eject volume mid-operation, and verify graceful cancellation and recovery messaging without crashes.

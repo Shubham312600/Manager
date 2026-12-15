@@ -1,17 +1,17 @@
 # Missing & Incomplete Features Analysis — ZManager
 
-## Current Part 5 Status — 2026-12-15 (`v2.6.0` / `versionCode 22`)
+## Current Part 6 Final Status — 2026-12-15 (`v2.7.0` / `versionCode 23`)
 
-> All Part 5 in-scope tools, engines, backend services, native Android diagnostics/APK helpers, UI workspaces, and automated tests are implemented and host/CI verified (`223/223` Node/TS tests, `30/30` Android JVM unit tests, `assembleDebug` passing). Remaining items below are strictly external configuration, physical-device QA, explicit codec/protocol non-goals, or Part 6 scope.
+> All Part 1–6 in-scope security hardening, storage/SAF/WebDAV integration, transactional SQLite v4 migrations, large-folder virtualization, CI/dry-run safeguards, 79-tool suite, and automated tests are implemented and host/CI verified (**228/228** Node/TS tests, **32/32** Android JVM unit tests, `lintDebug` 0 errors, `npm run release:dry-run` 11/11, fail-closed `assembleRelease`, and `assembleDebug` passing). Remaining items below are strictly external configuration, physical-device QA, or intentional codec/protocol boundaries.
 
 | Item | Status | Reason / Blocker | Next Action |
 | --- | --- | --- | --- |
-| **Android Emulator & Physical Device QA** | `NOT IMPLEMENTED` | No Android emulator or physical device is attached to this container. | Execute the repeatable Android physical-device verification checklist in `TEST_REPORT.md` on Android 11–15 hardware. |
-| **Production Signing Secrets (`production-android-release` Environment) & Signed Release APK** | `BLOCKED BY EXTERNAL CONFIGURATION` | Production keystore, passwords, alias, and `ANDROID_SIGNING_CERT_SHA256` are not configured in this workspace. | Configure all 5 secrets in the protected `production-android-release` GitHub Environment before tagging a production release. |
+| **Android Emulator & Physical Device QA** | `NOT IMPLEMENTED` | No Android emulator or physical device is attached to this container. | Install `app-debug.apk` (or CI-signed release APK) and execute the physical-device checklist in `TEST_REPORT.md` on Android 11–15 hardware. |
+| **Production Signing Secrets (`production-android-release` Environment) & Signed Release APK** | `BLOCKED BY EXTERNAL CONFIGURATION` | Production keystore, passwords, alias, and `ANDROID_SIGNING_CERT_SHA256` are not configured in this workspace. | Configure all 5 secrets in the protected `production-android-release` GitHub Environment before tagging `v2.7.0`. |
 | **GitHub `main` Branch Protection & `v*` Tag Ruleset** | `MANUAL ACTION REQUIRED` | GitHub repository settings and `.git` metadata are not accessible from this container. | Configure manually in GitHub Settings using the exact steps in `README.md`. |
 | **Proprietary RAR / Video Transcoding / Lossy Audio Transcoding / PDF OCR / Dalvik Decompilation** | `PARTIALLY IMPLEMENTED` (Intentional Scope Boundary) | Open-source/lightweight web+Capacitor runtime omits non-free RAR codecs, FFmpeg/MediaCodec transcoders, OCR engines, and Java/Smali decompilers. | Disclosed honestly across `TOOL_REGISTRY` (`partially_supported`), UI banners, and `TOOL_IMPLEMENTATION_STATUS.md`. |
-| **OneDrive, Dropbox, S3, SMB, FTP, FTPS Live Clients** | `BLOCKED BY EXTERNAL CONFIGURATION` | External OAuth app registrations and native SMB/FTP protocol drivers are outside Part 5 scope. | Honestly labeled without simulation; Google Drive, WebDAV, and SFTP are live. |
-| **Part 6 (Production Release Polish / Deployment / Post-Part 5 Work)** | `NOT IMPLEMENTED` (Out of Scope for Part 5) | Strictly excluded by Part 5 boundary. | Handoff documented in Part 5 Final Report. |
+| **OneDrive, Dropbox, S3, SMB, FTP, FTPS Live Clients** | `BLOCKED BY EXTERNAL CONFIGURATION` | External OAuth app registrations and native SMB/FTP protocol drivers are not provisioned. | Honestly labeled without simulation; Google Drive, WebDAV, and SFTP are live. |
+| **Future `multer@2.x` Maintenance Upgrade** | `PARTIALLY IMPLEMENTED` (Deferred Advisory) | `multer@1.4.5-lts.2` has 0 `npm audit` vulnerabilities but prints an upstream npm deprecation notice. | Plan a dedicated maintenance PR upgrading to `multer@2.x` with full multipart upload regression coverage. |
 
 ---
 

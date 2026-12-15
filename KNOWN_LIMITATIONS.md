@@ -1,19 +1,22 @@
 # Known Limitations — ZManager
 
-## Current Limitations — 2026-12-15 (`v2.6.0` / `versionCode 22`, Part 5: Advanced Tools & Utilities)
+## Current Limitations — 2026-12-15 (`v2.7.0` / `versionCode 23`, Part 6: Security, Integration, Performance & Final Verification)
 
 1. **Physical Android Device & Emulator Verification Not Executed in Container (`NOT IMPLEMENTED`)**:
-   - While JDK 21 and Android SDK (`/opt/android/sdk`) **are** available in this container — allowing `npx cap sync android`, `./gradlew testDebugUnitTest` (**30/30 passed**), and `./gradlew assembleDebug` (`app-debug.apk` built) — there is **no Android emulator or physical device** attached.
-   - All native runtime flows (`DeviceDiagnosticsManager`, `ApkInspector.launchSystemApkInstaller`, `InstalledAppsManager`, `OriginValidator`, `SecureCredentialStore`, `BiometricVaultManager`, `SafStorageManager` SD/USB OTG, `LanShareServer` Wi-Fi binding, Android 13+/14+ media permissions, and process-death recovery) require verification on real Android devices (see repeatable checklist in `TEST_REPORT.md`).
-2. **Heuristic File Safety Check Is NOT Antivirus**:
-   - `file_safety_check` performs strictly local, non-executing structural checks (double extensions, magic-byte/extension mismatches, polyglot indicators, active SVG/HTML/PDF script markers, ZIP Zip-Slip/bomb/nested-archive audits). It cannot detect zero-day malware, obfuscated payloads, or binary exploits and never guarantees any file is safe.
-3. **Offline APK Signature Verification & DEX Inspection Scope**:
-   - Static JS/Node APK inspection parses v1 JAR PKCS#7 X.509 certificates, detects `v1`/`v2`/`v3`/`v4` artifacts, validates DEX header offsets/bounds (`isDecompiled: false`), and compares trusted publisher SHA-256 fingerprints, but explicitly reports `cryptographicallyVerified: false` offline (full v2/v3/v4 Merkle verification requires Android `apksigner` or Android `PackageManager.GET_SIGNING_CERTIFICATES`). Full Dalvik-to-Java/Smali decompilation is not bundled.
-4. **Perceptual Similar-Media Detection (64-bit dHash) Requires Manual Review**:
-   - Similar-image clustering operates on bounded 9×8 grayscale luminance dHashes (capped at 120 images, ≤25 MB each per scan) and is strictly manual review — it never auto-selects or auto-deletes files, and visually different images with matching low-frequency gradients can occasionally cluster at higher Hamming thresholds.
-5. **Production Signing Secrets, Branch Protection & `.git` Metadata (`BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED`)**:
-   - Production signing credentials (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`) and GitHub `main`/`v*` branch & tag protection rules are outside this container; `.github/workflows/android-apk-release.yml` continues to fail closed until configured.
-   - Because `.git` is not initialized in `/app/applet`, Git commits and release tags must be created from a cloned Git repository.
+   - JDK 21 and Android SDK (`/opt/android/sdk`, Build-Tools 34.0.0, Platform 35) are installed in this container — allowing `npx cap sync android`, fail-closed `assembleRelease` verification, `./gradlew testDebugUnitTest` (**32/32 passed**), `./gradlew lintDebug` (**0 errors**, 41 warnings), and `./gradlew assembleDebug` (`app-debug.apk` built and checked via `aapt2`).
+   - However, there is **no Android emulator or physical device** attached. All runtime Android hardware/OS flows (`OriginValidator`, `OriginGuardingWebViewClient`, `SecureCredentialStore` AndroidKeyStore, `BiometricVaultManager`, `SafStorageManager` SD/USB OTG & SAF sync in `BackgroundSyncWorker`, `LanShareServer` Wi-Fi RFC 1918 binding, `DeviceDiagnosticsManager`, `ApkInspector.launchSystemApkInstaller`, `InstalledAppsManager`, Android 11–15 permissions, and process-death recovery) require verification on real Android devices (see checklist in `TEST_REPORT.md`).
+2. **Production Signing Secrets, Signed Release APK, Branch Protection & `.git` Metadata (`BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED`)**:
+   - Production signing credentials (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`) and GitHub `main`/`v*` rulesets remain external to this container; both `android/app/build.gradle` and `.github/workflows/android-apk-release.yml` intentionally **fail closed** until configured.
+   - Because `.git` is not initialized in `/app/applet`, Git commits, pushes, and annotated release tags (`v2.7.0`) must be performed from a cloned Git repository.
+3. **Upstream `multer@1.4.5-lts.2` Deprecation Notice & Android Lint Warnings**:
+   - `npm audit --omit=dev` exits `0` with **`found 0 vulnerabilities`**. During `npm install`, npm prints a deprecation notice for `multer@1.4.5-lts.2`; a major upgrade to `multer@2.x` was intentionally deferred during Part 6 stabilization to avoid unrequested breaking multipart API changes and is recommended for a future maintenance PR.
+   - `./gradlew lintDebug` passes with **0 errors** and 41 non-fatal advisory warnings (e.g., `ApplySharedPref`, `DefaultLocale`, `InlinedApi`, `DataExtractionRules`, `IconLocation`).
+4. **Heuristic File Safety Check, Offline APK Signature Scope & Perceptual Image Similarity**:
+   - `file_safety_check` is strictly a local, non-executing structural heuristic check and **NOT** an antivirus or malware scanner.
+   - Static JS/Node APK inspection parses v1 JAR PKCS#7 X.509 certificates, detects `v1`/`v2`/`v3`/`v4` artifacts, validates DEX headers (`isDecompiled: false`), and compares trusted publisher SHA-256 fingerprints, but reports `cryptographicallyVerified: false` offline (full v2/v3/v4 Merkle proof verification requires Android `apksigner` or `PackageManager`).
+   - 64-bit dHash similar-image clustering is strictly manual review (capped at 120 images, ≤25 MB each per scan) and never auto-deletes files.
+5. **Intentional Codec, Protocol & Runtime Boundaries**:
+   - Proprietary `.rar`/RAR5 extraction, H.264/HEVC video re-encoding, lossy MP3/AAC audio transcoding, PDF OCR, Dalvik-to-Java/Smali decompilation, and unconfigured external cloud/SMB/FTP/FTPS providers remain explicitly labeled and undisclosed simulation is strictly prohibited (see `TOOL_IMPLEMENTATION_STATUS.md`).
 
 ---
 

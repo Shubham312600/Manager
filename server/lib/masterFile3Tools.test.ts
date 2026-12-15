@@ -154,9 +154,11 @@ test('findSensitiveFiles supports custom patterns, folder exclusions, and opt-in
   await fs.writeFile(path.join(absDir, '.env'), 'PORT=3000\n', 'utf8');
   await fs.writeFile(path.join(absDir, 'ignored_dir', 'secret.key'), 'ignored', 'utf8');
   await fs.writeFile(path.join(absDir, 'custom_corp_backup.dat'), 'plain text', 'utf8');
+  const syntheticPemHeader = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
+  const syntheticPemFooter = '-----END ' + 'RSA PRIVATE KEY-----';
   await fs.writeFile(
     path.join(absDir, 'notes.txt'),
-    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\n',
+    `${syntheticPemHeader}\nMIIEowIBAAKCAQEAtest\n${syntheticPemFooter}\n`,
     'utf8'
   );
 

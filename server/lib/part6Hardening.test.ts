@@ -376,7 +376,7 @@ test('Part 6 WebDAV Security & Failure Matrix: blocks cross-origin/traversal hre
     if (method === 'GET') {
       const item = remoteFiles.get(rel);
       if (!item) return new Response('Not found', { status: 404 });
-      return new Response(item.content, {
+      return new Response(Buffer.from(item.content), {
         status: 200,
         headers: { 'Content-Length': String(item.content.length) },
       });

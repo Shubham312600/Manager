@@ -403,16 +403,30 @@ export const CloudQuickActionModals: React.FC<CloudQuickActionModalsProps> = ({
     try {
       const res = await api.runSyncPair(pair.id);
       setSyncConflicts(res.conflicts || []);
-      onUpsertTask({
-        id: taskId,
-        kind: 'sync',
-        title: `Synced "${pair.name}"`,
-        providerLabel: 'Folder Sync',
-        progressPercent: 100,
-        status: 'completed',
-        detail: res.history.summary,
-      });
-      onNotify(res.history.summary, res.conflicts.length > 0 ? 'info' : 'success');
+      if (res.history.status === 'failed') {
+        onUpsertTask({
+          id: taskId,
+          kind: 'sync',
+          title: `Sync failed: "${pair.name}"`,
+          providerLabel: 'Folder Sync',
+          progressPercent: 0,
+          status: 'failed',
+          detail: res.history.summary,
+          onRetry: () => void handleRunPair(pair),
+        });
+        onNotify(res.history.summary, 'error');
+      } else {
+        onUpsertTask({
+          id: taskId,
+          kind: 'sync',
+          title: `Synced "${pair.name}"`,
+          providerLabel: 'Folder Sync',
+          progressPercent: 100,
+          status: 'completed',
+          detail: res.history.summary,
+        });
+        onNotify(res.history.summary, res.conflicts.length > 0 ? 'info' : 'success');
+      }
       await loadSyncState();
       await onRefreshAll();
     } catch (err) {

@@ -1161,7 +1161,7 @@ export const ConnectedProvidersSection: React.FC<ConnectedProvidersSectionProps>
                             rows={3}
                             value={sftpPrivateKey}
                             onChange={(e) => setSftpPrivateKey(e.target.value)}
-                            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                            placeholder="Paste your OpenSSH or PEM private key here..."
                             className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] font-mono text-slate-900 dark:text-white"
                           />
                         </div>

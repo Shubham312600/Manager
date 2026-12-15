@@ -1634,7 +1634,7 @@ export const standaloneCloudApi = {
         pair.lastStatus = failedHistory.summary;
         state.syncHistory = [failedHistory, ...state.syncHistory].slice(0, 50);
         saveCloudState(state);
-        throw err;
+        return { history: failedHistory, conflicts: [], fileResults: [] };
       }
     }
 
@@ -1646,7 +1646,12 @@ export const standaloneCloudApi = {
       saveCloudState(state);
     };
 
-    const localFiles = new Map(localEntries.filter((e) => !e.isDirectory).map((e) => [e.name, e]));
+    const CONFLICT_ARTIFACT_PATTERN = /_remote_conflict_\d+(?:\.[^.]+)?$/i;
+    const localFiles = new Map(
+      localEntries
+        .filter((e) => !e.isDirectory && !CONFLICT_ARTIFACT_PATTERN.test(e.name))
+        .map((e) => [e.name, e])
+    );
     const remoteFiles = new Map(remoteRes.items.filter((e) => !e.isDirectory).map((e) => [e.name, e]));
     const allNames = Array.from(new Set([...localFiles.keys(), ...remoteFiles.keys()])).sort();
 
@@ -1932,10 +1937,20 @@ export const standaloneCloudApi = {
           const baseName = dot > 0 ? fileName.slice(0, dot) : fileName;
           const ext = dot > 0 ? fileName.slice(dot) : '';
           await writeLocalFileStagedVerified(
-            standaloneJoinPath(pair.localPath, `${baseName}_remote_${Date.now()}${ext}`),
+            standaloneJoinPath(pair.localPath, `${baseName}_remote_conflict_${Date.now()}${ext}`),
             dl.bytes
           );
           downloadedCount += 1;
+          pairBaseline[fileName] = {
+            localSha256: localSha,
+            localSize: localBytes.byteLength,
+            localModifiedAt: loc.modifiedAt,
+            remoteEtag: dl.etag || remoteEtag,
+            remoteSize: dl.bytes.byteLength,
+            remoteModifiedAt: rem.modifiedAt,
+            verifiedAt: Date.now(),
+          };
+          persistBaselineCheckpoint();
           conflicts.push({
             relativePath: fileName,
             localSize: loc.size,

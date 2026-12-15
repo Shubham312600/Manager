@@ -63,231 +63,350 @@ export function decryptSecret(ciphertextB64: string): string {
   return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
 }
 
+export const CURRENT_SCHEMA_VERSION = 4;
+
+export interface MigrationStep {
+  version: number;
+  name: string;
+  apply: (db: DatabaseSync) => void;
+}
+
+export interface MigrationRunOptions {
+  dbFilePath?: string;
+  customSteps?: MigrationStep[];
+}
+
+export interface MigrationResult {
+  previousVersion: number;
+  currentVersion: number;
+  appliedVersions: number[];
+  backupPath: string | null;
+}
+
+const BUILTIN_MIGRATIONS: MigrationStep[] = [
+  {
+    version: 1,
+    name: 'initial_core_schema',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS manual_order (
+          id TEXT PRIMARY KEY,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT NOT NULL DEFAULT '',
+          parent_folder_id TEXT NOT NULL,
+          child_item_id TEXT NOT NULL,
+          order_index INTEGER NOT NULL,
+          group_id TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(storage_provider_id, account_id, parent_folder_id, child_item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_manual_order_scope
+          ON manual_order(storage_provider_id, account_id, parent_folder_id, order_index);
+
+        CREATE TABLE IF NOT EXISTS custom_groups (
+          id TEXT PRIMARY KEY,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT NOT NULL DEFAULT '',
+          parent_folder_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          color TEXT NOT NULL,
+          order_index INTEGER NOT NULL,
+          collapsed INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_custom_groups_scope
+          ON custom_groups(storage_provider_id, account_id, parent_folder_id, order_index);
+
+        CREATE TABLE IF NOT EXISTS folder_view_config (
+          scope_key TEXT PRIMARY KEY,
+          ordering_mode TEXT NOT NULL DEFAULT 'manual',
+          auto_sort_field TEXT NOT NULL DEFAULT 'name',
+          auto_sort_direction TEXT NOT NULL DEFAULT 'asc',
+          folders_first INTEGER NOT NULL DEFAULT 1,
+          view_mode TEXT NOT NULL DEFAULT 'list',
+          grid_columns INTEGER NOT NULL DEFAULT 4,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS bookmarks (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT,
+          target_path TEXT NOT NULL,
+          order_index INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS favorites (
+          id TEXT PRIMARY KEY,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT,
+          item_path TEXT NOT NULL,
+          item_name TEXT NOT NULL,
+          is_directory INTEGER NOT NULL,
+          mime_type TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          UNIQUE(storage_provider_id, account_id, item_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS recycle_bin (
+          id TEXT PRIMARY KEY,
+          original_path TEXT NOT NULL,
+          original_name TEXT NOT NULL,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT,
+          deleted_at INTEGER NOT NULL,
+          size INTEGER NOT NULL,
+          is_directory INTEGER NOT NULL,
+          mime_type TEXT NOT NULL,
+          stored_blob_name TEXT NOT NULL,
+          origin_reason TEXT NOT NULL DEFAULT 'deleted'
+        );
+
+        CREATE TABLE IF NOT EXISTS operation_history (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL,
+          title TEXT NOT NULL,
+          source_path TEXT NOT NULL,
+          destination_path TEXT,
+          status TEXT NOT NULL,
+          progress INTEGER NOT NULL,
+          total_bytes INTEGER NOT NULL,
+          processed_bytes INTEGER NOT NULL,
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          completed_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS user_preferences (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS excluded_folders (
+          path TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS cloud_accounts (
+          id TEXT PRIMARY KEY,
+          provider_id TEXT NOT NULL,
+          provider_name TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          account_identity TEXT NOT NULL,
+          endpoint_url TEXT,
+          status TEXT NOT NULL,
+          status_detail TEXT NOT NULL,
+          is_default_upload INTEGER NOT NULL DEFAULT 0,
+          is_encrypted_transport INTEGER NOT NULL DEFAULT 1,
+          host_key_fingerprint TEXT,
+          last_synced_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS credential_vault (
+          account_id TEXT PRIMARY KEY,
+          encrypted_payload TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY(account_id) REFERENCES cloud_accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_pairs (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          local_path TEXT NOT NULL,
+          remote_provider_id TEXT NOT NULL,
+          remote_account_id TEXT NOT NULL,
+          remote_path TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          conflict_policy TEXT NOT NULL,
+          schedule_minutes INTEGER NOT NULL DEFAULT 0,
+          paused INTEGER NOT NULL DEFAULT 0,
+          last_run_at INTEGER,
+          last_status TEXT,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_history (
+          id TEXT PRIMARY KEY,
+          sync_pair_id TEXT NOT NULL,
+          sync_pair_name TEXT NOT NULL,
+          started_at INTEGER NOT NULL,
+          completed_at INTEGER NOT NULL,
+          uploaded_count INTEGER NOT NULL,
+          downloaded_count INTEGER NOT NULL,
+          conflict_count INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          summary TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS offline_cache (
+          id TEXT PRIMARY KEY,
+          storage_provider_id TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          remote_path TEXT NOT NULL,
+          item_name TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          cached_at INTEGER NOT NULL,
+          sync_state TEXT NOT NULL,
+          UNIQUE(storage_provider_id, account_id, remote_path)
+        );
+
+        CREATE TABLE IF NOT EXISTS backup_history (
+          id TEXT PRIMARY KEY,
+          filename TEXT NOT NULL,
+          destination_label TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          manifest_version INTEGER NOT NULL,
+          sha256 TEXT NOT NULL,
+          included_scopes TEXT NOT NULL,
+          verified INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS app_associations (
+          id TEXT PRIMARY KEY,
+          file_type_key TEXT NOT NULL UNIQUE,
+          extension TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          handler_id TEXT,
+          handler_label TEXT,
+          mode TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+    },
+  },
+  {
+    version: 2,
+    name: 'recycle_bin_origin_reason',
+    apply: (db) => {
+      const recycleCols = db.prepare('PRAGMA table_info(recycle_bin)').all() as Array<{ name: string }>;
+      if (!recycleCols.some((c) => c.name === 'origin_reason')) {
+        db.exec("ALTER TABLE recycle_bin ADD COLUMN origin_reason TEXT NOT NULL DEFAULT 'deleted';");
+      }
+    },
+  },
+  {
+    version: 3,
+    name: 'cloud_accounts_allow_local_network',
+    apply: (db) => {
+      const cloudCols = db.prepare('PRAGMA table_info(cloud_accounts)').all() as Array<{ name: string }>;
+      if (!cloudCols.some((c) => c.name === 'allow_local_network')) {
+        db.exec('ALTER TABLE cloud_accounts ADD COLUMN allow_local_network INTEGER NOT NULL DEFAULT 0;');
+      }
+    },
+  },
+  {
+    version: 4,
+    name: 'migration_audit_tracking',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS migration_audit (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at INTEGER NOT NULL
+        );
+      `);
+    },
+  },
+];
+
+function hasMigrationAuditTable(db: DatabaseSync): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_audit'")
+    .get() as { name?: string } | undefined;
+  return Boolean(row?.name);
+}
+
 export function getDb(customPath?: string): DatabaseSync {
   if (!customPath && dbInstance) return dbInstance;
   if (!customPath) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  const db = new DatabaseSync(customPath || DB_PATH);
+  const resolvedPath = customPath || DB_PATH;
+  const db = new DatabaseSync(resolvedPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
-  runMigrations(db);
+  runMigrations(db, resolvedPath !== ':memory:' ? { dbFilePath: resolvedPath } : undefined);
   if (!customPath) dbInstance = db;
   return db;
 }
 
-function runMigrations(db: DatabaseSync): void {
+export function runMigrations(
+  db: DatabaseSync,
+  options?: MigrationRunOptions
+): MigrationResult {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_version (
       version INTEGER PRIMARY KEY
     );
-
-    CREATE TABLE IF NOT EXISTS manual_order (
-      id TEXT PRIMARY KEY,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT NOT NULL DEFAULT '',
-      parent_folder_id TEXT NOT NULL,
-      child_item_id TEXT NOT NULL,
-      order_index INTEGER NOT NULL,
-      group_id TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      UNIQUE(storage_provider_id, account_id, parent_folder_id, child_item_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_manual_order_scope
-      ON manual_order(storage_provider_id, account_id, parent_folder_id, order_index);
-
-    CREATE TABLE IF NOT EXISTS custom_groups (
-      id TEXT PRIMARY KEY,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT NOT NULL DEFAULT '',
-      parent_folder_id TEXT NOT NULL,
-      name TEXT NOT NULL,
-      color TEXT NOT NULL,
-      order_index INTEGER NOT NULL,
-      collapsed INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_custom_groups_scope
-      ON custom_groups(storage_provider_id, account_id, parent_folder_id, order_index);
-
-    CREATE TABLE IF NOT EXISTS folder_view_config (
-      scope_key TEXT PRIMARY KEY,
-      ordering_mode TEXT NOT NULL DEFAULT 'manual',
-      auto_sort_field TEXT NOT NULL DEFAULT 'name',
-      auto_sort_direction TEXT NOT NULL DEFAULT 'asc',
-      folders_first INTEGER NOT NULL DEFAULT 1,
-      view_mode TEXT NOT NULL DEFAULT 'list',
-      grid_columns INTEGER NOT NULL DEFAULT 4,
-      updated_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS bookmarks (
-      id TEXT PRIMARY KEY,
-      label TEXT NOT NULL,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT,
-      target_path TEXT NOT NULL,
-      order_index INTEGER NOT NULL,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS favorites (
-      id TEXT PRIMARY KEY,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT,
-      item_path TEXT NOT NULL,
-      item_name TEXT NOT NULL,
-      is_directory INTEGER NOT NULL,
-      mime_type TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      UNIQUE(storage_provider_id, account_id, item_path)
-    );
-
-    CREATE TABLE IF NOT EXISTS recycle_bin (
-      id TEXT PRIMARY KEY,
-      original_path TEXT NOT NULL,
-      original_name TEXT NOT NULL,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT,
-      deleted_at INTEGER NOT NULL,
-      size INTEGER NOT NULL,
-      is_directory INTEGER NOT NULL,
-      mime_type TEXT NOT NULL,
-      stored_blob_name TEXT NOT NULL,
-      origin_reason TEXT NOT NULL DEFAULT 'deleted'
-    );
-
-    CREATE TABLE IF NOT EXISTS operation_history (
-      id TEXT PRIMARY KEY,
-      type TEXT NOT NULL,
-      title TEXT NOT NULL,
-      source_path TEXT NOT NULL,
-      destination_path TEXT,
-      status TEXT NOT NULL,
-      progress INTEGER NOT NULL,
-      total_bytes INTEGER NOT NULL,
-      processed_bytes INTEGER NOT NULL,
-      error_message TEXT,
-      created_at INTEGER NOT NULL,
-      completed_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS user_preferences (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS excluded_folders (
-      path TEXT PRIMARY KEY,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS cloud_accounts (
-      id TEXT PRIMARY KEY,
-      provider_id TEXT NOT NULL,
-      provider_name TEXT NOT NULL,
-      display_name TEXT NOT NULL,
-      account_identity TEXT NOT NULL,
-      endpoint_url TEXT,
-      status TEXT NOT NULL,
-      status_detail TEXT NOT NULL,
-      is_default_upload INTEGER NOT NULL DEFAULT 0,
-      is_encrypted_transport INTEGER NOT NULL DEFAULT 1,
-      host_key_fingerprint TEXT,
-      last_synced_at INTEGER,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS credential_vault (
-      account_id TEXT PRIMARY KEY,
-      encrypted_payload TEXT NOT NULL,
-      updated_at INTEGER NOT NULL,
-      FOREIGN KEY(account_id) REFERENCES cloud_accounts(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS sync_pairs (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      local_path TEXT NOT NULL,
-      remote_provider_id TEXT NOT NULL,
-      remote_account_id TEXT NOT NULL,
-      remote_path TEXT NOT NULL,
-      direction TEXT NOT NULL,
-      conflict_policy TEXT NOT NULL,
-      schedule_minutes INTEGER NOT NULL DEFAULT 0,
-      paused INTEGER NOT NULL DEFAULT 0,
-      last_run_at INTEGER,
-      last_status TEXT,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sync_history (
-      id TEXT PRIMARY KEY,
-      sync_pair_id TEXT NOT NULL,
-      sync_pair_name TEXT NOT NULL,
-      started_at INTEGER NOT NULL,
-      completed_at INTEGER NOT NULL,
-      uploaded_count INTEGER NOT NULL,
-      downloaded_count INTEGER NOT NULL,
-      conflict_count INTEGER NOT NULL,
-      status TEXT NOT NULL,
-      summary TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS offline_cache (
-      id TEXT PRIMARY KEY,
-      storage_provider_id TEXT NOT NULL,
-      account_id TEXT NOT NULL,
-      remote_path TEXT NOT NULL,
-      item_name TEXT NOT NULL,
-      size INTEGER NOT NULL,
-      cached_at INTEGER NOT NULL,
-      sync_state TEXT NOT NULL,
-      UNIQUE(storage_provider_id, account_id, remote_path)
-    );
-
-    CREATE TABLE IF NOT EXISTS backup_history (
-      id TEXT PRIMARY KEY,
-      filename TEXT NOT NULL,
-      destination_label TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      size_bytes INTEGER NOT NULL,
-      manifest_version INTEGER NOT NULL,
-      sha256 TEXT NOT NULL,
-      included_scopes TEXT NOT NULL,
-      verified INTEGER NOT NULL DEFAULT 1
-    );
-
-    CREATE TABLE IF NOT EXISTS app_associations (
-      id TEXT PRIMARY KEY,
-      file_type_key TEXT NOT NULL UNIQUE,
-      extension TEXT NOT NULL,
-      mime_type TEXT NOT NULL,
-      handler_id TEXT,
-      handler_label TEXT,
-      mode TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
   `);
 
-  // Safe column migration for existing SQLite databases
-  const recycleCols = db.prepare('PRAGMA table_info(recycle_bin)').all() as Array<{ name: string }>;
-  if (!recycleCols.some((c) => c.name === 'origin_reason')) {
-    db.exec("ALTER TABLE recycle_bin ADD COLUMN origin_reason TEXT NOT NULL DEFAULT 'deleted';");
+  const row = db.prepare('SELECT MAX(version) as v FROM schema_version').get() as {
+    v: number | null;
+  };
+  const previousVersion = row?.v ?? 0;
+
+  const allSteps = [...BUILTIN_MIGRATIONS, ...(options?.customSteps ?? [])].sort(
+    (a, b) => a.version - b.version
+  );
+  const pendingSteps = allSteps.filter((step) => step.version > previousVersion);
+
+  let backupPath: string | null = null;
+  if (
+    pendingSteps.length > 0 &&
+    previousVersion > 0 &&
+    options?.dbFilePath &&
+    options.dbFilePath !== ':memory:' &&
+    fs.existsSync(options.dbFilePath)
+  ) {
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // Non-WAL databases ignore checkpoint
+    }
+    const candidate = `${options.dbFilePath}.v${previousVersion}.${Date.now()}.bak`;
+    fs.copyFileSync(options.dbFilePath, candidate);
+    backupPath = candidate;
   }
 
-  const cloudCols = db.prepare('PRAGMA table_info(cloud_accounts)').all() as Array<{ name: string }>;
-  if (!cloudCols.some((c) => c.name === 'allow_local_network')) {
-    db.exec('ALTER TABLE cloud_accounts ADD COLUMN allow_local_network INTEGER NOT NULL DEFAULT 0;');
+  const appliedVersions: number[] = [];
+  let currentVersion = previousVersion;
+
+  for (const step of pendingSteps) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      step.apply(db);
+      db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (?)').run(step.version);
+      if (hasMigrationAuditTable(db)) {
+        db.prepare(
+          'INSERT OR REPLACE INTO migration_audit(version, name, applied_at) VALUES (?, ?, ?)'
+        ).run(step.version, step.name, Date.now());
+      }
+      db.exec('COMMIT');
+      appliedVersions.push(step.version);
+      currentVersion = step.version;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error if transaction already aborted
+      }
+      throw err;
+    }
   }
 
-  const row = db.prepare('SELECT MAX(version) as v FROM schema_version').get() as { v: number | null };
-  if (!row || !row.v || row.v < 3) {
-    db.prepare('INSERT OR REPLACE INTO schema_version(version) VALUES (3)').run();
-  }
+  return {
+    previousVersion,
+    currentVersion,
+    appliedVersions,
+    backupPath,
+  };
 }
 
 /* ==================== Manual Ordering DAO ==================== */

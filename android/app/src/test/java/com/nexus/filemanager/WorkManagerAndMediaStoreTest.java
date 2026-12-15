@@ -72,4 +72,20 @@ public class WorkManagerAndMediaStoreTest {
         assertEquals(1, api32Images.size());
         assertEquals(Manifest.permission.READ_EXTERNAL_STORAGE, api32Images.get(0));
     }
+
+    @Test
+    public void testWebDavHrefOriginAndPathConfinement() {
+        String base = "https://dav.example.com/dav/root";
+        assertEquals("/dav/root", BackgroundSyncWorker.validateAndExtractConfinedHrefPath("/dav/root/", base));
+        assertEquals("/dav/root/safe.txt", BackgroundSyncWorker.validateAndExtractConfinedHrefPath("/dav/root/safe.txt", base));
+        assertEquals("/dav/root/sub/file.pdf", BackgroundSyncWorker.validateAndExtractConfinedHrefPath("https://dav.example.com/dav/root/sub/file.pdf", base));
+
+        // Cross-origin, scheme downgrade, wrong port, base-path escape, and traversal must all fail closed
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("https://evil.example.net/dav/root/file.txt", base));
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("http://dav.example.com/dav/root/file.txt", base));
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("https://dav.example.com:8443/dav/root/file.txt", base));
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("/other-tenant/secret.txt", base));
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("/dav/root/../escape.txt", base));
+        assertNull(BackgroundSyncWorker.validateAndExtractConfinedHrefPath("/dav/root/%2e%2e/escape.txt", base));
+    }
 }

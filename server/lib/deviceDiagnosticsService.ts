@@ -41,7 +41,7 @@ export async function getHostDeviceDiagnostics(appVersion = '2.7.0'): Promise<De
     app: {
       name: 'ZManager',
       versionName: appVersion,
-      versionCode: 22,
+      versionCode: 23,
       buildType: process.env.NODE_ENV === 'production' ? 'release' : 'development',
     },
     memory: {

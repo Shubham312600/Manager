@@ -271,6 +271,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return out;
 }
 
+export function extractSessionCookieToken(cookieHeader: string | undefined): string | null {
+  const token = parseCookies(cookieHeader)[SESSION_COOKIE_NAME];
+  return token && token.trim().length > 0 ? token.trim() : null;
+}
+
 export function setSessionCookie(res: Response, token: string, ttlMs = DEFAULT_SESSION_TTL_MS): void {
   const maxAgeSec = Math.floor(ttlMs / 1000);
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';

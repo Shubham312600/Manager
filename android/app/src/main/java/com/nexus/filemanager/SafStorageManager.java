@@ -84,6 +84,31 @@ public final class SafStorageManager {
         return ".zm_tmp_" + UUID.randomUUID().toString().substring(0, 8) + "_" + safe;
     }
 
+    /**
+     * Resolves a collision-safe local destination file without silently overwriting existing files.
+     * If desiredFile already exists, generates "stem (1).ext", "stem (2).ext", etc.
+     */
+    public static File resolveNonOverwritingLocalFile(File desiredFile) {
+        if (desiredFile == null || !desiredFile.exists()) {
+            return desiredFile;
+        }
+        File parent = desiredFile.getParentFile();
+        String name = desiredFile.getName();
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i <= 1000; i++) {
+            File candidate = parent != null
+                ? new File(parent, stem + " (" + i + ")" + ext)
+                : new File(stem + " (" + i + ")" + ext);
+            if (!candidate.exists()) {
+                return candidate;
+            }
+        }
+        String uniqueName = stem + "_" + UUID.randomUUID().toString().substring(0, 8) + ext;
+        return parent != null ? new File(parent, uniqueName) : new File(uniqueName);
+    }
+
     public static boolean isValidSafDocumentId(String docId) {
         if (docId == null) return false;
         String trimmed = docId.trim();
@@ -612,11 +637,8 @@ public final class SafStorageManager {
                 return errorJson("VERIFICATION_FAILED", "Destination verification failed (size or checksum mismatch).");
             }
 
-            if (destFile.exists() && !destFile.delete()) {
-                tempFile.delete();
-                return errorJson("IO_ERROR", "Unable to replace destination file during finalization.");
-            }
-            if (!tempFile.renameTo(destFile)) {
+            File finalDestFile = resolveNonOverwritingLocalFile(destFile);
+            if (!tempFile.renameTo(finalDestFile)) {
                 tempFile.delete();
                 return errorJson("IO_ERROR", "Failed to finalize copied destination file.");
             }
@@ -625,8 +647,9 @@ public final class SafStorageManager {
             res.put("ok", true);
             res.put("bytesCopied", totalCopied);
             res.put("verified", true);
+            res.put("renamedOnCollision", !finalDestFile.equals(destFile));
             if (dstSha != null) res.put("sha256", dstSha);
-            res.put("destinationPath", destFile.getAbsolutePath());
+            res.put("destinationPath", finalDestFile.getAbsolutePath());
             return res;
         } catch (InterruptedException cancelled) {
             tempFile.delete();

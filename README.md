@@ -1,4 +1,4 @@
-# ZManager (Manager Android File Manager) — v2.6.0 (`versionCode 22`)
+# ZManager (Manager Android File Manager) — v2.7.0 (`versionCode 23`)
 
 A Material 3 full-stack file manager featuring a capability-aware 7-location storage architecture, native Android SAF SD/USB removable storage, a persistent 12-state Operations Center & verified Download Manager, non-destructive Folder Sync comparison engine, persistent user-controlled manual ordering, a full ZIP/7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/GZIP/BZIP2/XZ archive engine (`7z-wasm` + `tar@8.1.8`), live SFTP (SSH with SHA-256 host-key pinning), Google Drive & WebDAV integration, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, **79-tool Tools & Utilities hub** using a 7-state capability model (including local PDF Studio, hardened ELF/DEX/v1–v4 APK Studio with compatibility & system installer handoff, Heuristic File Safety Check, Auto-Lock Secure Vault with Android Keystore status, Batch Rename with verified recovery undo, Integrity Manifests, bounded Hex Search, 64-bit dHash Similar Image review, Privacy-Safe Device Diagnostics, Secret-Redacted Network Diagnostics, Backup Verifier & Dry-Run Restore Preview, Local File Version History, and 3-Mode LAN HTTP sharing), Storage Intelligence with interactive Visual Storage Treemap, and authenticated Express + SQLite local development.
 
@@ -46,8 +46,9 @@ You do **not** need Render, Railway, Vercel, a hosting account, or a `.env` file
 
 ```bash
 npm run lint                  # TypeScript strict type-checking (tsc --noEmit)
-npm test                      # Full automated Node/TypeScript security, SFTP, archive & unit test suite
+npm test                      # Full automated Node/TypeScript security, SFTP, archive, migration & unit test suite
 npx eslint firestore.rules    # Lint Firestore security rules
+npm run release:dry-run       # Read-only release parity, signing-guard & secret-hygiene dry-run validator
 npm run build                 # Builds production frontend assets into dist/
 npm audit --omit=dev          # Production dependency vulnerability check (0 vulnerabilities)
 ```
@@ -69,7 +70,7 @@ ZManager strictly separates Continuous Integration (CI) verification from stable
 1. **CI Verification & Debug Build (`.github/workflows/ci.yml`)**:
    - Triggered on `pull_request` (`main`, `master`) and development `push` branches (`main`, `master`, `dev/**`, `feature/**`, `fix/**`, `chore/**`).
    - Uses read-only `contents: read` permissions and has **zero access** to production signing secrets.
-   - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm run build`, `npx cap sync android`, verifies that `./gradlew assembleRelease` fails closed without production signing, and runs `./gradlew testDebugUnitTest assembleDebug --no-daemon`.
+   - Runs `npm ci`, `npm run lint`, `npm test`, `npx eslint firestore.rules`, `npm audit --omit=dev`, `npm run release:dry-run`, `npm run build`, `npx cap sync android`, verifies that `./gradlew assembleRelease` fails closed without production signing, and runs `./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon`.
    - Uploads a clearly labeled CI Debug APK workflow artifact (`zmanager-debug-ci-apk-<run>`) with `SHA256SUMS.txt` only — **never** publishes a GitHub Release.
 2. **Guarded Production Release (`.github/workflows/android-apk-release.yml`)**:
    - Triggered **only** by an explicit semantic version tag push (`v*`, validated against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`) or a deliberately guarded manual `workflow_dispatch` (requiring exact `release_tag`, `confirm_production_release: RELEASE`, and dispatch from `main`, `master`, or the matching tag). Ordinary pushes to `main`, `master`, or feature branches **never** publish a GitHub Release.
@@ -103,12 +104,13 @@ Create a protected GitHub Environment named **`production-android-release`** (**
    npm run lint
    npm test
    npx eslint firestore.rules
+   npm run release:dry-run
    npm run build
    npm audit --omit=dev
    ```
-2. Verify canonical version parity (`package.json`, `package-lock.json`, `android/app/build.gradle` `versionName` + monotonically incremented `versionCode`, `CHANGELOG.md`, `README.md`).
+2. Verify canonical version parity (`package.json`, `package-lock.json`, `android/app/build.gradle` `versionName` + monotonically incremented `versionCode`, `server.ts`, `CHANGELOG.md`, `README.md`).
 3. Merge via PR into `main` with required CI checks passing.
-4. Create and push an annotated SemVer tag (e.g. `git tag -a v2.5.0 -m "Release v2.5.0" && git push origin v2.5.0`), **or** trigger **Actions → Release Signed Android APK → Run workflow** on `main` with `release_tag` and `confirm_production_release: RELEASE`.
+4. Create and push an annotated SemVer tag (e.g. `git tag -a v2.7.0 -m "Release v2.7.0" && git push origin v2.7.0`), **or** trigger **Actions → Release Signed Android APK → Run workflow** on `main` with `release_tag` and `confirm_production_release: RELEASE`.
 
 ### Required Manual GitHub Repository Settings (`MANUAL ACTION REQUIRED`)
 Because repository rulesets, branch protection, and GitHub Environment secrets live outside Git, configure them manually in GitHub:
