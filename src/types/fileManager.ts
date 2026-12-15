@@ -216,7 +216,20 @@ export type OperationType =
   | 'rename'
   | 'smart_save';
 
-export type OperationStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type OperationStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'partially_completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface OperationItemOutcome {
+  itemPath: string;
+  status: 'succeeded' | 'skipped' | 'failed' | 'cancelled';
+  reason?: string;
+  bytesProcessed?: number;
+}
 
 export interface OperationRecord {
   id: string;
@@ -231,6 +244,7 @@ export interface OperationRecord {
   errorMessage?: string | null;
   createdAt: number;
   completedAt?: number | null;
+  outcomes?: OperationItemOutcome[];
 }
 
 export type CloudConnectionStatus =
@@ -366,12 +380,64 @@ export interface DuplicateGroup {
   sha256: string;
   size: number;
   wastedBytes: number;
+  isZeroByte?: boolean;
   files: Array<{
     path: string;
     name: string;
     modifiedAt: number;
     parentPath: string;
+    size?: number;
   }>;
+}
+
+export interface DuplicateScanErrorItem {
+  path: string;
+  reason: string;
+  classification: 'unknown';
+}
+
+export interface DuplicateScanReport {
+  scannedAt: number;
+  scannedFiles: number;
+  hashedFiles: number;
+  zeroByteFilesCount: number;
+  groups: DuplicateGroup[];
+  zeroByteGroup?: DuplicateGroup | null;
+  totalReclaimableBytes: number;
+  unknownErrors: DuplicateScanErrorItem[];
+  cancelled?: boolean;
+  cacheEpoch?: number;
+}
+
+export interface SimilarImageItem {
+  path: string;
+  name: string;
+  parentPath: string;
+  size: number;
+  modifiedAt: number;
+  width: number;
+  height: number;
+  dHashHex: string;
+  distanceFromAnchor: number;
+  similarityPercent: number;
+}
+
+export interface SimilarImageGroup {
+  groupId: string;
+  anchorPath: string;
+  maxHammingDistance: number;
+  rationale: string;
+  items: SimilarImageItem[];
+}
+
+export interface SimilarImageScanReport {
+  scannedAt: number;
+  scannedImages: number;
+  thresholdBits: number;
+  groups: SimilarImageGroup[];
+  skippedFiles: Array<{ path: string; reason: string }>;
+  cancelled?: boolean;
+  reviewNotice: string;
 }
 
 export interface DiffLine {
@@ -381,25 +447,28 @@ export interface DiffLine {
   content: string;
 }
 
+export type FileCompareVerdict = 'equal' | 'different' | 'unable_to_compare';
+export type LineEndingStyle = 'LF' | 'CRLF' | 'CR' | 'Mixed' | 'None';
+
+export interface FileCompareEndpointMeta {
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: number;
+  mimeType: string;
+  sha256: string;
+  isBinary: boolean;
+  hasUtf8Bom?: boolean;
+  lineEnding?: LineEndingStyle;
+  encoding?: string;
+  readIncomplete?: boolean;
+  imageDimensions?: { width: number; height: number; format: string } | null;
+}
+
 export interface FileCompareResult {
-  left: {
-    name: string;
-    path: string;
-    size: number;
-    modifiedAt: number;
-    mimeType: string;
-    sha256: string;
-    isBinary: boolean;
-  };
-  right: {
-    name: string;
-    path: string;
-    size: number;
-    modifiedAt: number;
-    mimeType: string;
-    sha256: string;
-    isBinary: boolean;
-  };
+  left: FileCompareEndpointMeta;
+  right: FileCompareEndpointMeta;
+  verdict?: FileCompareVerdict;
   identicalContent: boolean;
   sameName: boolean;
   sameSize: boolean;
@@ -407,6 +476,19 @@ export interface FileCompareResult {
   addedCount: number;
   removedCount: number;
   unchangedCount: number;
+  lineEndingDifference?: boolean;
+  bomDifference?: boolean;
+  note?: string;
+}
+
+export interface StorageVolumeSummary {
+  id: string;
+  label: string;
+  scope: 'whole_volume' | 'app_accessible';
+  totalBytes: number | null;
+  freeBytes: number | null;
+  usedBytes: number | null;
+  isEstimated: boolean;
   note?: string;
 }
 
@@ -418,6 +500,13 @@ export interface StorageAnalysisReport {
   isVolumeEstimated: boolean;
   totalFiles: number;
   totalFolders: number;
+  coverage?: 'complete' | 'partial';
+  coverageNote?: string;
+  inaccessibleEntries?: Array<{ path: string; reason: string }>;
+  skippedLocations?: Array<{ path: string; reason: string }>;
+  volumes?: StorageVolumeSummary[];
+  cancelled?: boolean;
+  cacheEpoch?: number;
   categories: Array<{
     key: string;
     label: string;
@@ -437,6 +526,8 @@ export interface StorageAnalysisReport {
     name: string;
     size: number;
     itemCount: number;
+    isPartial?: boolean;
+    modifiedAt?: number;
   }>;
   duplicateWastedBytes: number;
   recycleBinBytes: number;
@@ -452,6 +543,193 @@ export interface StorageAnalysisReport {
     fileCount: number;
     bytes: number;
   }>;
+}
+
+/* ==================== Part 5: Checksum Manifests, File Safety, Diagnostics & Backup Verification ==================== */
+
+export type IntegrityManifestItemStatus =
+  | 'verified'
+  | 'changed'
+  | 'missing'
+  | 'unreadable'
+  | 'malformed';
+
+export interface IntegrityManifestVerificationItem {
+  path: string;
+  algorithm: 'sha256' | 'sha512' | 'sha1' | 'md5';
+  expectedHash: string;
+  actualHash: string | null;
+  status: IntegrityManifestItemStatus;
+  reason?: string;
+}
+
+export interface IntegrityManifestVerificationReport {
+  verifiedAt: number;
+  format: 'sha256sums' | 'zmanager_json';
+  totalEntries: number;
+  verifiedCount: number;
+  changedCount: number;
+  missingCount: number;
+  unreadableCount: number;
+  malformedCount: number;
+  overallStatus: 'verified' | 'failed' | 'partially_verified';
+  items: IntegrityManifestVerificationItem[];
+}
+
+export type FileSafetyRiskLevel = 'info' | 'low' | 'medium' | 'high';
+
+export interface FileSafetyIndicator {
+  code: string;
+  severity: FileSafetyRiskLevel;
+  title: string;
+  detail: string;
+  evidence?: string;
+}
+
+export interface FileSafetyReport {
+  inspectedAt: number;
+  fileName: string;
+  relativePath: string;
+  fileSize: number;
+  sha256: string;
+  detectedFormat: string;
+  detectedMimeType: string;
+  declaredExtension: string;
+  disclaimer: string;
+  riskSummary: 'no_heuristic_flags' | 'caution' | 'elevated_risk';
+  indicators: FileSafetyIndicator[];
+  archiveSummary?: {
+    entryCount: number;
+    totalUncompressedBytes: number;
+    compressionRatio: number;
+    traversalEntries: string[];
+    nestedArchiveCount: number;
+  };
+}
+
+export interface DeviceDiagnosticsReport {
+  collectedAt: number;
+  platform: 'android_native' | 'web_backend' | 'web_standalone';
+  privacyNotice: string;
+  os: {
+    name: string;
+    version: string;
+    apiLevel?: number | null;
+    manufacturer?: string | null;
+    model?: string | null;
+    supportedAbis?: string[];
+  };
+  app: {
+    name: string;
+    versionName: string;
+    versionCode?: number | null;
+    buildType?: string;
+  };
+  memory: {
+    deviceTotalBytes: number | null;
+    deviceAvailableBytes: number | null;
+    deviceLowMemory?: boolean | null;
+    appProcessUsedBytes: number | null;
+    appProcessMaxBytes: number | null;
+    scopeLabel: string;
+  };
+  storageVolumes: StorageVolumeSummary[];
+  permissions: Array<{
+    name: string;
+    status: 'granted' | 'partial' | 'denied' | 'not_applicable' | 'unknown';
+    detail: string;
+  }>;
+  connectivity: {
+    online: boolean;
+    type: string;
+    metered?: boolean | null;
+  };
+}
+
+export type NetworkProbeStatus =
+  | 'healthy'
+  | 'auth_failed_401'
+  | 'forbidden_403'
+  | 'rate_limited_429'
+  | 'server_error_5xx'
+  | 'timeout'
+  | 'tls_error'
+  | 'malformed_response'
+  | 'offline'
+  | 'inactive'
+  | 'not_configured';
+
+export interface NetworkDiagnosticProbe {
+  id: string;
+  label: string;
+  kind: 'backend' | 'lan_share' | 'cloud_provider';
+  status: NetworkProbeStatus;
+  httpStatus?: number | null;
+  latencyMs: number | null;
+  summary: string;
+  remediation?: string;
+  checkedAt: number;
+}
+
+export interface NetworkDiagnosticsReport {
+  checkedAt: number;
+  redactionPolicy: string;
+  probes: NetworkDiagnosticProbe[];
+}
+
+export interface BackupVerificationCheck {
+  check: string;
+  status: 'passed' | 'failed' | 'unverified';
+  detail: string;
+}
+
+export interface BackupVerificationReport {
+  backupId: string;
+  filename: string;
+  verifiedAt: number;
+  status: 'valid' | 'invalid' | 'unverified';
+  manifestVersion: number | null;
+  archiveSizeBytes: number;
+  archiveSha256: string | null;
+  expectedArchiveSha256: string | null;
+  payloadSha256: string | null;
+  expectedPayloadSha256: string | null;
+  includedScopes: string[];
+  checks: BackupVerificationCheck[];
+  issues: string[];
+}
+
+export interface BackupRestorePreview {
+  backupId: string;
+  filename: string;
+  destination: string;
+  verification: BackupVerificationReport;
+  canRestore: boolean;
+  estimatedRestoreBytes: number;
+  summary: {
+    creates: number;
+    replacements: number;
+    skips: number;
+    conflicts: number;
+  };
+  items: Array<{
+    scope: string;
+    action: 'create' | 'replace' | 'skip' | 'conflict';
+    incomingCount: number;
+    existingCount: number;
+    detail: string;
+  }>;
+  destructiveWarning: string;
+}
+
+export interface BackupRecoveryState {
+  hasPendingRecovery: boolean;
+  journalPath?: string;
+  backupId?: string;
+  stage?: string;
+  updatedAt?: number;
+  preRestoreSnapshotPath?: string | null;
+  message?: string;
 }
 
 export interface CloudSettings {
@@ -510,6 +788,15 @@ export type ToolCategoryId =
   | 'storage'
   | 'network'
   | 'security';
+
+export type ToolCapabilityStatus =
+  | 'implemented'
+  | 'device_test_required'
+  | 'partially_supported'
+  | 'permission_required'
+  | 'credentials_required'
+  | 'unsupported'
+  | 'unavailable';
 
 export interface ToolboxUsageEntry {
   toolId: string;

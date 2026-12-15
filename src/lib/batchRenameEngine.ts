@@ -18,6 +18,11 @@ export interface BatchRenameOptions {
   numberSeparator: string;
   caseTransform: 'none' | 'lower' | 'upper' | 'title' | 'snake' | 'kebab';
   preserveExtension: boolean;
+  trimWhitespace?: boolean;
+  collapseSpaces?: boolean;
+  timestampMode?: 'none' | 'prefix_date' | 'suffix_date';
+  /** Safe non-executing template: {name}, {ext}, {n}, {YYYY}, {MM}, {DD}, {HH}, {mm} */
+  customPattern?: string;
 }
 
 export interface BatchRenamePreviewItem {
@@ -51,9 +56,36 @@ export const DEFAULT_BATCH_RENAME_OPTIONS: BatchRenameOptions = {
   numberSeparator: '_',
   caseTransform: 'none',
   preserveExtension: true,
+  trimWhitespace: false,
+  collapseSpaces: false,
+  timestampMode: 'none',
+  customPattern: '',
 };
 
 const INVALID_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f\x7f]/;
+const RESERVED_DEVICE_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const TIMESTAMP_TOKEN_RE = /\{(YYYY|MM|DD|HH|mm)\}/;
+
+function formatTimestampParts(modifiedAt?: number): {
+  YYYY: string;
+  MM: string;
+  DD: string;
+  HH: string;
+  mm: string;
+} | null {
+  if (typeof modifiedAt !== 'number' || !Number.isFinite(modifiedAt) || modifiedAt <= 0) {
+    return null;
+  }
+  const d = new Date(modifiedAt);
+  if (Number.isNaN(d.getTime())) return null;
+  return {
+    YYYY: String(d.getFullYear()),
+    MM: String(d.getMonth() + 1).padStart(2, '0'),
+    DD: String(d.getDate()).padStart(2, '0'),
+    HH: String(d.getHours()).padStart(2, '0'),
+    mm: String(d.getMinutes()).padStart(2, '0'),
+  };
+}
 
 function splitNameAndExt(filename: string, isDirectory: boolean): { base: string; ext: string } {
   if (isDirectory) return { base: filename, ext: '' };
@@ -90,8 +122,12 @@ function applyCaseTransform(input: string, mode: BatchRenameOptions['caseTransfo
   }
 }
 
+function utf8ByteLength(str: string): number {
+  return new TextEncoder().encode(str).length;
+}
+
 export function planBatchRename(
-  entries: Array<{ path: string; name: string; isDirectory?: boolean }>,
+  entries: Array<{ path: string; name: string; isDirectory?: boolean; modifiedAt?: number }>,
   options: BatchRenameOptions,
   existingSiblingNames: Set<string> = new Set()
 ): BatchRenamePlan {
@@ -123,8 +159,15 @@ export function planBatchRename(
     }
   }
 
-  const selectedOriginalPaths = new Set(entries.map((e) => e.path));
+  const selectedOriginalPaths = new Set(entries.map((e) => e.path.toLowerCase()));
   const targetCounter = new Map<string, number>();
+  const customPattern = (options.customPattern || '').trim();
+  const timestampMode = options.timestampMode || 'none';
+  const needsTimestamp =
+    timestampMode !== 'none' ||
+    TIMESTAMP_TOKEN_RE.test(customPattern) ||
+    TIMESTAMP_TOKEN_RE.test(options.prefix) ||
+    TIMESTAMP_TOKEN_RE.test(options.suffix);
 
   const draft = entries.map((entry, idx) => {
     const isDir = Boolean(entry.isDirectory);
@@ -133,21 +176,42 @@ export function planBatchRename(
       ? splitNameAndExt(entry.name, isDir)
       : { base: entry.name, ext: '' };
 
+    let missingTimestampError: string | null = null;
+    const tsParts = formatTimestampParts(entry.modifiedAt);
+    if (needsTimestamp && !tsParts) {
+      missingTimestampError =
+        'File has no valid modification timestamp; timestamp token cannot be applied without fabricating dates.';
+    }
+
+    const replaceTsTokens = (str: string): string => {
+      if (!tsParts) return str;
+      return str
+        .replace(/\{YYYY\}/g, tsParts.YYYY)
+        .replace(/\{MM\}/g, tsParts.MM)
+        .replace(/\{DD\}/g, tsParts.DD)
+        .replace(/\{HH\}/g, tsParts.HH)
+        .replace(/\{mm\}/g, tsParts.mm);
+    };
+
     let nextBase = base;
     if (regex) {
       nextBase = nextBase.replace(regex, options.replaceText);
     }
+    if (options.collapseSpaces) {
+      nextBase = nextBase.replace(/\s+/g, ' ');
+    }
+    if (options.trimWhitespace) {
+      nextBase = nextBase.trim();
+    }
     nextBase = applyCaseTransform(nextBase, options.caseTransform);
 
-    const numStr = options.numberingEnabled
-      ? String(Math.max(0, Math.floor(options.startNumber)) + idx).padStart(
-          Math.max(1, Math.min(8, Math.floor(options.numberPadding))),
-          '0'
-        )
-      : '';
+    const numStr = String(Math.max(0, Math.floor(options.startNumber)) + idx).padStart(
+      Math.max(1, Math.min(8, Math.floor(options.numberPadding))),
+      '0'
+    );
 
     const sep = options.numberSeparator ?? '_';
-    if (options.numberingEnabled) {
+    if (options.numberingEnabled && !customPattern) {
       if (options.numberPosition === 'prefix') {
         nextBase = `${numStr}${sep}${nextBase}`;
       } else {
@@ -155,7 +219,35 @@ export function planBatchRename(
       }
     }
 
-    const finalName = `${options.prefix}${nextBase}${options.suffix}${ext}`.trim();
+    if (tsParts && timestampMode === 'prefix_date') {
+      nextBase = `${tsParts.YYYY}-${tsParts.MM}-${tsParts.DD}_${nextBase}`;
+    } else if (tsParts && timestampMode === 'suffix_date') {
+      nextBase = `${nextBase}_${tsParts.YYYY}-${tsParts.MM}-${tsParts.DD}`;
+    }
+
+    let finalName: string;
+    if (customPattern) {
+      // Strictly non-executing literal token substitution
+      const cleanExt = ext.startsWith('.') ? ext.slice(1) : ext;
+      let expanded = customPattern
+        .replace(/\{name\}/g, nextBase)
+        .replace(/\{ext\}/g, cleanExt)
+        .replace(/\{n\}/g, numStr);
+      expanded = replaceTsTokens(expanded);
+      finalName = options.preserveExtension && !customPattern.includes('{ext}')
+        ? `${expanded}${ext}`
+        : expanded;
+    } else {
+      const resolvedPrefix = replaceTsTokens(options.prefix);
+      const resolvedSuffix = replaceTsTokens(options.suffix);
+      finalName = `${resolvedPrefix}${nextBase}${resolvedSuffix}${ext}`;
+    }
+
+    if (options.collapseSpaces) {
+      finalName = finalName.replace(/\s+/g, ' ');
+    }
+    finalName = finalName.trim();
+
     const newPath = parentPath ? `${parentPath}/${finalName}` : finalName;
 
     const key = newPath.toLowerCase();
@@ -168,6 +260,7 @@ export function planBatchRename(
       newName: finalName,
       newPath,
       changed: finalName !== entry.name,
+      missingTimestampError,
     };
   });
 
@@ -175,26 +268,37 @@ export function planBatchRename(
   let conflictCount = 0;
 
   const items: BatchRenamePreviewItem[] = draft.map((row) => {
-    let conflict: string | null = null;
-    if (!row.newName || row.newName === '.' || row.newName === '..') {
-      conflict = 'Resulting filename cannot be empty or reserved (. / ..).';
-    } else if (INVALID_FILENAME_RE.test(row.newName) || row.newName.endsWith('.')) {
-      conflict = 'Filename contains invalid characters (< > : " / \\ | ? *) or ends with a dot.';
-    } else if ((targetCounter.get(row.newPath.toLowerCase()) || 0) > 1) {
-      conflict = `Duplicate target name "${row.newName}" within batch.`;
-    } else if (
-      row.changed &&
-      existingSiblingNames.has(row.newName.toLowerCase()) &&
-      !selectedOriginalPaths.has(row.newPath)
-    ) {
-      conflict = `Target "${row.newName}" already exists in this folder.`;
+    let conflict: string | null = row.missingTimestampError;
+    if (!conflict) {
+      if (!row.newName || row.newName === '.' || row.newName === '..') {
+        conflict = 'Resulting filename cannot be empty or reserved (. / ..).';
+      } else if (INVALID_FILENAME_RE.test(row.newName) || row.newName.endsWith('.')) {
+        conflict = 'Filename contains invalid characters (< > : " / \\ | ? *) or ends with a dot.';
+      } else if (RESERVED_DEVICE_NAME_RE.test(row.newName)) {
+        conflict = `Filename "${row.newName}" uses a reserved OS device name.`;
+      } else if (utf8ByteLength(row.newName) > 255) {
+        conflict = 'Resulting filename exceeds the 255-byte filesystem limit.';
+      } else if ((targetCounter.get(row.newPath.toLowerCase()) || 0) > 1) {
+        conflict = `Duplicate target name "${row.newName}" within batch (case-insensitive collision).`;
+      } else if (
+        row.changed &&
+        existingSiblingNames.has(row.newName.toLowerCase()) &&
+        !selectedOriginalPaths.has(row.newPath.toLowerCase())
+      ) {
+        conflict = `Target "${row.newName}" already exists in this folder.`;
+      }
     }
 
     if (row.changed) changedCount++;
     if (conflict) conflictCount++;
 
     return {
-      ...row,
+      originalPath: row.originalPath,
+      parentPath: row.parentPath,
+      originalName: row.originalName,
+      newName: row.newName,
+      newPath: row.newPath,
+      changed: row.changed,
       conflict,
     };
   });

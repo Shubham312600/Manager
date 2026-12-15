@@ -375,22 +375,32 @@ export function ToolsHubView({
           <Star className="w-3.5 h-3.5" fill={isFav ? 'currentColor' : 'none'} />
         </button>
 
-        {availability.state !== 'available' && (
+        {availability.state !== 'implemented' && (
           <span
             title={availability.reason}
             className={`pointer-events-none absolute top-2 left-2 px-1.5 py-0.5 rounded-md text-[9px] font-bold ${
-              availability.state === 'android_only'
+              availability.state === 'device_test_required'
                 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
-                : availability.state === 'limited_support'
+                : availability.state === 'partially_supported'
                   ? 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
-                  : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                  : availability.state === 'permission_required'
+                    ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300'
+                    : availability.state === 'credentials_required'
+                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                      : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
             }`}
           >
-            {availability.state === 'android_only'
-              ? 'APK'
-              : availability.state === 'limited_support'
-                ? 'Limited'
-                : 'Setup'}
+            {availability.state === 'device_test_required'
+              ? 'Device'
+              : availability.state === 'partially_supported'
+                ? 'Partial'
+                : availability.state === 'permission_required'
+                  ? 'Perm'
+                  : availability.state === 'credentials_required'
+                    ? 'Creds'
+                    : availability.state === 'unsupported'
+                      ? 'N/A'
+                      : 'Offline'}
           </span>
         )}
       </div>
@@ -587,10 +597,13 @@ export function ToolsHubView({
                   className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 font-medium"
                 >
                   <option value="all">All Statuses</option>
-                  <option value="available">Fully Ready</option>
-                  <option value="limited_support">Limited Support</option>
-                  <option value="android_only">Android APK Only</option>
-                  <option value="requires_configuration">Requires Setup</option>
+                  <option value="implemented">Implemented</option>
+                  <option value="device_test_required">Device Test Required</option>
+                  <option value="partially_supported">Partially Supported</option>
+                  <option value="permission_required">Permission Required</option>
+                  <option value="credentials_required">Credentials Required</option>
+                  <option value="unsupported">Unsupported</option>
+                  <option value="unavailable">Unavailable</option>
                 </select>
                 {isFiltering && (
                   <button

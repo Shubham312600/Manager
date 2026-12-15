@@ -16,6 +16,12 @@ import {
   planBatchRename,
   type BatchRenameOptions,
 } from '../../lib/batchRenameEngine';
+import {
+  compareExpectedHash,
+  validateExpectedHash,
+} from '../../lib/checksumManifestEngine';
+import { emitStorageMutation } from '../../lib/part5OperationLifecycle';
+import type { IntegrityManifestVerificationReport } from '../../types/fileManager';
 import { formatBytes, formatDateTime } from '../../lib/format';
 import { WorkspaceFilePicker } from './ToolIconResolver';
 
@@ -30,18 +36,37 @@ export function FileToolsWorkspace({
 }) {
   // Batch Renamer state
   const [renameDir, setRenameDir] = useState('');
-  const [renameItems, setRenameItems] = useState<Array<{ path: string; name: string; isDirectory: boolean }>>([]);
+  const [renameItems, setRenameItems] = useState<
+    Array<{ path: string; name: string; isDirectory: boolean; modifiedAt?: number }>
+  >([]);
   const [selectedRenamePaths, setSelectedRenamePaths] = useState<string[]>([]);
   const [rule, setRule] = useState<BatchRenameOptions>({ ...DEFAULT_BATCH_RENAME_OPTIONS });
   const [lastUndo, setLastUndo] = useState<Array<{ sourcePath: string; newName: string }>>([]);
+  const [persistedJournal, setPersistedJournal] = useState<{
+    id: string;
+    createdAt: number;
+    status: 'applied' | 'undone' | 'failed';
+    entries: Array<{ fromPath: string; toPath: string; sizeAfter?: number; mtimeAfter?: number }>;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Checksum state
+  // Checksum & Integrity Manifest state
   const [checksumPaths, setChecksumPaths] = useState<string[]>([]);
   const [checksumResults, setChecksumResults] = useState<
-    Array<{ path: string; name: string; size: number; hashes: Partial<Record<'md5' | 'sha1' | 'sha256' | 'sha512', string>> }>
+    Array<{
+      path: string;
+      name: string;
+      size: number;
+      hashes: Partial<Record<'md5' | 'sha1' | 'sha256' | 'sha512', string>>;
+      error?: string;
+    }>
   >([]);
   const [expectedHash, setExpectedHash] = useState('');
+  const [manifestFormat, setManifestFormat] = useState<'sha256sums' | 'zmanager_json'>('sha256sums');
+  const [manifestAlgorithm, setManifestAlgorithm] = useState<'sha256' | 'sha512' | 'sha1' | 'md5'>('sha256');
+  const [manifestText, setManifestText] = useState('');
+  const [manifestBaseDir, setManifestBaseDir] = useState('');
+  const [manifestReport, setManifestReport] = useState<IntegrityManifestVerificationReport | null>(null);
 
   // Splitter & Joiner state
   const [splitSource, setSplitSource] = useState('');
@@ -60,6 +85,9 @@ export function FileToolsWorkspace({
   const [inspectPath, setInspectPath] = useState('');
   const [hexOffset, setHexOffset] = useState(0);
   const [magicReport, setMagicReport] = useState<Awaited<ReturnType<typeof api.toolsInspectMagicAndHex>> | null>(null);
+  const [hexSearchQuery, setHexSearchQuery] = useState('');
+  const [hexSearchMode, setHexSearchMode] = useState<'hex' | 'ascii'>('hex');
+  const [hexSearchRes, setHexSearchRes] = useState<Awaited<ReturnType<typeof api.toolsHexSearch>> | null>(null);
 
   // Metadata / Permissions
   const [metaPath, setMetaPath] = useState('');
@@ -114,7 +142,12 @@ export function FileToolsWorkspace({
         .listDirectory('local_internal', null, renameDir, false)
         .then((r) => {
           if (cancelled) return;
-          const list = r.items.map((i) => ({ path: i.path, name: i.name, isDirectory: i.isDirectory }));
+          const list = r.items.map((i) => ({
+            path: i.path,
+            name: i.name,
+            isDirectory: i.isDirectory,
+            modifiedAt: i.modifiedAt,
+          }));
           setRenameItems(list);
           setSelectedRenamePaths(list.filter((i) => !i.isDirectory).map((i) => i.path));
         })
@@ -123,6 +156,12 @@ export function FileToolsWorkspace({
             onNotify(err instanceof Error ? err.message : 'Unable to load folder contents.', 'error');
           }
         });
+      void api
+        .toolsBatchRenameJournal()
+        .then((res) => {
+          if (!cancelled) setPersistedJournal(res.journal);
+        })
+        .catch(() => {});
     } else if (workspaceId === 'folder_size') {
       void api
         .toolsFolderSize(folderSizePath)
@@ -157,12 +196,22 @@ export function FileToolsWorkspace({
     try {
       const res = await api.toolsBatchRename(ops);
       setLastUndo(res.undoOperations);
-      onNotify(`Renamed ${res.renamed.length} item(s). Undo is available.`, 'success');
+      onNotify(`Renamed ${res.renamed.length} item(s). Verified undo journal saved.`, 'success');
+      emitStorageMutation('batch_rename');
       onStorageChanged();
-      const reloaded = await api.listDirectory('local_internal', null, renameDir, false);
-      const list = reloaded.items.map((i) => ({ path: i.path, name: i.name, isDirectory: i.isDirectory }));
+      const [reloaded, journalRes] = await Promise.all([
+        api.listDirectory('local_internal', null, renameDir, false),
+        api.toolsBatchRenameJournal().catch(() => ({ journal: null })),
+      ]);
+      const list = reloaded.items.map((i) => ({
+        path: i.path,
+        name: i.name,
+        isDirectory: i.isDirectory,
+        modifiedAt: i.modifiedAt,
+      }));
       setRenameItems(list);
       setSelectedRenamePaths(list.filter((i) => !i.isDirectory).map((i) => i.path));
+      setPersistedJournal(journalRes.journal);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Batch rename failed', 'error');
     } finally {
@@ -171,17 +220,39 @@ export function FileToolsWorkspace({
   };
 
   const handleUndoRename = async () => {
-    if (lastUndo.length === 0) return;
+    const hasPersisted = persistedJournal && persistedJournal.status === 'applied' && persistedJournal.entries.length > 0;
+    if (!hasPersisted && lastUndo.length === 0) return;
     setBusy(true);
     try {
-      const res = await api.toolsBatchRename(lastUndo);
-      setLastUndo([]);
-      onNotify(`Reverted ${res.renamed.length} filename(s).`, 'success');
+      if (hasPersisted) {
+        const res = await api.toolsBatchRenameUndo(persistedJournal.id);
+        setLastUndo([]);
+        onNotify(
+          `Reverted ${res.reverted.length} item(s)${
+            res.skipped.length > 0 ? `, skipped ${res.skipped.length} modified/conflicting item(s)` : ''
+          }.`,
+          res.skipped.length > 0 ? 'info' : 'success'
+        );
+      } else {
+        const res = await api.toolsBatchRename(lastUndo);
+        setLastUndo([]);
+        onNotify(`Reverted ${res.renamed.length} filename(s).`, 'success');
+      }
+      emitStorageMutation('batch_rename_undo');
       onStorageChanged();
-      const reloaded = await api.listDirectory('local_internal', null, renameDir, false);
-      const list = reloaded.items.map((i) => ({ path: i.path, name: i.name, isDirectory: i.isDirectory }));
+      const [reloaded, journalRes] = await Promise.all([
+        api.listDirectory('local_internal', null, renameDir, false),
+        api.toolsBatchRenameJournal().catch(() => ({ journal: null })),
+      ]);
+      const list = reloaded.items.map((i) => ({
+        path: i.path,
+        name: i.name,
+        isDirectory: i.isDirectory,
+        modifiedAt: i.modifiedAt,
+      }));
       setRenameItems(list);
       setSelectedRenamePaths(list.filter((i) => !i.isDirectory).map((i) => i.path));
+      setPersistedJournal(journalRes.journal);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Undo failed', 'error');
     } finally {
@@ -190,6 +261,10 @@ export function FileToolsWorkspace({
   };
 
   if (workspaceId === 'batch_renamer') {
+    const undoCount =
+      persistedJournal && persistedJournal.status === 'applied'
+        ? persistedJournal.entries.length
+        : lastUndo.length;
     return (
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -199,14 +274,14 @@ export function FileToolsWorkspace({
             label="Target Folder"
             onSelect={(p) => setRenameDir(p[0] ?? '')}
           />
-          {lastUndo.length > 0 && (
+          {undoCount > 0 && (
             <button
               type="button"
               onClick={() => void handleUndoRename()}
               disabled={busy}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300"
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Undo Last Batch ({lastUndo.length})
+              <RotateCcw className="w-3.5 h-3.5" /> Undo Last Batch ({undoCount})
             </button>
           )}
         </div>
@@ -272,6 +347,41 @@ export function FileToolsWorkspace({
             />
             Preserve extension
           </label>
+          <select
+            value={rule.timestampMode || 'none'}
+            onChange={(e) =>
+              setRule({ ...rule, timestampMode: e.target.value as BatchRenameOptions['timestampMode'] })
+            }
+            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+          >
+            <option value="none">Timestamp: None</option>
+            <option value="prefix_date">Prefix Date (YYYY-MM-DD_)</option>
+            <option value="suffix_date">Suffix Date (_YYYY-MM-DD)</option>
+          </select>
+          <input
+            value={rule.customPattern || ''}
+            onChange={(e) => setRule({ ...rule, customPattern: e.target.value })}
+            placeholder="Custom pattern: {YYYY}-{MM}-{DD}_{name}_{n}{ext}"
+            className="sm:col-span-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+          />
+          <div className="flex items-center gap-3 px-2 text-xs">
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.trimWhitespace)}
+                onChange={(e) => setRule({ ...rule, trimWhitespace: e.target.checked })}
+              />
+              Trim spaces
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(rule.collapseSpaces)}
+                onChange={(e) => setRule({ ...rule, collapseSpaces: e.target.checked })}
+              />
+              Collapse spaces
+            </label>
+          </div>
         </div>
 
         {renamePreview.regexError && (
@@ -353,6 +463,58 @@ export function FileToolsWorkspace({
         setBusy(false);
       }
     };
+
+    const handleGenerateManifest = async () => {
+      if (checksumPaths.length === 0) {
+        onNotify('Select one or more files first to generate an integrity manifest.', 'info');
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await api.toolsGenerateIntegrityManifest(
+          checksumPaths,
+          manifestFormat,
+          manifestAlgorithm
+        );
+        setManifestText(res.manifestText);
+        setManifestReport(null);
+        onNotify(
+          `Generated ${res.format.toUpperCase()} manifest with ${res.entryCount} ${res.algorithm.toUpperCase()} entry(ies).`,
+          'success'
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Manifest generation failed', 'error');
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleVerifyManifest = async () => {
+      if (!manifestText.trim()) {
+        onNotify('Paste or generate a SHA256SUMS or ZManager JSON manifest to verify.', 'info');
+        return;
+      }
+      setBusy(true);
+      try {
+        const res = await api.toolsVerifyIntegrityManifest(
+          manifestText,
+          manifestBaseDir,
+          manifestAlgorithm
+        );
+        setManifestReport(res.report);
+        onNotify(
+          `Manifest checked: ${res.report.verifiedCount} verified, ${res.report.changedCount} changed, ${res.report.missingCount} missing, ${res.report.malformedCount} malformed.`,
+          res.report.changedCount > 0 || res.report.missingCount > 0 || res.report.malformedCount > 0 ? 'info' : 'success'
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Manifest verification failed', 'error');
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const expectedValidation = expectedHash.trim() ? validateExpectedHash(expectedHash) : null;
+
     return (
       <div className="space-y-4">
         <WorkspaceFilePicker
@@ -364,22 +526,35 @@ export function FileToolsWorkspace({
             void runHashes(paths);
           }}
         />
-        <input
-          value={expectedHash}
-          onChange={(e) => setExpectedHash(e.target.value)}
-          placeholder="Optional: paste expected MD5 / SHA-1 / SHA-256 / SHA-512 hash to verify"
-          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
-        />
+        <div className="space-y-1.5">
+          <input
+            value={expectedHash}
+            onChange={(e) => setExpectedHash(e.target.value)}
+            placeholder="Optional: paste expected MD5 (32 hex) / SHA-1 (40) / SHA-256 (64) / SHA-512 (128)"
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono"
+          />
+          {expectedValidation && !expectedValidation.valid && (
+            <div className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              {expectedValidation.error}
+            </div>
+          )}
+        </div>
         {busy && (
           <div className="flex items-center gap-2 text-xs text-slate-500 py-4">
             <Loader2 className="w-4 h-4 animate-spin" /> Streaming cryptographic hashes...
           </div>
         )}
         {checksumResults.map((r) => {
-          const cleanExpected = expectedHash.trim().toLowerCase();
-          const matchedAlg = cleanExpected
-            ? (Object.entries(r.hashes).find(([, v]) => v?.toLowerCase() === cleanExpected)?.[0] ?? null)
-            : null;
+          const cmp = (() => {
+            if (!expectedHash.trim()) return null;
+            if (!expectedValidation?.valid || !expectedValidation.inferredAlgorithm) {
+              return { status: 'invalid_format' as const, matchedAlgorithm: null };
+            }
+            const alg = expectedValidation.inferredAlgorithm;
+            const res = compareExpectedHash(r.hashes[alg] || '', expectedHash, alg);
+            return { status: res.status, matchedAlgorithm: res.status === 'match' ? alg : null };
+          })();
           return (
             <div
               key={r.path}
@@ -392,62 +567,191 @@ export function FileToolsWorkspace({
                     {r.path} · {formatBytes(r.size)}
                   </div>
                 </div>
-                {cleanExpected && (
+                {cmp && (
                   <span
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold ${
-                      matchedAlg
+                      cmp.status === 'match'
                         ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                        : cmp.status === 'invalid_format'
+                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
                         : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
                     }`}
                   >
-                    {matchedAlg ? (
+                    {cmp.status === 'match' ? (
                       <>
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Matches {matchedAlg.toUpperCase()}
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Matches {cmp.matchedAlgorithm?.toUpperCase()}
+                      </>
+                    ) : cmp.status === 'invalid_format' ? (
+                      <>
+                        <AlertTriangle className="w-3.5 h-3.5" /> Invalid Format
                       </>
                     ) : (
                       <>
-                        <AlertTriangle className="w-3.5 h-3.5" /> No Match
+                        <AlertTriangle className="w-3.5 h-3.5" /> Mismatch
                       </>
                     )}
                   </span>
                 )}
               </div>
-              <div className="space-y-1.5">
-                {(['md5', 'sha1', 'sha256', 'sha512'] as const).map((alg) => (
-                  <div key={alg} className="flex items-center gap-2 text-[11px] font-mono">
-                    <span className="w-16 uppercase font-bold text-slate-500 shrink-0">{alg}</span>
-                    {(alg === 'md5' || alg === 'sha1') && (
-                      <span
-                        title="Cryptographically broken for collision resistance; use SHA-256 or SHA-512 for security verification."
-                        className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-sans text-[9px] font-bold shrink-0"
-                      >
-                        Legacy
+              {r.error ? (
+                <div className="text-xs text-rose-600 dark:text-rose-400">{r.error}</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {(['md5', 'sha1', 'sha256', 'sha512'] as const).map((alg) => (
+                    <div key={alg} className="flex items-center gap-2 text-[11px] font-mono">
+                      <span className="w-16 uppercase font-bold text-slate-500 shrink-0">{alg}</span>
+                      {(alg === 'md5' || alg === 'sha1') && (
+                        <span
+                          title="Cryptographically broken for collision resistance; use SHA-256 or SHA-512 for security verification."
+                          className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-sans text-[9px] font-bold shrink-0"
+                        >
+                          Legacy
+                        </span>
+                      )}
+                      <span className="truncate flex-1 text-slate-800 dark:text-slate-200 select-all">
+                        {r.hashes[alg]}
                       </span>
-                    )}
-                    <span className="truncate flex-1 text-slate-800 dark:text-slate-200 select-all">
-                      {r.hashes[alg]}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard
-                          .writeText(r.hashes[alg] || '')
-                          .then(() => onNotify(`Copied ${alg.toUpperCase()}`, 'success'))
-                          .catch(() => onNotify('Unable to copy hash to clipboard.', 'error'));
-                      }}
-                      className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-                <p className="text-[10px] text-slate-500 font-sans pt-1">
-                  Note: MD5 and SHA-1 are provided for legacy compatibility only and are unsuitable for modern cryptographic security verification. Prefer SHA-256 or SHA-512.
-                </p>
-              </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard
+                            .writeText(r.hashes[alg] || '')
+                            .then(() => onNotify(`Copied ${alg.toUpperCase()}`, 'success'))
+                            .catch(() => onNotify('Unable to copy hash to clipboard.', 'error'));
+                        }}
+                        className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-slate-500 font-sans pt-1">
+                    Note: MD5 and SHA-1 are provided for legacy compatibility only and are unsuitable for modern cryptographic security verification. Prefer SHA-256 or SHA-512.
+                  </p>
+                </div>
+              )}
             </div>
           );
         })}
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-slate-900 dark:text-white">
+                Integrity Manifest Generator & Verifier
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Create or verify <code className="font-mono">SHA256SUMS</code> or structured JSON manifests with path-traversal protection.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={manifestFormat}
+                onChange={(e) => setManifestFormat(e.target.value as 'sha256sums' | 'zmanager_json')}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+              >
+                <option value="sha256sums">SHA256SUMS Text</option>
+                <option value="zmanager_json">ZManager JSON</option>
+              </select>
+              <select
+                value={manifestAlgorithm}
+                onChange={(e) => setManifestAlgorithm(e.target.value as 'sha256' | 'sha512' | 'sha1' | 'md5')}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+              >
+                <option value="sha256">SHA-256 (Recommended)</option>
+                <option value="sha512">SHA-512</option>
+                <option value="sha1">SHA-1 (Legacy)</option>
+                <option value="md5">MD5 (Legacy)</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy || checksumPaths.length === 0}
+                onClick={() => void handleGenerateManifest()}
+                className="px-3 py-1.5 rounded-xl bg-blue-600 text-white font-semibold disabled:opacity-40"
+              >
+                Generate Manifest
+              </button>
+            </div>
+          </div>
+          <textarea
+            value={manifestText}
+            onChange={(e) => setManifestText(e.target.value)}
+            rows={5}
+            placeholder="Paste SHA256SUMS lines (e.g. '<64-hex>  docs/report.pdf') or ZManager JSON manifest here..."
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 font-mono text-[11px]"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <input
+              value={manifestBaseDir}
+              onChange={(e) => setManifestBaseDir(e.target.value)}
+              placeholder="Optional base folder (leave blank for Internal Storage root)"
+              className="flex-1 min-w-[200px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5 font-mono text-[11px]"
+            />
+            <div className="flex gap-2">
+              {manifestText.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard
+                      .writeText(manifestText)
+                      .then(() => onNotify('Copied manifest to clipboard', 'success'))
+                      .catch(() => onNotify('Clipboard copy failed', 'error'));
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-semibold"
+                >
+                  Copy
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy || !manifestText.trim()}
+                onClick={() => void handleVerifyManifest()}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white font-semibold disabled:opacity-40"
+              >
+                Verify Manifest Against Files
+              </button>
+            </div>
+          </div>
+          {manifestReport && (
+            <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap gap-2 text-[11px] font-semibold">
+                <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                  Verified: {manifestReport.verifiedCount}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300">
+                  Changed: {manifestReport.changedCount}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                  Missing: {manifestReport.missingCount}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Unreadable: {manifestReport.unreadableCount} · Malformed: {manifestReport.malformedCount}
+                </span>
+              </div>
+              <div className="divide-y divide-slate-200/70 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 max-h-56 overflow-y-auto">
+                {manifestReport.items.map((entry, idx) => (
+                  <div key={`${entry.path}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="font-mono font-semibold truncate">{entry.path || `(entry #${idx + 1})`}</div>
+                      {entry.reason && <div className="text-rose-600 dark:text-rose-400">{entry.reason}</div>}
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
+                        entry.status === 'verified'
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                          : entry.status === 'changed' || entry.status === 'malformed'
+                          ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                          : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                      }`}
+                    >
+                      {entry.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -593,6 +897,23 @@ export function FileToolsWorkspace({
         setBusy(false);
       }
     };
+    const runHexSearch = async () => {
+      if (!inspectPath || !hexSearchQuery.trim()) return;
+      setBusy(true);
+      try {
+        const res = await api.toolsHexSearch(inspectPath, hexSearchQuery.trim(), hexSearchMode, 40);
+        setHexSearchRes(res);
+        if (res.matches.length > 0) {
+          void runInspect(inspectPath, res.matches[0].offset);
+        } else {
+          onNotify('No matching byte sequence found within bounded scan window.', 'info');
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Hex search failed', 'error');
+      } finally {
+        setBusy(false);
+      }
+    };
     return (
       <div className="space-y-4">
         <WorkspaceFilePicker
@@ -602,12 +923,30 @@ export function FileToolsWorkspace({
           onSelect={(p) => {
             if (p[0]) {
               setInspectPath(p[0]);
+              setHexSearchRes(null);
               void runInspect(p[0], 0);
             }
           }}
         />
         {magicReport && (
           <div className="space-y-3">
+            {(magicReport.signature.polyglotSuspicion || magicReport.signature.isExecutableOrScript) && (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/60 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <div>
+                  {magicReport.signature.polyglotSuspicion && (
+                    <div className="font-semibold">
+                      Polyglot / Embedded Header Indicator: {magicReport.signature.polyglotSuspicion}
+                    </div>
+                  )}
+                  {magicReport.signature.isExecutableOrScript && (
+                    <div>
+                      Detected executable binary or script header ({magicReport.signature.detectedFormat}). Inspected strictly read-only without execution.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3 bg-white dark:bg-slate-950">
                 <div className="text-[10px] uppercase text-slate-500">Detected Binary Signature</div>
@@ -636,6 +975,53 @@ export function FileToolsWorkspace({
                 </div>
               </div>
             </div>
+            <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
+              <select
+                value={hexSearchMode}
+                onChange={(e) => setHexSearchMode(e.target.value as 'hex' | 'ascii')}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+              >
+                <option value="hex">Hex Bytes</option>
+                <option value="ascii">ASCII Text</option>
+              </select>
+              <input
+                value={hexSearchQuery}
+                onChange={(e) => setHexSearchQuery(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && void runHexSearch()}
+                placeholder={hexSearchMode === 'hex' ? 'e.g. 50 4B 03 04' : 'e.g. JFIF or PK'}
+                className="flex-1 min-w-[160px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 font-mono text-xs"
+              />
+              <button
+                type="button"
+                disabled={busy || !hexSearchQuery.trim()}
+                onClick={() => void runHexSearch()}
+                className="px-3 py-1 rounded-lg bg-blue-600 text-white font-semibold disabled:opacity-40"
+              >
+                Find Bytes
+              </button>
+            </div>
+            {hexSearchRes && (
+              <div className="space-y-1.5 text-[11px]">
+                <div className="text-slate-500">
+                  Found {hexSearchRes.matches.length} match(es) across {formatBytes(hexSearchRes.bytesScanned)}
+                  {hexSearchRes.truncated ? ' (capped)' : ''}. Click an offset to jump:
+                </div>
+                {hexSearchRes.matches.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {hexSearchRes.matches.slice(0, 16).map((m, idx) => (
+                      <button
+                        key={`${m.offset}-${idx}`}
+                        type="button"
+                        onClick={() => void runInspect(inspectPath, m.offset)}
+                        className="px-2 py-0.5 rounded-lg bg-sky-100 dark:bg-sky-500/20 text-sky-800 dark:text-sky-300 font-mono font-semibold hover:underline"
+                      >
+                        0x{m.offset.toString(16).toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex items-center justify-between text-xs">
               <span>
                 Showing bytes {magicReport.offset}–{magicReport.offset + magicReport.bytesRead} of{' '}

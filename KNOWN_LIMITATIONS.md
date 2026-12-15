@@ -1,6 +1,23 @@
 # Known Limitations — ZManager
 
-## Current Release & Environment Limitations — 2026-12-14 (`v2.5.0` / `versionCode 21`, Part 1)
+## Current Limitations — 2026-12-15 (`v2.6.0` / `versionCode 22`, Part 5: Advanced Tools & Utilities)
+
+1. **Physical Android Device & Emulator Verification Not Executed in Container (`NOT IMPLEMENTED`)**:
+   - While JDK 21 and Android SDK (`/opt/android/sdk`) **are** available in this container — allowing `npx cap sync android`, `./gradlew testDebugUnitTest` (**30/30 passed**), and `./gradlew assembleDebug` (`app-debug.apk` built) — there is **no Android emulator or physical device** attached.
+   - All native runtime flows (`DeviceDiagnosticsManager`, `ApkInspector.launchSystemApkInstaller`, `InstalledAppsManager`, `OriginValidator`, `SecureCredentialStore`, `BiometricVaultManager`, `SafStorageManager` SD/USB OTG, `LanShareServer` Wi-Fi binding, Android 13+/14+ media permissions, and process-death recovery) require verification on real Android devices (see repeatable checklist in `TEST_REPORT.md`).
+2. **Heuristic File Safety Check Is NOT Antivirus**:
+   - `file_safety_check` performs strictly local, non-executing structural checks (double extensions, magic-byte/extension mismatches, polyglot indicators, active SVG/HTML/PDF script markers, ZIP Zip-Slip/bomb/nested-archive audits). It cannot detect zero-day malware, obfuscated payloads, or binary exploits and never guarantees any file is safe.
+3. **Offline APK Signature Verification & DEX Inspection Scope**:
+   - Static JS/Node APK inspection parses v1 JAR PKCS#7 X.509 certificates, detects `v1`/`v2`/`v3`/`v4` artifacts, validates DEX header offsets/bounds (`isDecompiled: false`), and compares trusted publisher SHA-256 fingerprints, but explicitly reports `cryptographicallyVerified: false` offline (full v2/v3/v4 Merkle verification requires Android `apksigner` or Android `PackageManager.GET_SIGNING_CERTIFICATES`). Full Dalvik-to-Java/Smali decompilation is not bundled.
+4. **Perceptual Similar-Media Detection (64-bit dHash) Requires Manual Review**:
+   - Similar-image clustering operates on bounded 9×8 grayscale luminance dHashes (capped at 120 images, ≤25 MB each per scan) and is strictly manual review — it never auto-selects or auto-deletes files, and visually different images with matching low-frequency gradients can occasionally cluster at higher Hamming thresholds.
+5. **Production Signing Secrets, Branch Protection & `.git` Metadata (`BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED`)**:
+   - Production signing credentials (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`) and GitHub `main`/`v*` branch & tag protection rules are outside this container; `.github/workflows/android-apk-release.yml` continues to fail closed until configured.
+   - Because `.git` is not initialized in `/app/applet`, Git commits and release tags must be created from a cloned Git repository.
+
+---
+
+## Historical Release & Environment Limitations — 2026-12-14 (`v2.5.0` / `versionCode 21`, Part 1)
 
 1. **Production Signing Secrets & Protected GitHub Environment (`BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED`)**:
    - Production signing credentials (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`) are not present in this workspace and cannot be inspected or modified from here.
@@ -8,9 +25,7 @@
    - A local untracked `debug.keystore` file exists in the workspace root (ignored by `.gitignore` `*.keystore`); it is not a production keystore and must never be committed or used for release signing.
 2. **GitHub Branch Protection (`main`) & Tag Protection (`v*`) (`MANUAL ACTION REQUIRED`)**:
    - GitHub API / `gh` CLI and `.git` metadata are not accessible from this container. Branch protection on `main` and tag rulesets on `v*` cannot be verified or changed automatically and must be configured manually in GitHub UI (see `README.md`).
-3. **Android SDK / JDK / Gradle & Device QA Not Available in Workspace Container (`BLOCKED BY EXTERNAL CONFIGURATION`)**:
-   - This Linux container provides Node.js v22 only (`java`, `javac`, `ANDROID_HOME`, emulator, and physical Android device are absent). Gradle unit tests (`./gradlew testDebugUnitTest`), `assembleDebug`, `assembleRelease` fail-closed verification, `apksigner`, `aapt2`, and physical device QA must be verified in GitHub Actions or local Android Studio.
-4. **GitHub Actions Commit-SHA Pinning Policy**:
+3. **GitHub Actions Commit-SHA Pinning Policy**:
    - Workflows currently reference verified major action versions (`actions/checkout@v4`, `actions/setup-node@v4`, `actions/setup-java@v4`, `android-actions/setup-android@v3`, `gradle/actions/setup-gradle@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `softprops/action-gh-release@v2`). Immutable full commit-SHA pinning with version comments is recommended once verified against upstream action releases in an internet-connected git workflow.
 
 ---

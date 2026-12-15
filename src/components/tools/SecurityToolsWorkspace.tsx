@@ -14,11 +14,13 @@ import {
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { formatBytes, formatDateTime } from '../../lib/format';
+import type { FileSafetyReport } from '../../types/fileManager';
 import { WorkspaceFilePicker } from './ToolIconResolver';
 
 const SEC_TABS = [
   { id: 'crypto', label: 'AES-256-GCM Encrypt' },
   { id: 'vault', label: 'Secure Vault' },
+  { id: 'safety_check', label: 'File Safety Check' },
   { id: 'sensitive', label: 'Sensitive Files' },
   { id: 'hidden', label: 'Hidden Files' },
   { id: 'certificate', label: 'Certificate Inspector' },
@@ -174,6 +176,10 @@ export function SecurityToolsWorkspace({
   const [certReport, setCertReport] = useState<
     Awaited<ReturnType<typeof api.toolsInspectCertificate>>['certificate'] | null
   >(null);
+
+  // File Safety Check (Heuristic Inspection — NOT Antivirus)
+  const [safetyPath, setSafetyPath] = useState('');
+  const [safetyReport, setSafetyReport] = useState<FileSafetyReport | null>(null);
 
   const loadVault = async () => {
     try {
@@ -602,6 +608,110 @@ export function SecurityToolsWorkspace({
               ))
             )}
           </div>
+        </div>
+      )}
+
+      {tab === 'safety_check' && (
+        <div className="space-y-4 text-xs">
+          <div className="rounded-2xl border border-amber-300 dark:border-amber-700/70 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-amber-950 dark:text-amber-200 space-y-1">
+            <div className="font-bold flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              Heuristic File Safety Check — Not an Antivirus Scanner
+            </div>
+            <p className="leading-relaxed">
+              Performs read-only structural checks (extension vs. magic-byte mismatch, double
+              extensions, polyglot markers, archive path traversal/zip-bomb ratios, embedded active
+              PDF/HTML/SVG scripts, and image header/EXIF checks). Inspected files are never
+              executed. Does not replace dedicated antivirus software.
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3">
+            <WorkspaceFilePicker
+              mode="file"
+              value={safetyPath}
+              label="Select Any File for Read-Only Safety Check"
+              onSelect={(p) => setSafetyPath(p[0] || '')}
+            />
+            <button
+              type="button"
+              disabled={!safetyPath || busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await api.toolsFileSafetyCheck(safetyPath);
+                  setSafetyReport(res.report);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Safety check failed', 'error');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-teal-600 text-white font-semibold disabled:opacity-40"
+            >
+              {busy ? 'Inspecting...' : 'Run Heuristic Safety Check'}
+            </button>
+          </div>
+
+          {safetyReport && (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-sm text-slate-900 dark:text-white">
+                    {safetyReport.fileName}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    /{safetyReport.relativePath} · {formatBytes(safetyReport.fileSize)} · Detected:{' '}
+                    {safetyReport.detectedFormat}
+                  </div>
+                </div>
+                <span
+                  className={`px-3 py-1 rounded-full font-bold uppercase text-[11px] ${
+                    safetyReport.riskSummary === 'elevated_risk'
+                      ? 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
+                      : safetyReport.riskSummary === 'caution'
+                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                      : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                  }`}
+                >
+                  Heuristic Risk: {safetyReport.riskSummary.replace(/_/g, ' ')}
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                {safetyReport.disclaimer}
+              </div>
+
+              {safetyReport.indicators.length === 0 ? (
+                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 text-emerald-800 dark:text-emerald-300 font-medium">
+                  No heuristic structural warnings detected. (Remember: this is not a malware
+                  clearance.)
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
+                  {safetyReport.indicators.map((f, idx) => (
+                    <div key={`${f.code}-${idx}`} className="p-3 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            f.severity === 'high'
+                              ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                              : f.severity === 'medium'
+                              ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                              : 'bg-sky-100 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                        <span className="font-bold text-slate-900 dark:text-white">{f.title}</span>
+                      </div>
+                      <div className="text-slate-600 dark:text-slate-300">{f.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

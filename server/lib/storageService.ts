@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import mime from 'mime-types';
 import type {
   DuplicateGroup,
+  DuplicateScanErrorItem,
   FileCompareResult,
+  OperationItemOutcome,
   RecycleBinEntry,
   SmartSaveMode,
   SmartSaveResult,
@@ -14,8 +16,10 @@ import type {
   StorageItem,
   StorageLocation,
   StorageProviderId,
+  StorageVolumeSummary,
 } from '../../src/types/fileManager';
-import { computeLineDiff } from '../../src/lib/diffEngine';
+import { computeLineDiff, inspectTextBytes } from '../../src/lib/diffEngine';
+import { parseImageExifAndHeader } from '../../src/lib/exifAndMediaEngine';
 import {
   deleteRecycleBinRecord,
   getDb,
@@ -33,6 +37,16 @@ import {
 import { assertRealPathWithinRoot, resolveSafeSubpath, validateSingleName } from './security';
 
 const MAX_WALK_DEPTH = 32;
+let storageCacheEpoch = 1;
+
+export function getStorageCacheEpoch(): number {
+  return storageCacheEpoch;
+}
+
+export function bumpStorageCacheEpoch(): number {
+  storageCacheEpoch += 1;
+  return storageCacheEpoch;
+}
 
 export const STORAGE_BASE = path.resolve(
   process.cwd(),
@@ -293,6 +307,7 @@ export async function createFolderOnDisk(
     throw new Error(`An item named "${safeName}" already exists in this folder.`);
   }
   await fsp.mkdir(targetFull, { recursive: false });
+  bumpStorageCacheEpoch();
   return targetRel;
 }
 
@@ -313,6 +328,7 @@ export async function createFileOnDisk(
     throw new Error(`A file named "${safeName}" already exists in this folder.`);
   }
   await fsp.writeFile(targetFull, content, 'utf8');
+  bumpStorageCacheEpoch();
   return targetRel;
 }
 
@@ -362,6 +378,7 @@ export async function renameItemOnDisk(
     completedAt: Date.now(),
   });
 
+  bumpStorageCacheEpoch();
   return nextRel;
 }
 
@@ -501,8 +518,22 @@ export async function copyOrMoveItems(params: {
         try {
           await fsp.rename(srcFull, targetFull);
         } catch {
-          // Cross-device fallback
+          // Cross-device move fallback: verify destination integrity before removing source
+          const srcStat = await fsp.lstat(srcFull);
+          const expectedHash = srcStat.isFile() ? await hashFileSha256(srcFull) : null;
           await fsp.cp(srcFull, targetFull, { recursive: true, force: true });
+          const dstStat = await fsp.lstat(targetFull);
+          if (srcStat.isFile()) {
+            if (!dstStat.isFile() || dstStat.size !== srcStat.size) {
+              await fsp.rm(targetFull, { recursive: true, force: true }).catch(() => {});
+              throw new Error('Cross-device move failed size verification; source preserved.');
+            }
+            const dstHash = await hashFileSha256(targetFull);
+            if (dstHash !== expectedHash) {
+              await fsp.rm(targetFull, { recursive: true, force: true }).catch(() => {});
+              throw new Error('Cross-device move failed SHA-256 verification; source preserved.');
+            }
+          }
           await fsp.rm(srcFull, { recursive: true, force: true });
         }
         if (backupExisting && fs.existsSync(backupExisting)) {
@@ -536,6 +567,10 @@ export async function copyOrMoveItems(params: {
     createdAt: startedAt,
     completedAt: Date.now(),
   });
+
+  if (processed.length > 0) {
+    bumpStorageCacheEpoch();
+  }
 
   return { processed, skipped };
 }
@@ -625,6 +660,10 @@ export async function moveToRecycleBin(
     createdAt: Date.now(),
     completedAt: Date.now(),
   });
+
+  if (deletedCount > 0 || recycledCount > 0) {
+    bumpStorageCacheEpoch();
+  }
 
   return { deletedCount, recycledCount, entries: createdEntries };
 }
@@ -1014,30 +1053,90 @@ export async function permanentlyDeleteRecycleEntries(entryIds: string[]): Promi
   return removed;
 }
 
-export async function hashFileSha256(fullPath: string): Promise<string> {
+export async function hashFileSha256WithSize(
+  fullPath: string,
+  signal?: AbortSignal
+): Promise<{ sha256: string; bytesRead: number }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Operation cancelled.'));
+      return;
+    }
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(fullPath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolve(hash.digest('hex')));
-    stream.on('error', reject);
+    let bytesRead = 0;
+    const stream = fs.createReadStream(fullPath, { highWaterMark: 64 * 1024 });
+    const onAbort = () => {
+      stream.destroy(new Error('Operation cancelled.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stream.on('data', (chunk) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      bytesRead += buf.length;
+      hash.update(buf);
+    });
+    stream.on('end', () => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve({ sha256: hash.digest('hex'), bytesRead });
+    });
+    stream.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
   });
 }
 
+export async function hashFileSha256(fullPath: string, signal?: AbortSignal): Promise<string> {
+  const { sha256 } = await hashFileSha256WithSize(fullPath, signal);
+  return sha256;
+}
+
+async function computePartialFingerprint(fullPath: string, fileSize: number): Promise<string> {
+  const SAMPLE_SIZE = 4096;
+  const fh = await fsp.open(fullPath, 'r');
+  try {
+    const hash = crypto.createHash('sha256');
+    const headBuf = Buffer.alloc(Math.min(SAMPLE_SIZE, fileSize));
+    const headRead = await fh.read(headBuf, 0, headBuf.length, 0);
+    hash.update(headBuf.subarray(0, headRead.bytesRead));
+    if (fileSize > SAMPLE_SIZE) {
+      const tailOffset = Math.max(SAMPLE_SIZE, fileSize - SAMPLE_SIZE);
+      const tailLen = fileSize - tailOffset;
+      const tailBuf = Buffer.alloc(tailLen);
+      const tailRead = await fh.read(tailBuf, 0, tailLen, tailOffset);
+      hash.update(tailBuf.subarray(0, tailRead.bytesRead));
+    }
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
+  }
+}
+
 /**
- * Real SHA-256 Duplicate Finder (Spec §15).
- * Step 1: Collect files (respecting excluded folders & extensions).
- * Step 2: Filter candidates by identical file size.
- * Step 3: Stream candidates through SHA-256 and group byte-identical files.
+ * Part 5 Real Staged SHA-256 Duplicate Finder:
+ * 1. Walk accessible files, recording read/permission errors as 'unknown' (never silently dropped).
+ * 2. Handle zero-byte files explicitly (separate zero-byte group with 0 reclaimable bytes).
+ * 3. Group non-empty candidates by identical byte size.
+ * 4. For large candidate groups (>= 64 KB), apply a fast head+tail partial fingerprint pre-filter.
+ * 5. Stream surviving candidates through bounded chunked SHA-256 with cooperative cancellation.
  */
 export async function scanForDuplicates(params: {
   scopeRelPath?: string;
   excludeExtensions?: string[];
   excludeFolders?: string[];
+  includeZeroByte?: boolean;
+  signal?: AbortSignal;
 }): Promise<{
+  scannedAt: number;
   scannedFiles: number;
+  hashedFiles: number;
+  zeroByteFilesCount: number;
   groups: DuplicateGroup[];
+  zeroByteGroup: DuplicateGroup | null;
   totalWastedBytes: number;
+  totalReclaimableBytes: number;
+  unknownErrors: DuplicateScanErrorItem[];
+  cancelled: boolean;
+  cacheEpoch: number;
 }> {
   await ensureStorageInitialized();
   const db = getDb();
@@ -1052,28 +1151,74 @@ export async function scanForDuplicates(params: {
   const startRel = normalizeRelPath(params.scopeRelPath || '');
   const startFull = resolveSafeSubpath(INTERNAL_ROOT, startRel);
 
-  const bySize = new Map<number, Array<{ full: string; rel: string; name: string; mtime: number }>>();
+  const bySize = new Map<
+    number,
+    Array<{ full: string; rel: string; name: string; mtime: number; size: number }>
+  >();
+  const zeroByteFiles: Array<{ path: string; name: string; modifiedAt: number; parentPath: string; size: number }> = [];
+  const unknownErrors: DuplicateScanErrorItem[] = [];
   let scannedFiles = 0;
+  let hashedFiles = 0;
+  let cancelled = false;
 
   async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<void> {
+    if (params.signal?.aborted) {
+      cancelled = true;
+      return;
+    }
     if (depth > MAX_WALK_DEPTH) return;
     if (relPrefix && excludeFolders.has(relPrefix)) return;
-    const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dirFull, { withFileTypes: true });
+    } catch (err) {
+      unknownErrors.push({
+        path: relPrefix || '/',
+        reason: err instanceof Error ? err.message : 'Directory unreadable or permission denied.',
+        classification: 'unknown',
+      });
+      return;
+    }
     for (const entry of entries) {
+      if (params.signal?.aborted) {
+        cancelled = true;
+        return;
+      }
       if (entry.isSymbolicLink()) continue;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const full = path.join(dirFull, entry.name);
-      const st = await fsp.lstat(full).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
+      let st: fs.Stats;
+      try {
+        st = await fsp.lstat(full);
+      } catch (err) {
+        unknownErrors.push({
+          path: rel,
+          reason: err instanceof Error ? err.message : 'Unable to stat entry.',
+          classification: 'unknown',
+        });
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         await walk(full, rel, depth + 1);
       } else if (st.isFile()) {
         const ext = path.extname(entry.name).replace(/^\./, '').toLowerCase();
         if (excludeExts.has(ext)) continue;
-        if (st.size === 0) continue;
         scannedFiles++;
+        if (st.size === 0) {
+          zeroByteFiles.push({
+            path: rel,
+            name: entry.name,
+            modifiedAt: Math.round(st.mtimeMs),
+            parentPath: normalizeRelPath(
+              path.posix.dirname(rel) === '.' ? '' : path.posix.dirname(rel)
+            ),
+            size: 0,
+          });
+          continue;
+        }
         const bucket = bySize.get(st.size) ?? [];
-        bucket.push({ full, rel, name: entry.name, mtime: Math.round(st.mtimeMs) });
+        bucket.push({ full, rel, name: entry.name, mtime: Math.round(st.mtimeMs), size: st.size });
         bySize.set(st.size, bucket);
       }
     }
@@ -1082,23 +1227,85 @@ export async function scanForDuplicates(params: {
   await walk(startFull, startRel, 0);
 
   const byHash = new Map<string, DuplicateGroup>();
+  const PARTIAL_FILTER_MIN_BYTES = 64 * 1024;
+
   for (const [size, candidates] of bySize.entries()) {
+    if (params.signal?.aborted) {
+      cancelled = true;
+      break;
+    }
     if (candidates.length < 2) continue;
-    for (const cand of candidates) {
-      const sha256 = await hashFileSha256(cand.full);
-      let group = byHash.get(sha256);
-      if (!group) {
-        group = { sha256, size, wastedBytes: 0, files: [] };
-        byHash.set(sha256, group);
+
+    // Stage 2: Partial fingerprint pre-filter for large files
+    let toFullHash = candidates;
+    if (size >= PARTIAL_FILTER_MIN_BYTES) {
+      const partialBuckets = new Map<string, typeof candidates>();
+      for (const cand of candidates) {
+        if (params.signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        try {
+          const partial = await computePartialFingerprint(cand.full, size);
+          const list = partialBuckets.get(partial) ?? [];
+          list.push(cand);
+          partialBuckets.set(partial, list);
+        } catch (err) {
+          unknownErrors.push({
+            path: cand.rel,
+            reason: err instanceof Error ? err.message : 'Unable to read file header/tail.',
+            classification: 'unknown',
+          });
+        }
       }
-      group.files.push({
-        path: cand.rel,
-        name: cand.name,
-        modifiedAt: cand.mtime,
-        parentPath: normalizeRelPath(
-          path.posix.dirname(cand.rel) === '.' ? '' : path.posix.dirname(cand.rel)
-        ),
-      });
+      toFullHash = [];
+      for (const list of partialBuckets.values()) {
+        if (list.length >= 2) toFullHash.push(...list);
+      }
+    }
+
+    // Stage 3: Full streaming SHA-256 verification
+    for (const cand of toFullHash) {
+      if (params.signal?.aborted) {
+        cancelled = true;
+        break;
+      }
+      try {
+        const { sha256, bytesRead } = await hashFileSha256WithSize(cand.full, params.signal);
+        if (bytesRead !== size) {
+          unknownErrors.push({
+            path: cand.rel,
+            reason: `File size changed during scan (expected ${size} bytes, read ${bytesRead} bytes).`,
+            classification: 'unknown',
+          });
+          continue;
+        }
+        hashedFiles++;
+        let group = byHash.get(sha256);
+        if (!group) {
+          group = { sha256, size, wastedBytes: 0, files: [] };
+          byHash.set(sha256, group);
+        }
+        group.files.push({
+          path: cand.rel,
+          name: cand.name,
+          modifiedAt: cand.mtime,
+          parentPath: normalizeRelPath(
+            path.posix.dirname(cand.rel) === '.' ? '' : path.posix.dirname(cand.rel)
+          ),
+          size,
+        });
+      } catch (err) {
+        if (params.signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        unknownErrors.push({
+          path: cand.rel,
+          reason: err instanceof Error ? err.message : 'Read error while computing SHA-256.',
+          classification: 'unknown',
+        });
+      }
     }
   }
 
@@ -1113,7 +1320,134 @@ export async function scanForDuplicates(params: {
   }
   groups.sort((a, b) => b.wastedBytes - a.wastedBytes);
 
-  return { scannedFiles, groups, totalWastedBytes };
+  const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  const zeroByteGroup: DuplicateGroup | null =
+    zeroByteFiles.length >= 2
+      ? {
+          sha256: EMPTY_SHA256,
+          size: 0,
+          wastedBytes: 0,
+          isZeroByte: true,
+          files: zeroByteFiles,
+        }
+      : null;
+
+  if (params.includeZeroByte && zeroByteGroup) {
+    groups.push(zeroByteGroup);
+  }
+
+  return {
+    scannedAt: Date.now(),
+    scannedFiles,
+    hashedFiles,
+    zeroByteFilesCount: zeroByteFiles.length,
+    groups,
+    zeroByteGroup,
+    totalWastedBytes,
+    totalReclaimableBytes: totalWastedBytes,
+    unknownErrors,
+    cancelled,
+    cacheEpoch: getStorageCacheEpoch(),
+  };
+}
+
+/**
+ * Revalidates candidate duplicate files against their expected SHA-256 immediately before
+ * moving them to Trash (or deleting) so files mutated after the scan are never blindly removed.
+ */
+export async function revalidateAndCleanupDuplicates(params: {
+  targets: Array<{ path: string; expectedSha256: string; keepSurvivorPath?: string }>;
+  permanent?: boolean;
+}): Promise<{
+  outcomes: OperationItemOutcome[];
+  cleanedPaths: string[];
+  skippedPaths: string[];
+  reclaimedBytes: number;
+}> {
+  await ensureStorageInitialized();
+  const outcomes: OperationItemOutcome[] = [];
+  const verifiedToClean: Array<{ path: string; size: number }> = [];
+  const skippedPaths: string[] = [];
+
+  for (const target of params.targets) {
+    const cleanRel = normalizeRelPath(target.path);
+    if (!cleanRel) {
+      outcomes.push({ itemPath: target.path, status: 'failed', reason: 'Invalid empty path.' });
+      continue;
+    }
+    try {
+      const fullPath = resolveSafeSubpath(INTERNAL_ROOT, cleanRel);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
+      const st = await fsp.lstat(fullPath);
+      if (!st.isFile()) {
+        skippedPaths.push(cleanRel);
+        outcomes.push({ itemPath: cleanRel, status: 'skipped', reason: 'Target is no longer a regular file.' });
+        continue;
+      }
+      const { sha256 } = await hashFileSha256WithSize(fullPath);
+      if (sha256.toLowerCase() !== target.expectedSha256.trim().toLowerCase()) {
+        skippedPaths.push(cleanRel);
+        outcomes.push({
+          itemPath: cleanRel,
+          status: 'skipped',
+          reason: 'File changed after scan (SHA-256 mismatch); skipped to prevent unintended data loss.',
+        });
+        continue;
+      }
+      if (target.keepSurvivorPath) {
+        const survivorFull = resolveSafeSubpath(INTERNAL_ROOT, normalizeRelPath(target.keepSurvivorPath));
+        if (!fs.existsSync(survivorFull)) {
+          skippedPaths.push(cleanRel);
+          outcomes.push({
+            itemPath: cleanRel,
+            status: 'skipped',
+            reason: 'Designated surviving copy no longer exists; refused to delete last verified copy.',
+          });
+          continue;
+        }
+        const survivorHash = await hashFileSha256(survivorFull);
+        if (survivorHash.toLowerCase() !== target.expectedSha256.trim().toLowerCase()) {
+          skippedPaths.push(cleanRel);
+          outcomes.push({
+            itemPath: cleanRel,
+            status: 'skipped',
+            reason: 'Designated surviving copy was modified; refused to delete candidate duplicate.',
+          });
+          continue;
+        }
+      }
+      verifiedToClean.push({ path: cleanRel, size: st.size });
+    } catch (err) {
+      outcomes.push({
+        itemPath: cleanRel,
+        status: 'failed',
+        reason: err instanceof Error ? err.message : 'Unable to revalidate file.',
+      });
+    }
+  }
+
+  let reclaimedBytes = 0;
+  const cleanedPaths: string[] = [];
+  if (verifiedToClean.length > 0) {
+    await moveToRecycleBin(
+      'local_internal',
+      null,
+      verifiedToClean.map((v) => v.path),
+      Boolean(params.permanent),
+      'deleted'
+    );
+    for (const v of verifiedToClean) {
+      reclaimedBytes += v.size;
+      cleanedPaths.push(v.path);
+      outcomes.push({
+        itemPath: v.path,
+        status: 'succeeded',
+        bytesProcessed: v.size,
+      });
+    }
+  }
+
+  return { outcomes, cleanedPaths, skippedPaths, reclaimedBytes };
 }
 
 function isLikelyBinary(buffer: Buffer): boolean {
@@ -1127,8 +1461,36 @@ function isLikelyBinary(buffer: Buffer): boolean {
   return sampleLen > 0 && nonText / sampleLen > 0.15;
 }
 
+async function readImageDimensionsIfApplicable(
+  fullPath: string,
+  mimeType: string
+): Promise<{ width: number; height: number; format: string } | null> {
+  if (!mimeType.startsWith('image/')) return null;
+  try {
+    const fh = await fsp.open(fullPath, 'r');
+    try {
+      const head = Buffer.alloc(65536);
+      const { bytesRead } = await fh.read(head, 0, head.length, 0);
+      const parsed = parseImageExifAndHeader(new Uint8Array(head.buffer, head.byteOffset, bytesRead));
+      if (parsed.width && parsed.height) {
+        return { width: parsed.width, height: parsed.height, format: parsed.format };
+      }
+      return null;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Real File Comparison (Spec §16): metadata + SHA-256 hash + line-level diff for text files.
+ * Part 5 Real File Comparison:
+ * - Streaming SHA-256 + verified byte-count guard (never reports 'equal' on incomplete read)
+ * - UTF-8 BOM & line-ending (LF/CRLF/CR/Mixed) preservation & reporting
+ * - Binary vs. text classification & large-file inline diff safeguard
+ * - Image dimension/format comparison when comparing images
+ * - Explicit verdict: 'equal' | 'different' | 'unable_to_compare'
  */
 export async function compareTwoFiles(
   leftProviderId: StorageProviderId,
@@ -1145,22 +1507,31 @@ export async function compareTwoFiles(
   const leftFull = resolveSafeSubpath(leftRoot, cleanLeft);
   const rightFull = resolveSafeSubpath(rightRoot, cleanRight);
 
-  const [leftStat, rightStat, leftHash, rightHash] = await Promise.all([
-    fsp.stat(leftFull),
-    fsp.stat(rightFull),
-    hashFileSha256(leftFull),
-    hashFileSha256(rightFull),
-  ]);
-
+  const [leftStat, rightStat] = await Promise.all([fsp.stat(leftFull), fsp.stat(rightFull)]);
   if (leftStat.isDirectory() || rightStat.isDirectory()) {
     throw new Error('File comparison requires two files, not directories.');
   }
 
+  const [leftHashRes, rightHashRes] = await Promise.all([
+    hashFileSha256WithSize(leftFull),
+    hashFileSha256WithSize(rightFull),
+  ]);
+
+  const leftIncomplete = leftHashRes.bytesRead !== leftStat.size;
+  const rightIncomplete = rightHashRes.bytesRead !== rightStat.size;
+  const leftMime = (mime.lookup(leftFull) || 'application/octet-stream').toString();
+  const rightMime = (mime.lookup(rightFull) || 'application/octet-stream').toString();
+
+  const [leftImgDims, rightImgDims] = await Promise.all([
+    readImageDimensionsIfApplicable(leftFull, leftMime),
+    readImageDimensionsIfApplicable(rightFull, rightMime),
+  ]);
+
   const MAX_DIFF_BYTES = 2 * 1024 * 1024;
   const leftBuf =
-    leftStat.size <= MAX_DIFF_BYTES ? await fsp.readFile(leftFull) : Buffer.alloc(0);
+    !leftIncomplete && leftStat.size <= MAX_DIFF_BYTES ? await fsp.readFile(leftFull) : Buffer.alloc(0);
   const rightBuf =
-    rightStat.size <= MAX_DIFF_BYTES ? await fsp.readFile(rightFull) : Buffer.alloc(0);
+    !rightIncomplete && rightStat.size <= MAX_DIFF_BYTES ? await fsp.readFile(rightFull) : Buffer.alloc(0);
 
   const leftBinary = leftStat.size > MAX_DIFF_BYTES || isLikelyBinary(leftBuf);
   const rightBinary = rightStat.size > MAX_DIFF_BYTES || isLikelyBinary(rightBuf);
@@ -1170,22 +1541,54 @@ export async function compareTwoFiles(
   let removedCount = 0;
   let unchangedCount = 0;
   let note: string | undefined;
+  let leftTextMeta: ReturnType<typeof inspectTextBytes> | null = null;
+  let rightTextMeta: ReturnType<typeof inspectTextBytes> | null = null;
 
-  if (leftBinary || rightBinary) {
+  if (leftIncomplete || rightIncomplete) {
+    note =
+      'One or both files changed or returned an incomplete read during hashing; unable to verify equality reliably.';
+  } else if (leftBinary || rightBinary) {
     note =
       leftStat.size > MAX_DIFF_BYTES || rightStat.size > MAX_DIFF_BYTES
-        ? 'One or both files exceed the 2 MB inline text diff safeguard. Showing SHA-256 and metadata comparison.'
+        ? 'One or both files exceed the 2 MB inline text diff safeguard. Showing full streaming SHA-256 and metadata comparison.'
         : 'Binary file detected. Showing cryptographic SHA-256 digest and metadata comparison instead of text diff.';
   } else {
-    const diff = computeLineDiff(leftBuf.toString('utf8'), rightBuf.toString('utf8'));
+    leftTextMeta = inspectTextBytes(new Uint8Array(leftBuf.buffer, leftBuf.byteOffset, leftBuf.byteLength));
+    rightTextMeta = inspectTextBytes(new Uint8Array(rightBuf.buffer, rightBuf.byteOffset, rightBuf.byteLength));
+    const diff = computeLineDiff(leftTextMeta.decodedText, rightTextMeta.decodedText);
     diffLines = diff.lines;
     addedCount = diff.addedCount;
     removedCount = diff.removedCount;
     unchangedCount = diff.unchangedCount;
+    const notes: string[] = [];
     if (diff.truncated) {
-      note = 'Diff truncated at 1,500 lines to maintain responsive performance.';
+      notes.push('Diff truncated at 1,500 lines to maintain responsive performance.');
     }
+    if (leftTextMeta.hasUtf8Bom !== rightTextMeta.hasUtf8Bom) {
+      notes.push(
+        `UTF-8 BOM differs (Left: ${leftTextMeta.hasUtf8Bom ? 'BOM present' : 'no BOM'}, Right: ${rightTextMeta.hasUtf8Bom ? 'BOM present' : 'no BOM'}).`
+      );
+    }
+    if (leftTextMeta.lineEnding !== rightTextMeta.lineEnding) {
+      notes.push(
+        `Line endings differ (Left: ${leftTextMeta.lineEnding}, Right: ${rightTextMeta.lineEnding}).`
+      );
+    }
+    if (notes.length > 0) note = notes.join(' ');
   }
+
+  const identicalContent =
+    !leftIncomplete &&
+    !rightIncomplete &&
+    leftStat.size === rightStat.size &&
+    leftHashRes.sha256 === rightHashRes.sha256;
+
+  const verdict: FileCompareResult['verdict'] =
+    leftIncomplete || rightIncomplete
+      ? 'unable_to_compare'
+      : identicalContent
+      ? 'equal'
+      : 'different';
 
   return {
     left: {
@@ -1193,26 +1596,41 @@ export async function compareTwoFiles(
       path: cleanLeft,
       size: leftStat.size,
       modifiedAt: Math.round(leftStat.mtimeMs),
-      mimeType: (mime.lookup(leftFull) || 'application/octet-stream').toString(),
-      sha256: leftHash,
+      mimeType: leftMime,
+      sha256: leftHashRes.sha256,
       isBinary: leftBinary,
+      hasUtf8Bom: leftTextMeta?.hasUtf8Bom,
+      lineEnding: leftTextMeta?.lineEnding,
+      encoding: leftTextMeta?.encoding ?? (leftBinary ? 'Binary' : 'UTF-8'),
+      readIncomplete: leftIncomplete,
+      imageDimensions: leftImgDims,
     },
     right: {
       name: path.basename(rightFull),
       path: cleanRight,
       size: rightStat.size,
       modifiedAt: Math.round(rightStat.mtimeMs),
-      mimeType: (mime.lookup(rightFull) || 'application/octet-stream').toString(),
-      sha256: rightHash,
+      mimeType: rightMime,
+      sha256: rightHashRes.sha256,
       isBinary: rightBinary,
+      hasUtf8Bom: rightTextMeta?.hasUtf8Bom,
+      lineEnding: rightTextMeta?.lineEnding,
+      encoding: rightTextMeta?.encoding ?? (rightBinary ? 'Binary' : 'UTF-8'),
+      readIncomplete: rightIncomplete,
+      imageDimensions: rightImgDims,
     },
-    identicalContent: leftHash === rightHash,
+    verdict,
+    identicalContent,
     sameName: path.basename(leftFull) === path.basename(rightFull),
     sameSize: leftStat.size === rightStat.size,
     diffLines,
     addedCount,
     removedCount,
     unchangedCount,
+    lineEndingDifference:
+      leftTextMeta && rightTextMeta ? leftTextMeta.lineEnding !== rightTextMeta.lineEnding : false,
+    bomDifference:
+      leftTextMeta && rightTextMeta ? leftTextMeta.hasUtf8Bom !== rightTextMeta.hasUtf8Bom : false,
     note,
   };
 }
@@ -1242,7 +1660,9 @@ function classifyCategory(ext: string, mimeType: string): { key: string; label: 
   return { key: 'other', label: 'Others', color: '#64748b' };
 }
 
-export async function analyzeStorage(): Promise<StorageAnalysisReport> {
+export async function analyzeStorage(options?: {
+  signal?: AbortSignal;
+}): Promise<StorageAnalysisReport> {
   await ensureStorageInitialized();
   const categoriesMap = new Map<
     string,
@@ -1251,6 +1671,8 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
   const allFiles: StorageAnalysisReport['largestFiles'] = [];
   const folderSizes: StorageAnalysisReport['largestFolders'] = [];
   const emptyFolders: NonNullable<StorageAnalysisReport['emptyFolders']> = [];
+  const inaccessibleEntries: Array<{ path: string; reason: string }> = [];
+  const skippedLocations: Array<{ path: string; reason: string }> = [];
   const nowMs = Date.now();
   const DAY_MS = 24 * 60 * 60 * 1000;
   const ageBuckets: NonNullable<StorageAnalysisReport['ageBuckets']> = [
@@ -1262,26 +1684,83 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
   let totalFiles = 0;
   let totalFolders = 0;
   let managedUsedBytes = 0;
+  let cancelled = false;
 
-  async function walk(dirFull: string, relPrefix: string, depth = 0): Promise<{ bytes: number; count: number }> {
-    if (depth > MAX_WALK_DEPTH) return { bytes: 0, count: 0 };
-    const entries = await fsp.readdir(dirFull, { withFileTypes: true }).catch(() => []);
+  async function walk(
+    dirFull: string,
+    relPrefix: string,
+    depth = 0
+  ): Promise<{ bytes: number; count: number; isPartial: boolean }> {
+    if (options?.signal?.aborted) {
+      cancelled = true;
+      return { bytes: 0, count: 0, isPartial: true };
+    }
+    if (depth > MAX_WALK_DEPTH) {
+      skippedLocations.push({
+        path: relPrefix || '/',
+        reason: `Exceeded maximum traversal depth (${MAX_WALK_DEPTH}).`,
+      });
+      return { bytes: 0, count: 0, isPartial: true };
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dirFull, { withFileTypes: true });
+    } catch (err) {
+      inaccessibleEntries.push({
+        path: relPrefix || '/',
+        reason: err instanceof Error ? err.message : 'Directory inaccessible or permission denied.',
+      });
+      return { bytes: 0, count: 0, isPartial: true };
+    }
+
     let folderBytes = 0;
     let itemCount = 0;
+    let isPartial = false;
 
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
+      if (options?.signal?.aborted) {
+        cancelled = true;
+        isPartial = true;
+        break;
+      }
       const full = path.join(dirFull, entry.name);
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const st = await fsp.lstat(full).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        skippedLocations.push({ path: rel, reason: 'Symbolic link skipped to prevent loops/escapes.' });
+        isPartial = true;
+        continue;
+      }
+      let st: fs.Stats;
+      try {
+        st = await fsp.lstat(full);
+      } catch (err) {
+        inaccessibleEntries.push({
+          path: rel,
+          reason: err instanceof Error ? err.message : 'Unable to read entry metadata.',
+        });
+        isPartial = true;
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        skippedLocations.push({ path: rel, reason: 'Symbolic link skipped to prevent loops/escapes.' });
+        isPartial = true;
+        continue;
+      }
       if (st.isDirectory()) {
         totalFolders++;
         const sub = await walk(full, rel, depth + 1);
         folderBytes += sub.bytes;
         itemCount += sub.count + 1;
-        folderSizes.push({ path: rel, name: entry.name, size: sub.bytes, itemCount: sub.count });
-        if (sub.count === 0) {
+        if (sub.isPartial) isPartial = true;
+        folderSizes.push({
+          path: rel,
+          name: entry.name,
+          size: sub.bytes,
+          itemCount: sub.count,
+          isPartial: sub.isPartial,
+          modifiedAt: Math.round(st.mtimeMs),
+        });
+        if (sub.count === 0 && !sub.isPartial) {
           emptyFolders.push({
             path: rel,
             name: entry.name,
@@ -1320,7 +1799,7 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
         });
       }
     }
-    return { bytes: folderBytes, count: itemCount };
+    return { bytes: folderBytes, count: itemCount, isPartial };
   }
 
   await walk(INTERNAL_ROOT, '', 0);
@@ -1335,9 +1814,45 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
     // unavailable
   }
 
-  const dupScan = await scanForDuplicates({});
+  const volumes: StorageVolumeSummary[] = [
+    {
+      id: 'host_volume',
+      label: 'Host Filesystem Volume (Whole Volume)',
+      scope: 'whole_volume',
+      totalBytes: volumeTotalBytes,
+      freeBytes: volumeFreeBytes,
+      usedBytes:
+        volumeTotalBytes !== null && volumeFreeBytes !== null
+          ? Math.max(0, volumeTotalBytes - volumeFreeBytes)
+          : null,
+      isEstimated: volumeTotalBytes === null,
+      note: 'Includes OS and other applications outside ZManager workspace.',
+    },
+    {
+      id: 'app_accessible_internal',
+      label: 'ZManager Accessible Internal Workspace',
+      scope: 'app_accessible',
+      totalBytes: volumeTotalBytes,
+      freeBytes: volumeFreeBytes,
+      usedBytes: managedUsedBytes,
+      isEstimated: false,
+      note: 'Exact recursive sum of accessible files scanned inside ZManager managed internal root.',
+    },
+  ];
+
+  const dupScan = cancelled
+    ? { totalWastedBytes: 0 }
+    : await scanForDuplicates({ signal: options?.signal });
   const recycleStats = await computeDirectorySize(RECYCLE_BIN_DIR);
   const offlineStats = await computeDirectorySize(OFFLINE_CACHE_DIR);
+
+  const isPartialCoverage =
+    cancelled || inaccessibleEntries.length > 0 || skippedLocations.length > 0;
+  const coverageNote = cancelled
+    ? 'Scan was cancelled before completion; totals represent partial results.'
+    : isPartialCoverage
+    ? `Partial scan: ${inaccessibleEntries.length} inaccessible entry(s) and ${skippedLocations.length} skipped location(s).`
+    : 'Complete scan of all app-accessible files inside the internal storage root (whole-volume host capacity is reported separately).';
 
   return {
     scannedAt: Date.now(),
@@ -1347,9 +1862,16 @@ export async function analyzeStorage(): Promise<StorageAnalysisReport> {
     isVolumeEstimated: volumeTotalBytes === null,
     totalFiles,
     totalFolders,
+    coverage: isPartialCoverage ? 'partial' : 'complete',
+    coverageNote,
+    inaccessibleEntries: inaccessibleEntries.slice(0, 100),
+    skippedLocations: skippedLocations.slice(0, 100),
+    volumes,
+    cancelled,
+    cacheEpoch: getStorageCacheEpoch(),
     categories: Array.from(categoriesMap.values()).sort((a, b) => b.bytes - a.bytes),
-    largestFiles: allFiles.sort((a, b) => b.size - a.size).slice(0, 15),
-    largestFolders: folderSizes.sort((a, b) => b.size - a.size).slice(0, 10),
+    largestFiles: allFiles.sort((a, b) => b.size - a.size).slice(0, 50),
+    largestFolders: folderSizes.sort((a, b) => b.size - a.size).slice(0, 50),
     duplicateWastedBytes: dupScan.totalWastedBytes,
     recycleBinBytes: recycleStats.bytes,
     offlineCacheBytes: offlineStats.bytes,

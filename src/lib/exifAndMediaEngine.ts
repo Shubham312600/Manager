@@ -10,6 +10,7 @@ export interface ImageExifMetadata {
   width: number | null;
   height: number | null;
   hasExif: boolean;
+  hasGpsData: boolean;
   cameraMake: string | null;
   cameraModel: string | null;
   software: string | null;
@@ -22,21 +23,28 @@ export interface ImageExifMetadata {
   gpsLatitude: number | null;
   gpsLongitude: number | null;
   rawTags: Array<{ tag: string; value: string }>;
+  parseWarnings: string[];
   note?: string;
 }
 
+const MAX_JPEG_SEGMENTS = 256;
+const MAX_IFD_ENTRIES = 512;
+const MAX_EXIF_ASCII_LEN = 512;
+
 function readU16(view: DataView, offset: number, little: boolean): number {
-  if (offset + 2 > view.byteLength) return 0;
+  if (offset < 0 || offset + 2 > view.byteLength) return 0;
   return view.getUint16(offset, little);
 }
 
 function readU32(view: DataView, offset: number, little: boolean): number {
-  if (offset + 4 > view.byteLength) return 0;
+  if (offset < 0 || offset + 4 > view.byteLength) return 0;
   return view.getUint32(offset, little);
 }
 
 function readAscii(bytes: Uint8Array, offset: number, length: number): string {
-  const end = Math.min(bytes.length, offset + length);
+  if (offset < 0 || offset >= bytes.length || length <= 0) return '';
+  const boundedLen = Math.min(length, MAX_EXIF_ASCII_LEN);
+  const end = Math.min(bytes.length, offset + boundedLen);
   let out = '';
   for (let i = offset; i < end; i++) {
     if (bytes[i] === 0) break;
@@ -46,7 +54,7 @@ function readAscii(bytes: Uint8Array, offset: number, length: number): string {
 }
 
 function readRational(view: DataView, offset: number, little: boolean): [number, number] {
-  if (offset + 8 > view.byteLength) return [0, 1];
+  if (offset < 0 || offset + 8 > view.byteLength) return [0, 1];
   const num = view.getUint32(offset, little);
   const den = view.getUint32(offset + 4, little);
   return [num, den || 1];
@@ -58,6 +66,7 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
     width: null,
     height: null,
     hasExif: false,
+    hasGpsData: false,
     cameraMake: null,
     cameraModel: null,
     software: null,
@@ -70,13 +79,24 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
     gpsLatitude: null,
     gpsLongitude: null,
     rawTags: [],
+    parseWarnings: [],
   };
 
-  if (bytes.length < 12) return { ...empty, note: 'File is too small to contain image headers.' };
+  if (!bytes || bytes.length < 12) {
+    return { ...empty, note: 'File is too small to contain image headers.' };
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   // PNG header
-  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes.length >= 24) {
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    if (bytes.length < 24) {
+      return {
+        ...empty,
+        format: 'PNG',
+        parseWarnings: ['Truncated PNG IHDR chunk.'],
+        note: 'PNG header is truncated before dimensions.',
+      };
+    }
     return {
       ...empty,
       format: 'PNG',
@@ -97,22 +117,54 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
     };
   }
 
-  // WebP header
-  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57 && bytes[9] === 0x45) {
+  // WebP header (parse VP8X / VP8 / VP8L dimensions when present)
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    let width: number | null = null;
+    let height: number | null = null;
+    if (bytes.length >= 30 && readAscii(bytes, 12, 4) === 'VP8X') {
+      width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+    }
     return {
       ...empty,
       format: 'WebP',
+      width,
+      height,
       note: 'WebP header detected; EXIF block parsing applies to JPEG APP1 segments.',
     };
   }
 
   // JPEG header + SOF + APP1 EXIF
   if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    const result: ImageExifMetadata = { ...empty, format: 'JPEG' };
+    const result: ImageExifMetadata = {
+      ...empty,
+      format: 'JPEG',
+      rawTags: [],
+      parseWarnings: [],
+    };
     let offset = 2;
+    let segmentCount = 0;
 
     while (offset + 1 < bytes.length) {
-      if (bytes[offset] !== 0xff) break;
+      if (++segmentCount > MAX_JPEG_SEGMENTS) {
+        result.parseWarnings.push(
+          `Stopped scanning after ${MAX_JPEG_SEGMENTS} JPEG segments to bound untrusted input parsing.`
+        );
+        break;
+      }
+      if (bytes[offset] !== 0xff) {
+        result.parseWarnings.push(`Unexpected non-marker byte at offset ${offset}; stopped JPEG header scan.`);
+        break;
+      }
       while (offset < bytes.length && bytes[offset] === 0xff) offset++;
       if (offset >= bytes.length) break;
       const marker = bytes[offset++];
@@ -120,9 +172,19 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
         continue; // stuffed byte or standalone marker without length
       }
       if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
-      if (offset + 2 > bytes.length) break;
+      if (offset + 2 > bytes.length) {
+        result.parseWarnings.push('Truncated JPEG marker length field.');
+        break;
+      }
       const segLen = view.getUint16(offset, false);
-      if (segLen < 2 || offset + segLen > bytes.length) break;
+      if (segLen < 2) {
+        result.parseWarnings.push(`Invalid JPEG segment length (${segLen}) at offset ${offset}.`);
+        break;
+      }
+      if (offset + segLen > bytes.length) {
+        result.parseWarnings.push(`Truncated JPEG segment (declared ${segLen} bytes exceeds file length).`);
+        break;
+      }
 
       // SOF0..SOF2 dimensions
       if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2) && segLen >= 9) {
@@ -132,18 +194,38 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
 
       // APP1 EXIF
       if (marker === 0xe1 && segLen > 14 && readAscii(bytes, offset + 2, 4) === 'Exif') {
+        const segEnd = offset + segLen;
         const tiffStart = offset + 8;
         const endianMark = readAscii(bytes, tiffStart, 2);
         const little = endianMark === 'II';
-        if (endianMark === 'II' || endianMark === 'MM') {
+        if (endianMark !== 'II' && endianMark !== 'MM') {
+          result.parseWarnings.push('Malformed EXIF TIFF byte-order mark.');
+        } else {
           result.hasExif = true;
-          const ifd0Offset = tiffStart + readU32(view, tiffStart + 4, little);
+          const relIfd0 = readU32(view, tiffStart + 4, little);
+          const ifd0Offset = tiffStart + relIfd0;
           let exifIfdOffset = 0;
           let gpsIfdOffset = 0;
+          const visitedIfdOffsets = new Set<number>();
 
           const parseIfd = (ifdPos: number, kind: 'ifd0' | 'exif' | 'gps') => {
-            if (ifdPos <= tiffStart || ifdPos + 2 > bytes.length) return;
-            const entryCount = Math.min(200, readU16(view, ifdPos, little));
+            if (ifdPos < tiffStart || ifdPos + 2 > segEnd || ifdPos + 2 > bytes.length) {
+              result.parseWarnings.push(`EXIF ${kind.toUpperCase()} offset (${ifdPos}) is out of bounds.`);
+              return;
+            }
+            if (visitedIfdOffsets.has(ifdPos)) {
+              result.parseWarnings.push(`Cyclic EXIF IFD pointer detected at offset ${ifdPos}; ignored.`);
+              return;
+            }
+            visitedIfdOffsets.add(ifdPos);
+
+            const declaredCount = readU16(view, ifdPos, little);
+            if (declaredCount > MAX_IFD_ENTRIES) {
+              result.parseWarnings.push(
+                `EXIF ${kind.toUpperCase()} declared ${declaredCount} entries; capped at ${MAX_IFD_ENTRIES}.`
+              );
+            }
+            const entryCount = Math.min(MAX_IFD_ENTRIES, declaredCount);
             let gpsLatRef = 'N';
             let gpsLonRef = 'E';
             let latVals: number[] | null = null;
@@ -151,15 +233,29 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
 
             for (let e = 0; e < entryCount; e++) {
               const ep = ifdPos + 2 + e * 12;
-              if (ep + 12 > bytes.length) break;
+              if (ep + 12 > segEnd || ep + 12 > bytes.length) {
+                result.parseWarnings.push(`Truncated EXIF ${kind.toUpperCase()} entry table.`);
+                break;
+              }
               const tag = readU16(view, ep, little);
               const type = readU16(view, ep + 2, little);
               const count = readU32(view, ep + 4, little);
               const valField = ep + 8;
 
-              const typeBytes = type === 2 || type === 1 ? 1 : type === 3 ? 2 : type === 4 ? 4 : type === 5 ? 8 : 1;
+              if (count > 65536) {
+                result.parseWarnings.push(`Skipped abnormal EXIF tag 0x${tag.toString(16)} count (${count}).`);
+                continue;
+              }
+
+              const typeBytes =
+                type === 2 || type === 1 ? 1 : type === 3 ? 2 : type === 4 ? 4 : type === 5 ? 8 : 1;
               const totalSize = count * typeBytes;
               const dataPos = totalSize <= 4 ? valField : tiffStart + readU32(view, valField, little);
+
+              if (totalSize > 4 && (dataPos < tiffStart || dataPos >= segEnd || dataPos >= bytes.length)) {
+                result.parseWarnings.push(`Skipped out-of-bounds EXIF tag 0x${tag.toString(16)} payload.`);
+                continue;
+              }
 
               if (kind === 'ifd0') {
                 if (tag === 0x010f && type === 2) {
@@ -205,12 +301,12 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
               } else if (kind === 'gps') {
                 if (tag === 0x0001 && type === 2) gpsLatRef = readAscii(bytes, dataPos, count) || 'N';
                 else if (tag === 0x0003 && type === 2) gpsLonRef = readAscii(bytes, dataPos, count) || 'E';
-                else if (tag === 0x0002 && type === 5 && count >= 3) {
+                else if (tag === 0x0002 && type === 5 && count >= 3 && dataPos + 24 <= segEnd) {
                   const [d1, d2] = readRational(view, dataPos, little);
                   const [m1, m2] = readRational(view, dataPos + 8, little);
                   const [s1, s2] = readRational(view, dataPos + 16, little);
                   latVals = [d1 / d2, m1 / m2, s1 / s2];
-                } else if (tag === 0x0004 && type === 5 && count >= 3) {
+                } else if (tag === 0x0004 && type === 5 && count >= 3 && dataPos + 24 <= segEnd) {
                   const [d1, d2] = readRational(view, dataPos, little);
                   const [m1, m2] = readRational(view, dataPos + 8, little);
                   const [s1, s2] = readRational(view, dataPos + 16, little);
@@ -222,11 +318,15 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
             if (kind === 'gps') {
               if (latVals) {
                 const dec = latVals[0] + latVals[1] / 60 + latVals[2] / 3600;
-                result.gpsLatitude = Number((gpsLatRef === 'S' ? -dec : dec).toFixed(6));
+                if (Number.isFinite(dec)) {
+                  result.gpsLatitude = Number((gpsLatRef === 'S' ? -dec : dec).toFixed(6));
+                }
               }
               if (lonVals) {
                 const dec = lonVals[0] + lonVals[1] / 60 + lonVals[2] / 3600;
-                result.gpsLongitude = Number((gpsLonRef === 'W' ? -dec : dec).toFixed(6));
+                if (Number.isFinite(dec)) {
+                  result.gpsLongitude = Number((gpsLonRef === 'W' ? -dec : dec).toFixed(6));
+                }
               }
             }
           };
@@ -240,6 +340,7 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
       offset += segLen;
     }
 
+    result.hasGpsData = result.gpsLatitude !== null || result.gpsLongitude !== null;
     if (!result.hasExif) {
       result.note = 'No EXIF APP1 block present in this JPEG.';
     }
@@ -247,6 +348,32 @@ export function parseImageExifAndHeader(bytes: Uint8Array): ImageExifMetadata {
   }
 
   return { ...empty, note: 'Unrecognized or unsupported image header.' };
+}
+
+export interface ExifStripVerification {
+  verified: boolean;
+  hasExif: boolean;
+  hasGpsData: boolean;
+  remainingTags: number;
+  note: string;
+}
+
+/**
+ * Re-parses a stripped image output buffer to verify that EXIF APP1 and GPS
+ * coordinates are genuinely absent before presenting the result as clean.
+ */
+export function verifyExifStripped(strippedBytes: Uint8Array): ExifStripVerification {
+  const recheck = parseImageExifAndHeader(strippedBytes);
+  const verified = !recheck.hasExif && !recheck.hasGpsData && recheck.rawTags.length === 0;
+  return {
+    verified,
+    hasExif: recheck.hasExif,
+    hasGpsData: recheck.hasGpsData,
+    remainingTags: recheck.rawTags.length,
+    note: verified
+      ? 'Verified: re-parsed output contains zero EXIF APP1 metadata and zero GPS coordinates.'
+      : 'Verification failed: EXIF or GPS metadata still detected in output bytes.',
+  };
 }
 
 /* ==================== PCM WAV Inspector & Lossless Trimmer ==================== */

@@ -2,6 +2,32 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.6.0] — 2026-12-15 (Android `versionCode 22`)
+
+### Part 5: Advanced Tools, Utilities, Power-User Features & 7-State Capability Model
+- **79-Tool Registry & 7-State Capability Model (`src/lib/toolsRegistry.ts`, `ToolsHubView.tsx`)**:
+  - Upgraded `TOOL_REGISTRY` to **79 tools across 9 categories**, registering 3 new first-class Part 5 tools: **`file_safety_check`**, **`device_system_info`**, and **`backup_verifier`**.
+  - Adopted the unified 7-state capability model (`implemented`, `device_test_required`, `partially_supported`, `permission_required`, `credentials_required`, `unsupported`, `unavailable`) across registry validation, Tools Hub filters/badges, and tests.
+- **Shared Operation Lifecycle & Cache Invalidation (`src/lib/part5OperationLifecycle.ts`)**:
+  - Added `Part5OperationHandle` (stable operation IDs, progress tracking, cooperative `AbortController` cancellation, per-item outcomes, guaranteed temp cleanup) and `emitStorageMutation`/`subscribeStorageMutation` cache invalidation across Storage Analyzer, Duplicate Finder, Batch Renamer, Recycle Bin, and Backup Restore.
+- **Storage Analyzer & Duplicate / Similar-Media Upgrades (`server/lib/storageService.ts`, `src/lib/perceptualHashEngine.ts`, `AdvancedToolsViews.tsx`)**:
+  - Added honest `complete`/`partial` scan coverage, inaccessible-entry counts, skipped-location disclosure, `AbortSignal` cancellation, multi-volume summary, and cache-epoch invalidation.
+  - Hardened Duplicate Finder with explicit zero-byte toggle, ≥64 KB head+tail pre-filter before streaming SHA-256, pre-delete SHA-256/size revalidation (`revalidateAndCleanupDuplicates`), and real bounded-memory **64-bit dHash** perceptual image similarity strictly requiring manual review (never auto-deletes).
+- **File Comparison, Checksums, Integrity Manifests & Batch Rename Recovery (`src/lib/diffEngine.ts`, `src/lib/checksumManifestEngine.ts`, `src/lib/batchRenameEngine.ts`, `server/lib/toolsService.ts`, `FileToolsWorkspace.tsx`)**:
+  - Added UTF-8 BOM, LF/CRLF/CR/Mixed EOL, lossy UTF-8 detection, and image dimensions to `compareTwoFiles`.
+  - Added `SHA256SUMS` + `zmanager_json` integrity manifest generation/verification (`verified`/`changed`/`missing`/`unreadable`/`malformed`) with fail-fast path traversal rejection and weak-algorithm warnings for MD5/SHA-1.
+  - Added timestamp tokens (rejecting missing timestamps without fabricating dates), whitespace cleanup, safe non-executing custom patterns, reserved OS name & 255-byte UTF-8 checks, case-insensitive collision detection, persisted rename journal, and verified undo skipping externally modified files.
+- **EXIF Hardening, APK/DEX/Hex Inspection & Heuristic File Safety Check (`src/lib/exifAndMediaEngine.ts`, `src/lib/fileSafetyEngine.ts`, `server/lib/fileSafetyService.ts`, `server/lib/apkAnalyzerService.ts`, `ApkInspector.java`, `MediaToolsWorkspace.tsx`, `ApkToolsWorkspace.tsx`, `SecurityToolsWorkspace.tsx`)**:
+  - Hardened JPEG/PNG/GIF/WebP EXIF parsing with segment/IFD depth & cycle bounds plus `verifyExifStripped()`.
+  - Added DEX header bounds validation (`headerValid`, `validationWarnings`, `isDecompiled: false`), explicit `v1`–`v4` signature scheme breakdown, trusted publisher SHA-256 comparison, device SDK/ABI compatibility check, bounded Hex/ASCII byte search, conservative polyglot indicators, and explicit system APK installer handoff (`installApkWithConfirmation`, never silent).
+  - Added local non-executing **File Safety Check** with mandatory non-antivirus disclaimer and ZIP Zip-Slip/expansion/nested-archive audits.
+- **Privacy-Safe Device Diagnostics, Secret-Redacted Network Diagnostics & Backup Verifier (`DeviceDiagnosticsManager.java`, `server/lib/deviceDiagnosticsService.ts`, `server/lib/networkDiagnosticsService.ts`, `server/lib/cloudAndBackupService.ts`, `StorageToolsWorkspace.tsx`, `NetworkToolsWorkspace.tsx`)**:
+  - Added privacy-safe whole-device RAM vs app-process memory and volume diagnostics (excluding IMEI, serial numbers, SIM, MAC, and advertising IDs).
+  - Added user-invoked non-destructive Network Diagnostics with strict redaction of Bearer/Basic tokens, cookies, passwords, private keys, and signed URL query params.
+  - Added Backup Verifier (`valid`/`invalid`/`unverified`), read-only Dry-Run Restore Preview, mandatory `confirmOverwrite: true`, pre-restore safety snapshot, and recovery state tracking.
+- **Automated Tests & Version Bump**:
+  - Added `src/lib/part5EnginesAndRegistry.test.ts`, `server/lib/part5ToolsAndBackup.test.ts`, and `android/app/src/test/java/com/nexus/filemanager/Part5DiagnosticsAndApkTest.java`, achieving **223/223** Node/TS tests and **30/30** Android Gradle JVM tests passing alongside a clean debug APK build (`v2.6.0` / `versionCode 22`).
+
 ## [2.5.0] — 2026-12-14 (Android `versionCode 21`)
 
 ### Production Hardening, 3-Mode Two-Way LAN Sharing, Transactional Vault, WebDAV Sync & Bridge Security

@@ -5,6 +5,10 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import type {
   BackupRecord,
+  BackupRecoveryState,
+  BackupRestorePreview,
+  BackupVerificationCheck,
+  BackupVerificationReport,
   CloudAccount,
   CloudQuotaEntry,
   CloudSearchResult,
@@ -33,6 +37,7 @@ import {
 } from './database';
 import {
   BACKUPS_DIR,
+  bumpStorageCacheEpoch,
   getRootDirForProvider,
   hashFileSha256,
   INTERNAL_ROOT,
@@ -1515,42 +1520,628 @@ export async function createVersionedBackup(options: {
   return record;
 }
 
-export async function verifyAndRestoreBackup(backupId: string): Promise<{
-  restoredScopes: string[];
-  integrityVerified: boolean;
-}> {
+const RESTORE_RECOVERY_JOURNAL = path.join(BACKUPS_DIR, '.restore_recovery_journal.json');
+const MAX_BACKUP_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const SUPPORTED_BACKUP_MANIFEST_VERSIONS = new Set([1]);
+
+function isUnsafeArchiveEntryName(entryName: string): boolean {
+  if (!entryName || entryName.includes('\0')) return true;
+  if (entryName.startsWith('/') || entryName.startsWith('\\') || entryName.includes('\\')) return true;
+  if (/^[a-zA-Z]:/.test(entryName)) return true;
+  const parts = entryName.split('/');
+  return parts.some((p) => p === '..');
+}
+
+async function writeRecoveryJournal(state: BackupRecoveryState): Promise<void> {
+  await fsp.mkdir(BACKUPS_DIR, { recursive: true });
+  await fsp.writeFile(
+    RESTORE_RECOVERY_JOURNAL,
+    JSON.stringify({ ...state, journalPath: RESTORE_RECOVERY_JOURNAL }, null, 2),
+    'utf8'
+  );
+}
+
+export async function getBackupRecoveryState(): Promise<BackupRecoveryState> {
+  try {
+    const raw = await fsp.readFile(RESTORE_RECOVERY_JOURNAL, 'utf8');
+    const parsed = JSON.parse(raw) as BackupRecoveryState;
+    return {
+      hasPendingRecovery: Boolean(parsed.hasPendingRecovery),
+      journalPath: RESTORE_RECOVERY_JOURNAL,
+      backupId: parsed.backupId,
+      stage: parsed.stage,
+      updatedAt: parsed.updatedAt,
+      preRestoreSnapshotPath: parsed.preRestoreSnapshotPath ?? null,
+      message: parsed.message,
+    };
+  } catch {
+    return {
+      hasPendingRecovery: false,
+      journalPath: RESTORE_RECOVERY_JOURNAL,
+      message: 'No pending backup restore recovery state.',
+    };
+  }
+}
+
+async function createPreRestoreSafetySnapshot(backupId: string): Promise<string> {
   const db = getDb();
-  const row = db.prepare('SELECT * FROM backup_history WHERE id = ?').get(backupId) as
-    | Record<string, unknown>
-    | undefined;
-  if (!row) throw new Error('Backup record not found.');
+  await fsp.mkdir(BACKUPS_DIR, { recursive: true });
+  const payload = {
+    preferences: db.prepare('SELECT key, value FROM user_preferences').all(),
+    bookmarks: listBookmarks(db),
+    favorites: listFavorites(db),
+    manualOrder: db.prepare('SELECT * FROM manual_order').all(),
+    customGroups: db.prepare('SELECT * FROM custom_groups').all(),
+    appAssociations: listAppAssociations(db),
+    syncPairs: listSyncPairs(db),
+  };
+  const payloadJson = JSON.stringify(payload, null, 2);
+  const payloadSha256 = crypto.createHash('sha256').update(payloadJson, 'utf8').digest('hex');
+  const manifest = {
+    manifestVersion: 1,
+    createdAt: Date.now(),
+    includedScopes: ['settings', 'bookmarks_favorites', 'manual_order', 'app_associations', 'sync_config'],
+    credentialsExcluded: true,
+    payloadSha256,
+    preRestoreForBackupId: backupId,
+  };
+  const zip = new JSZip();
+  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+  zip.file('backup_payload.json', payloadJson);
+  const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const safeId = backupId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'restore';
+  const snapshotPath = path.join(BACKUPS_DIR, `.pre_restore_snapshot_${stamp}_${safeId}.zip`);
+  await fsp.writeFile(snapshotPath, zipBuf);
+  return snapshotPath;
+}
 
-  const fullPath = resolveSafeSubpath(BACKUPS_DIR, String(row.filename));
-  const buf = await fsp.readFile(fullPath);
-  const actualArchiveHash = crypto.createHash('sha256').update(buf).digest('hex');
-  if (actualArchiveHash !== String(row.sha256)) {
-    throw new Error('Backup integrity check failed: SHA-256 checksum mismatch.');
-  }
-
-  const zip = await JSZip.loadAsync(buf);
-  const manifestRaw = await zip.file('manifest.json')?.async('string');
-  const payloadRaw = await zip.file('backup_payload.json')?.async('string');
-  if (!manifestRaw || !payloadRaw) {
-    throw new Error('Backup archive is missing manifest.json or backup_payload.json.');
-  }
-
-  const manifest = JSON.parse(manifestRaw) as {
+interface ParsedVerifiedBackup {
+  report: BackupVerificationReport;
+  manifest: {
     manifestVersion: number;
     payloadSha256: string;
     includedScopes: string[];
-  };
-  const computedPayloadHash = crypto.createHash('sha256').update(payloadRaw, 'utf8').digest('hex');
-  if (computedPayloadHash !== manifest.payloadSha256) {
-    throw new Error('Backup payload integrity verification failed.');
+    credentialsExcluded?: boolean;
+  } | null;
+  payload: Record<string, unknown> | null;
+  payloadRawBytes: number;
+}
+
+async function inspectAndVerifyBackupInternal(backupId: string): Promise<ParsedVerifiedBackup> {
+  const db = getDb();
+  const verifiedAt = Date.now();
+  const checks: BackupVerificationCheck[] = [];
+  const issues: string[] = [];
+
+  const row = db.prepare('SELECT * FROM backup_history WHERE id = ?').get(backupId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    checks.push({
+      check: 'backup_record_exists',
+      status: 'failed',
+      detail: 'Backup ID was not found in backup_history.',
+    });
+    issues.push('Backup record not found.');
+    return {
+      report: {
+        backupId,
+        filename: '',
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: 0,
+        archiveSha256: null,
+        expectedArchiveSha256: null,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
   }
 
-  const payload = JSON.parse(payloadRaw) as Record<string, unknown>;
+  const filename = String(row.filename || '');
+  const expectedArchiveSha256 = row.sha256 ? String(row.sha256) : null;
+  checks.push({
+    check: 'backup_record_exists',
+    status: 'passed',
+    detail: `Located metadata record for ${filename}.`,
+  });
+
+  let fullPath = '';
+  try {
+    fullPath = resolveSafeSubpath(BACKUPS_DIR, filename);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid backup filename path.';
+    checks.push({ check: 'archive_file_exists', status: 'failed', detail: msg });
+    issues.push(msg);
+    return {
+      report: {
+        backupId,
+        filename,
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: 0,
+        archiveSha256: null,
+        expectedArchiveSha256,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
+  }
+
+  let buf: Buffer;
+  try {
+    const st = await fsp.stat(fullPath);
+    if (!st.isFile() || st.size === 0) {
+      throw new Error('Backup archive is missing or zero bytes.');
+    }
+    if (st.size > MAX_BACKUP_ARCHIVE_BYTES) {
+      throw new Error(`Backup archive exceeds ${MAX_BACKUP_ARCHIVE_BYTES} byte verification limit.`);
+    }
+    buf = await fsp.readFile(fullPath);
+    checks.push({
+      check: 'archive_file_exists',
+      status: 'passed',
+      detail: `Archive present on disk (${buf.length} bytes).`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Backup archive unreadable.';
+    checks.push({ check: 'archive_file_exists', status: 'failed', detail: msg });
+    issues.push(msg);
+    return {
+      report: {
+        backupId,
+        filename,
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: 0,
+        archiveSha256: null,
+        expectedArchiveSha256,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
+  }
+
+  const actualArchiveSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  if (!expectedArchiveSha256) {
+    checks.push({
+      check: 'archive_sha256',
+      status: 'unverified',
+      detail: 'No expected archive SHA-256 recorded in metadata.',
+    });
+    issues.push('Expected archive SHA-256 checksum is missing.');
+  } else if (actualArchiveSha256 !== expectedArchiveSha256) {
+    checks.push({
+      check: 'archive_sha256',
+      status: 'failed',
+      detail: `Archive SHA-256 mismatch (expected ${expectedArchiveSha256.slice(0, 12)}..., got ${actualArchiveSha256.slice(0, 12)}...).`,
+    });
+    issues.push('Backup archive SHA-256 checksum mismatch (archive may be corrupted or tampered with).');
+  } else {
+    checks.push({
+      check: 'archive_sha256',
+      status: 'passed',
+      detail: 'Archive SHA-256 matches recorded backup checksum.',
+    });
+  }
+
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(buf);
+  } catch (err) {
+    const msg = `Backup ZIP container is corrupted or truncated: ${err instanceof Error ? err.message : String(err)}`;
+    checks.push({ check: 'zip_structure_and_paths', status: 'failed', detail: msg });
+    issues.push(msg);
+    return {
+      report: {
+        backupId,
+        filename,
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: buf.length,
+        archiveSha256: actualArchiveSha256,
+        expectedArchiveSha256,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
+  }
+
+  const entryNames = Object.keys(zip.files);
+  const unsafeEntries = entryNames.filter((name) => isUnsafeArchiveEntryName(name));
+  if (unsafeEntries.length > 0) {
+    const msg = `Archive contains unsafe path traversal entries: ${unsafeEntries.slice(0, 3).join(', ')}.`;
+    checks.push({ check: 'zip_structure_and_paths', status: 'failed', detail: msg });
+    issues.push(msg);
+  } else {
+    checks.push({
+      check: 'zip_structure_and_paths',
+      status: 'passed',
+      detail: `ZIP container parsed cleanly (${entryNames.length} entries, zero path traversal entries).`,
+    });
+  }
+
+  const manifestEntry = zip.file('manifest.json');
+  const payloadEntry = zip.file('backup_payload.json');
+  if (!manifestEntry || !payloadEntry) {
+    const msg = 'Backup archive is missing manifest.json or backup_payload.json.';
+    checks.push({ check: 'required_entries', status: 'failed', detail: msg });
+    issues.push(msg);
+    return {
+      report: {
+        backupId,
+        filename,
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: buf.length,
+        archiveSha256: actualArchiveSha256,
+        expectedArchiveSha256,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
+  }
+  checks.push({
+    check: 'required_entries',
+    status: 'passed',
+    detail: 'Both manifest.json and backup_payload.json are present.',
+  });
+
+  let manifestRaw = '';
+  let payloadRaw = '';
+  try {
+    manifestRaw = await manifestEntry.async('string');
+    payloadRaw = await payloadEntry.async('string');
+  } catch (err) {
+    const msg = `Failed to decompress backup entries: ${err instanceof Error ? err.message : String(err)}`;
+    checks.push({ check: 'manifest_schema', status: 'failed', detail: msg });
+    issues.push(msg);
+    return {
+      report: {
+        backupId,
+        filename,
+        verifiedAt,
+        status: 'invalid',
+        manifestVersion: null,
+        archiveSizeBytes: buf.length,
+        archiveSha256: actualArchiveSha256,
+        expectedArchiveSha256,
+        payloadSha256: null,
+        expectedPayloadSha256: null,
+        includedScopes: [],
+        checks,
+        issues,
+      },
+      manifest: null,
+      payload: null,
+      payloadRawBytes: 0,
+    };
+  }
+
+  let manifest: {
+    manifestVersion: number;
+    payloadSha256: string;
+    includedScopes: string[];
+    credentialsExcluded?: boolean;
+  } | null = null;
+  try {
+    const parsedManifest = JSON.parse(manifestRaw) as Record<string, unknown>;
+    const version = Number(parsedManifest.manifestVersion);
+    const scopes = Array.isArray(parsedManifest.includedScopes)
+      ? parsedManifest.includedScopes.map(String)
+      : [];
+    const expectedPayload =
+      typeof parsedManifest.payloadSha256 === 'string' ? parsedManifest.payloadSha256 : '';
+    if (!SUPPORTED_BACKUP_MANIFEST_VERSIONS.has(version)) {
+      throw new Error(`Unsupported backup manifestVersion: ${String(parsedManifest.manifestVersion)}`);
+    }
+    if (!/^[a-fA-F0-9]{64}$/.test(expectedPayload)) {
+      throw new Error('Manifest payloadSha256 is missing or malformed.');
+    }
+    if (scopes.length === 0) {
+      throw new Error('Manifest includedScopes is empty.');
+    }
+    manifest = {
+      manifestVersion: version,
+      payloadSha256: expectedPayload.toLowerCase(),
+      includedScopes: scopes,
+      credentialsExcluded: parsedManifest.credentialsExcluded !== false,
+    };
+    checks.push({
+      check: 'manifest_schema',
+      status: 'passed',
+      detail: `Manifest v${version} valid (${scopes.length} scope(s), credentialsExcluded=${manifest.credentialsExcluded}).`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Manifest JSON invalid.';
+    checks.push({ check: 'manifest_schema', status: 'failed', detail: msg });
+    issues.push(msg);
+  }
+
+  const actualPayloadSha256 = crypto.createHash('sha256').update(payloadRaw, 'utf8').digest('hex');
+  if (!manifest) {
+    checks.push({
+      check: 'payload_sha256',
+      status: 'unverified',
+      detail: 'Cannot compare payload checksum because manifest failed validation.',
+    });
+  } else if (actualPayloadSha256 !== manifest.payloadSha256) {
+    checks.push({
+      check: 'payload_sha256',
+      status: 'failed',
+      detail: 'Backup payload SHA-256 does not match manifest.payloadSha256.',
+    });
+    issues.push('Backup payload integrity verification failed.');
+  } else {
+    checks.push({
+      check: 'payload_sha256',
+      status: 'passed',
+      detail: 'Payload SHA-256 matches manifest digest.',
+    });
+  }
+
+  let payload: Record<string, unknown> | null = null;
+  try {
+    const parsedPayload = JSON.parse(payloadRaw);
+    if (!parsedPayload || typeof parsedPayload !== 'object' || Array.isArray(parsedPayload)) {
+      throw new Error('Backup payload root must be a JSON object.');
+    }
+    payload = parsedPayload as Record<string, unknown>;
+    checks.push({
+      check: 'payload_json_parse',
+      status: 'passed',
+      detail: `Payload JSON parsed (${Buffer.byteLength(payloadRaw, 'utf8')} bytes).`,
+    });
+  } catch (err) {
+    const msg = `Backup payload JSON is invalid: ${err instanceof Error ? err.message : String(err)}`;
+    checks.push({ check: 'payload_json_parse', status: 'failed', detail: msg });
+    issues.push(msg);
+  }
+
+  const hasFailed = checks.some((c) => c.status === 'failed');
+  const hasUnverified = checks.some((c) => c.status === 'unverified');
+  const overallStatus: BackupVerificationReport['status'] = hasFailed
+    ? 'invalid'
+    : hasUnverified
+    ? 'unverified'
+    : 'valid';
+
+  return {
+    report: {
+      backupId,
+      filename,
+      verifiedAt,
+      status: overallStatus,
+      manifestVersion: manifest?.manifestVersion ?? null,
+      archiveSizeBytes: buf.length,
+      archiveSha256: actualArchiveSha256,
+      expectedArchiveSha256,
+      payloadSha256: actualPayloadSha256,
+      expectedPayloadSha256: manifest?.payloadSha256 ?? null,
+      includedScopes: manifest?.includedScopes ?? [],
+      checks,
+      issues,
+    },
+    manifest,
+    payload,
+    payloadRawBytes: Buffer.byteLength(payloadRaw, 'utf8'),
+  };
+}
+
+export async function verifyBackupArchive(backupId: string): Promise<BackupVerificationReport> {
+  const inspected = await inspectAndVerifyBackupInternal(backupId);
+  return inspected.report;
+}
+
+export async function previewBackupRestore(backupId: string): Promise<BackupRestorePreview> {
+  const db = getDb();
+  const inspected = await inspectAndVerifyBackupInternal(backupId);
+  const { report, payload, payloadRawBytes } = inspected;
+
+  if (report.status !== 'valid' || !payload) {
+    return {
+      backupId,
+      filename: report.filename,
+      destination: 'Local ZManager Database (Read-Only Dry-Run)',
+      verification: report,
+      canRestore: false,
+      estimatedRestoreBytes: 0,
+      summary: { creates: 0, replacements: 0, skips: 0, conflicts: 0 },
+      items: [],
+      destructiveWarning:
+        'Backup failed verification. Restore is blocked to prevent corrupting existing app configuration.',
+    };
+  }
+
+  const items: BackupRestorePreview['items'] = [];
+  let creates = 0;
+  let replacements = 0;
+  let skips = 0;
+  let conflicts = 0;
+
+  const pushScopePreview = (
+    scope: string,
+    incomingCount: number,
+    existingCount: number,
+    detail: string,
+    hasOverlap: boolean
+  ) => {
+    let action: 'create' | 'replace' | 'skip' | 'conflict';
+    if (incomingCount === 0) {
+      action = 'skip';
+      skips++;
+    } else if (existingCount === 0) {
+      action = 'create';
+      creates++;
+    } else if (hasOverlap) {
+      action = 'conflict';
+      conflicts++;
+    } else {
+      action = 'replace';
+      replacements++;
+    }
+    items.push({ scope, action, incomingCount, existingCount, detail });
+  };
+
+  if (Array.isArray(payload.preferences)) {
+    const existingRows = db.prepare('SELECT key, value FROM user_preferences').all() as Array<{
+      key: string;
+      value: string;
+    }>;
+    const existingMap = new Map(existingRows.map((r) => [r.key, r.value]));
+    const incoming = (payload.preferences as Array<{ key?: unknown; value?: unknown }>).filter(
+      (p) => typeof p?.key === 'string' && ALLOWED_PREFERENCE_KEYS.has(p.key) && typeof p.value === 'string'
+    );
+    const hasDiff = incoming.some((p) => existingMap.has(String(p.key)) && existingMap.get(String(p.key)) !== String(p.value));
+    pushScopePreview(
+      'settings',
+      incoming.length,
+      existingRows.length,
+      `${incoming.length} preference key(s) in backup vs. ${existingRows.length} currently saved.`,
+      hasDiff
+    );
+  }
+
+  if (Array.isArray(payload.bookmarks) || Array.isArray(payload.favorites)) {
+    const existingBookmarks = listBookmarks(db);
+    const existingFavorites = listFavorites(db);
+    const incomingBm = Array.isArray(payload.bookmarks) ? payload.bookmarks.length : 0;
+    const incomingFav = Array.isArray(payload.favorites) ? payload.favorites.length : 0;
+    const existingTotal = existingBookmarks.length + existingFavorites.length;
+    const incomingTotal = incomingBm + incomingFav;
+    pushScopePreview(
+      'bookmarks_favorites',
+      incomingTotal,
+      existingTotal,
+      `${incomingBm} bookmark(s) and ${incomingFav} favorite(s) incoming vs. ${existingBookmarks.length} bookmark(s) and ${existingFavorites.length} favorite(s) currently saved.`,
+      existingTotal > 0 && incomingTotal > 0
+    );
+  }
+
+  if (Array.isArray(payload.manualOrder) || Array.isArray(payload.customGroups)) {
+    const existingMo = (db.prepare('SELECT COUNT(*) as c FROM manual_order').get() as { c: number }).c;
+    const existingGrp = (db.prepare('SELECT COUNT(*) as c FROM custom_groups').get() as { c: number }).c;
+    const incomingMo = Array.isArray(payload.manualOrder) ? payload.manualOrder.length : 0;
+    const incomingGrp = Array.isArray(payload.customGroups) ? payload.customGroups.length : 0;
+    const existingTotal = existingMo + existingGrp;
+    const incomingTotal = incomingMo + incomingGrp;
+    pushScopePreview(
+      'manual_order',
+      incomingTotal,
+      existingTotal,
+      `${incomingMo} order entry(ies) and ${incomingGrp} group(s) incoming vs. ${existingMo} / ${existingGrp} existing.`,
+      existingTotal > 0 && incomingTotal > 0
+    );
+  }
+
+  if (Array.isArray(payload.appAssociations)) {
+    const existingAssoc = listAppAssociations(db);
+    const incomingAssoc = payload.appAssociations.length;
+    pushScopePreview(
+      'app_associations',
+      incomingAssoc,
+      existingAssoc.length,
+      `${incomingAssoc} file association(s) incoming vs. ${existingAssoc.length} existing.`,
+      existingAssoc.length > 0 && incomingAssoc > 0
+    );
+  }
+
+  if (Array.isArray(payload.syncPairs)) {
+    const existingPairs = listSyncPairs(db);
+    const incomingPairs = payload.syncPairs.length;
+    pushScopePreview(
+      'sync_config',
+      incomingPairs,
+      existingPairs.length,
+      `${incomingPairs} non-secret sync pair(s) incoming vs. ${existingPairs.length} existing (credentials are never stored in backups).`,
+      existingPairs.length > 0 && incomingPairs > 0
+    );
+  }
+
+  return {
+    backupId,
+    filename: report.filename,
+    destination: 'Local ZManager Database (Transactional Staged Restore)',
+    verification: report,
+    canRestore: true,
+    estimatedRestoreBytes: payloadRawBytes,
+    summary: { creates, replacements, skips, conflicts },
+    items,
+    destructiveWarning:
+      'Restoring will overwrite matching settings, bookmarks, favorites, custom order, app associations, and sync metadata. A pre-restore safety snapshot will be saved automatically before applying changes.',
+  };
+}
+
+export async function verifyAndRestoreBackup(
+  backupId: string,
+  options?: { confirmOverwrite?: boolean }
+): Promise<{
+  restoredScopes: string[];
+  integrityVerified: boolean;
+  preRestoreSnapshotPath?: string | null;
+  recoveryState?: BackupRecoveryState;
+}> {
+  if (options && options.confirmOverwrite === false) {
+    throw new Error('Explicit overwrite confirmation (confirmOverwrite: true) is required before restoring a backup.');
+  }
+
+  const db = getDb();
+  const inspected = await inspectAndVerifyBackupInternal(backupId);
+  if (inspected.report.status !== 'valid' || !inspected.manifest || !inspected.payload) {
+    throw new Error(
+      `Backup integrity check failed: ${inspected.report.issues.join(' ') || 'Verification did not pass.'}`
+    );
+  }
+
+  const { manifest, payload } = inspected;
   const actuallyRestored: string[] = [];
+
+  // Staged safety snapshot BEFORE mutating any user state; never delete the only valid copy
+  const preRestoreSnapshotPath = await createPreRestoreSafetySnapshot(backupId);
+  await writeRecoveryJournal({
+    hasPendingRecovery: true,
+    backupId,
+    stage: 'in_progress',
+    updatedAt: Date.now(),
+    preRestoreSnapshotPath,
+    message: `Staged restore of ${inspected.report.filename} in progress; pre-restore snapshot saved.`,
+  });
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -1689,13 +2280,39 @@ export async function verifyAndRestoreBackup(backupId: string): Promise<{
 
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore if already rolled back
+    }
+    await writeRecoveryJournal({
+      hasPendingRecovery: true,
+      backupId,
+      stage: 'rolled_back',
+      updatedAt: Date.now(),
+      preRestoreSnapshotPath,
+      message: `Restore failed and was rolled back cleanly: ${err instanceof Error ? err.message : String(err)}. Pre-restore snapshot preserved.`,
+    });
     throw err;
   }
+
+  const completedRecovery: BackupRecoveryState = {
+    hasPendingRecovery: false,
+    journalPath: RESTORE_RECOVERY_JOURNAL,
+    backupId,
+    stage: 'completed',
+    updatedAt: Date.now(),
+    preRestoreSnapshotPath,
+    message: `Backup ${inspected.report.filename} restored cleanly after integrity verification.`,
+  };
+  await writeRecoveryJournal(completedRecovery);
+  bumpStorageCacheEpoch();
 
   return {
     restoredScopes: actuallyRestored.length > 0 ? actuallyRestored : manifest.includedScopes,
     integrityVerified: true,
+    preRestoreSnapshotPath,
+    recoveryState: completedRecovery,
   };
 }
 

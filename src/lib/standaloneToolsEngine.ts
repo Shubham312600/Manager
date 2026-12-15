@@ -472,6 +472,8 @@ export const standaloneToolsApi = {
       actualExtension: string;
       extensionMismatch: boolean;
       isBinary: boolean;
+      polyglotSuspicion?: string | null;
+      isExecutableOrScript?: boolean;
       note?: string;
     };
     hexDump: Array<{ offset: string; hex: string; ascii: string }>;

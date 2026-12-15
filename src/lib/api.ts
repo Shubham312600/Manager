@@ -4,18 +4,26 @@ import type {
   AppAssociationRecord,
   ArchiveEntry,
   BackupRecord,
+  BackupRecoveryState,
+  BackupRestorePreview,
+  BackupVerificationReport,
   BookmarkEntry,
   CloudAccount,
   CloudQuotaEntry,
   CloudSearchResult,
   CustomGroup,
-  DuplicateGroup,
+  DeviceDiagnosticsReport,
+  DuplicateScanReport,
   FavoriteEntry,
   FileCompareResult,
+  FileSafetyReport,
   FolderViewConfig,
+  IntegrityManifestVerificationReport,
   LanShareStatus,
   ManualOrderRecord,
+  NetworkDiagnosticsReport,
   OfflineCacheEntry,
+  OperationItemOutcome,
   OperationRecord,
   RecycleBinEntry,
   SmartSaveMode,
@@ -37,6 +45,15 @@ import {
 import { standaloneApi, standaloneBase64ToBytes } from './standaloneStorage';
 import { standaloneCloudApi } from './standaloneCloudEngine';
 import { standaloneToolsApi } from './standaloneToolsEngine';
+import { analyzeFileSafetyBuffer } from './fileSafetyEngine';
+import {
+  formatJsonIntegrityManifest,
+  formatSha256SumsManifest,
+  getAlgorithmSecurityWarning,
+  parseIntegrityManifest,
+} from './checksumManifestEngine';
+import { parseHexSearchQuery, searchBytesInBuffer } from './textCodeToolsEngine';
+import { getNativeDeviceDiagnostics } from './capacitorNative';
 
 const runtimeConfig = resolveRuntimeConfig();
 const API_BASE_URL = runtimeConfig.apiBaseUrl;
@@ -356,7 +373,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.5.0' };
+      return { ok: true, version: '2.6.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -1133,17 +1150,79 @@ export const api = {
     scopePath?: string;
     excludeExtensions?: string[];
     excludeFolders?: string[];
+    includeZeroByte?: boolean;
   }) =>
     withFallback(
       () =>
-        request<{ scannedFiles: number; groups: DuplicateGroup[]; totalWastedBytes: number }>(
-          '/api/duplicates/scan',
-          {
-            method: 'POST',
-            body: JSON.stringify(payload),
+        request<DuplicateScanReport>('/api/duplicates/scan', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      async (): Promise<DuplicateScanReport> => {
+        const res = await standaloneApi.scanDuplicates(payload);
+        const zeroByteFilesCount = res.groups
+          .filter((g) => g.size === 0)
+          .reduce((sum, g) => sum + g.files.length, 0);
+        return {
+          scannedAt: Date.now(),
+          scannedFiles: res.scannedFiles,
+          hashedFiles: res.scannedFiles,
+          zeroByteFilesCount,
+          groups: res.groups,
+          totalReclaimableBytes: res.totalWastedBytes,
+          unknownErrors: [],
+        };
+      }
+    ),
+
+  cleanupDuplicates: (payload: {
+    targets: Array<{ path: string; expectedSha256: string; keepSurvivorPath?: string }>;
+    permanent?: boolean;
+  }) =>
+    withFallback(
+      () =>
+        request<{
+          outcomes: OperationItemOutcome[];
+          cleanedPaths: string[];
+          skippedPaths: string[];
+          reclaimedBytes: number;
+        }>('/api/duplicates/cleanup', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
+      async () => {
+        const outcomes: OperationItemOutcome[] = [];
+        const cleanedPaths: string[] = [];
+        const skippedPaths: string[] = [];
+        let reclaimedBytes = 0;
+        for (const t of payload.targets) {
+          try {
+            const check = await standaloneToolsApi.toolsComputeChecksums([t.path], ['sha256']);
+            const actual = check.results[0]?.hashes?.sha256;
+            const size = check.results[0]?.size || 0;
+            if (!actual || actual.toLowerCase() !== t.expectedSha256.trim().toLowerCase()) {
+              skippedPaths.push(t.path);
+              outcomes.push({
+                itemPath: t.path,
+                status: 'skipped',
+                reason: 'File changed after scan (SHA-256 mismatch); skipped for safety.',
+              });
+              continue;
+            }
+            await standaloneApi.deleteItems('local_internal', null, [t.path], Boolean(payload.permanent));
+            cleanedPaths.push(t.path);
+            reclaimedBytes += size;
+            outcomes.push({ itemPath: t.path, status: 'succeeded', bytesProcessed: size });
+          } catch (err) {
+            outcomes.push({
+              itemPath: t.path,
+              status: 'failed',
+              reason: err instanceof Error ? err.message : 'Cleanup failed.',
+            });
           }
-        ),
-      () => standaloneApi.scanDuplicates(payload)
+        }
+        return { outcomes, cleanedPaths, skippedPaths, reclaimedBytes };
+      }
     ),
 
   compareFiles: (payload: {
@@ -1554,13 +1633,135 @@ export const api = {
         }),
       () => standaloneApi.createBackup(payload)
     ),
-  restoreBackup: (id: string) =>
+  getBackupRecoveryState: () =>
+    withFallback(
+      () => request<BackupRecoveryState>('/api/backups/recovery-state'),
+      async (): Promise<BackupRecoveryState> => ({
+        hasPendingRecovery: false,
+        message: 'No pending restore recovery journal in standalone mode.',
+      })
+    ),
+  verifyBackup: (id: string) =>
     withFallback(
       () =>
-        request<{ restoredScopes: string[]; integrityVerified: boolean }>(
-          `/api/backups/${encodeURIComponent(id)}/restore`,
+        request<{ report: BackupVerificationReport }>(
+          `/api/backups/${encodeURIComponent(id)}/verify`,
           { method: 'POST' }
         ),
+      async (): Promise<{ report: BackupVerificationReport }> => {
+        const { backups } = await standaloneApi.getBackups();
+        const rec = backups.find((b: BackupRecord) => b.id === id);
+        const now = Date.now();
+        if (!rec) {
+          return {
+            report: {
+              backupId: id,
+              filename: '',
+              verifiedAt: now,
+              status: 'invalid',
+              manifestVersion: null,
+              archiveSizeBytes: 0,
+              archiveSha256: null,
+              expectedArchiveSha256: null,
+              payloadSha256: null,
+              expectedPayloadSha256: null,
+              includedScopes: [],
+              checks: [
+                {
+                  check: 'backup_record_exists',
+                  status: 'failed',
+                  detail: 'Backup record not found in standalone storage.',
+                },
+              ],
+              issues: ['Backup record not found.'],
+            },
+          };
+        }
+        return {
+          report: {
+            backupId: rec.id,
+            filename: rec.filename,
+            verifiedAt: now,
+            status: rec.verified ? 'valid' : 'unverified',
+            manifestVersion: rec.manifestVersion,
+            archiveSizeBytes: rec.sizeBytes,
+            archiveSha256: rec.sha256,
+            expectedArchiveSha256: rec.sha256,
+            payloadSha256: null,
+            expectedPayloadSha256: null,
+            includedScopes: rec.includedScopes,
+            checks: [
+              {
+                check: 'backup_record_exists',
+                status: 'passed',
+                detail: `Located standalone backup ${rec.filename}.`,
+              },
+              {
+                check: 'archive_sha256',
+                status: rec.verified ? 'passed' : 'unverified',
+                detail: rec.verified
+                  ? 'Standalone backup digest recorded at creation time.'
+                  : 'Checksum unverified.',
+              },
+            ],
+            issues: [],
+          },
+        };
+      }
+    ),
+  previewBackupRestore: (id: string) =>
+    withFallback(
+      () =>
+        request<{ preview: BackupRestorePreview }>(
+          `/api/backups/${encodeURIComponent(id)}/preview`,
+          { method: 'POST' }
+        ),
+      async (): Promise<{ preview: BackupRestorePreview }> => {
+        const { report } = await api.verifyBackup(id);
+        return {
+          preview: {
+            backupId: id,
+            filename: report.filename,
+            destination: 'Standalone Local App Configuration',
+            verification: report,
+            canRestore: report.status === 'valid',
+            estimatedRestoreBytes: report.archiveSizeBytes,
+            summary: {
+              creates: 0,
+              replacements: report.includedScopes.length,
+              skips: 0,
+              conflicts: 0,
+            },
+            items: report.includedScopes.map((scope) => ({
+              scope,
+              action: 'replace',
+              incomingCount: 1,
+              existingCount: 1,
+              detail: `Will replace local ${scope} settings with backup contents.`,
+            })),
+            destructiveWarning:
+              'Restoring will overwrite matching local app settings and bookmarks.',
+          },
+        };
+      }
+    ),
+  restoreBackup: (id: string, confirmOverwrite = true) =>
+    withFallback<{
+      restoredScopes: string[];
+      integrityVerified: boolean;
+      preRestoreSnapshotPath?: string | null;
+      recoveryState?: BackupRecoveryState;
+    }>(
+      () =>
+        request<{
+          restoredScopes: string[];
+          integrityVerified: boolean;
+          preRestoreSnapshotPath?: string | null;
+          recoveryState?: BackupRecoveryState;
+        }>(`/api/backups/${encodeURIComponent(id)}/restore`, {
+          method: 'POST',
+          body: JSON.stringify({ confirmOverwrite }),
+        }),
       () => standaloneApi.restoreBackup(id)
     ),
   deleteBackup: (id: string) =>
@@ -1641,13 +1842,46 @@ export const api = {
     withFallback(
       () =>
         request<{
+          journalId?: string;
           renamed: Array<{ from: string; to: string }>;
           undoOperations: Array<{ sourcePath: string; newName: string }>;
+          outcomes?: OperationItemOutcome[];
         }>('/api/tools/batch-rename', {
           method: 'POST',
           body: JSON.stringify({ operations }),
         }),
       () => standaloneToolsApi.toolsBatchRename(operations)
+    ),
+
+  toolsBatchRenameJournal: () =>
+    withFallback(
+      () =>
+        request<{
+          journal: {
+            id: string;
+            createdAt: number;
+            status: 'applied' | 'undone' | 'failed';
+            entries: Array<{ fromPath: string; toPath: string; sizeAfter?: number; mtimeAfter?: number }>;
+          } | null;
+        }>('/api/tools/batch-rename/journal'),
+      async () => ({ journal: null })
+    ),
+
+  toolsBatchRenameUndo: (journalId?: string) =>
+    withFallback(
+      () =>
+        request<{
+          journalId: string;
+          reverted: Array<{ from: string; to: string }>;
+          skipped: Array<{ path: string; reason: string }>;
+          outcomes: OperationItemOutcome[];
+        }>('/api/tools/batch-rename/undo', {
+          method: 'POST',
+          body: JSON.stringify({ journalId }),
+        }),
+      async () => {
+        throw new Error('Use the in-session Undo button in standalone mode.');
+      }
     ),
 
   toolsComputeChecksums: (paths: string[], algorithms: Array<'md5' | 'sha1' | 'sha256' | 'sha512'>) =>
@@ -1659,12 +1893,385 @@ export const api = {
             name: string;
             size: number;
             hashes: Partial<Record<'md5' | 'sha1' | 'sha256' | 'sha512', string>>;
+            error?: string;
+            securityWarnings?: string[];
           }>;
         }>('/api/tools/checksum', {
           method: 'POST',
           body: JSON.stringify({ paths, algorithms }),
         }),
       () => standaloneToolsApi.toolsComputeChecksums(paths, algorithms)
+    ),
+
+  toolsGenerateIntegrityManifest: (
+    paths: string[],
+    format: 'sha256sums' | 'zmanager_json' = 'sha256sums',
+    algorithm: 'md5' | 'sha1' | 'sha256' | 'sha512' = 'sha256'
+  ) =>
+    withFallback(
+      () =>
+        request<{
+          format: 'sha256sums' | 'zmanager_json';
+          algorithm: 'md5' | 'sha1' | 'sha256' | 'sha512';
+          manifestText: string;
+          entryCount: number;
+          skippedErrors: Array<{ path: string; error: string }>;
+          securityWarning: string | null;
+        }>('/api/tools/checksum/manifest/generate', {
+          method: 'POST',
+          body: JSON.stringify({ paths, format, algorithm }),
+        }),
+      async () => {
+        const res = await standaloneToolsApi.toolsComputeChecksums(paths, [algorithm]);
+        const valid = res.results
+          .filter((r) => Boolean(r.hashes[algorithm]))
+          .map((r) => ({ path: r.path, hash: r.hashes[algorithm]!, size: r.size }));
+        const manifestText =
+          format === 'zmanager_json'
+            ? formatJsonIntegrityManifest(valid, algorithm)
+            : formatSha256SumsManifest(valid, algorithm);
+        return {
+          format,
+          algorithm,
+          manifestText,
+          entryCount: valid.length,
+          skippedErrors: [],
+          securityWarning: getAlgorithmSecurityWarning(algorithm),
+        };
+      }
+    ),
+
+  toolsVerifyIntegrityManifest: (
+    manifestText: string,
+    baseDir = '',
+    defaultAlgorithm: 'md5' | 'sha1' | 'sha256' | 'sha512' = 'sha256'
+  ) =>
+    withFallback(
+      () =>
+        request<{ report: IntegrityManifestVerificationReport }>('/api/tools/checksum/manifest/verify', {
+          method: 'POST',
+          body: JSON.stringify({ manifestText, baseDir, defaultAlgorithm }),
+        }),
+      async (): Promise<{ report: IntegrityManifestVerificationReport }> => {
+        const parsed = parseIntegrityManifest(manifestText, defaultAlgorithm);
+        const items: IntegrityManifestVerificationReport['items'] = [];
+        let verifiedCount = 0;
+        let changedCount = 0;
+        let missingCount = 0;
+        let unreadableCount = 0;
+        let malformedCount = 0;
+        for (const row of parsed.rows) {
+          if (row.malformedReason || !row.safePath) {
+            malformedCount++;
+            items.push({
+              path: row.rawPath,
+              algorithm: row.algorithm,
+              expectedHash: row.expectedHash,
+              actualHash: null,
+              status: 'malformed',
+              reason: row.malformedReason || 'Malformed entry.',
+            });
+            continue;
+          }
+          const fullRel = baseDir ? `${baseDir.replace(/\/+$/, '')}/${row.safePath}` : row.safePath;
+          try {
+            const check = await standaloneToolsApi.toolsComputeChecksums([fullRel], [row.algorithm]);
+            const actual = check.results[0]?.hashes?.[row.algorithm];
+            if (!actual) {
+              unreadableCount++;
+              items.push({
+                path: fullRel,
+                algorithm: row.algorithm,
+                expectedHash: row.expectedHash,
+                actualHash: null,
+                status: 'unreadable',
+                reason: 'Could not compute digest for file.',
+              });
+            } else if (actual.toLowerCase() === row.expectedHash.toLowerCase()) {
+              verifiedCount++;
+              items.push({
+                path: fullRel,
+                algorithm: row.algorithm,
+                expectedHash: row.expectedHash,
+                actualHash: actual,
+                status: 'verified',
+              });
+            } else {
+              changedCount++;
+              items.push({
+                path: fullRel,
+                algorithm: row.algorithm,
+                expectedHash: row.expectedHash,
+                actualHash: actual,
+                status: 'changed',
+                reason: 'Checksum mismatch (file modified).',
+              });
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'File missing.';
+            if (msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('does not exist')) {
+              missingCount++;
+              items.push({
+                path: fullRel,
+                algorithm: row.algorithm,
+                expectedHash: row.expectedHash,
+                actualHash: null,
+                status: 'missing',
+                reason: msg,
+              });
+            } else {
+              unreadableCount++;
+              items.push({
+                path: fullRel,
+                algorithm: row.algorithm,
+                expectedHash: row.expectedHash,
+                actualHash: null,
+                status: 'unreadable',
+                reason: msg,
+              });
+            }
+          }
+        }
+        const overallStatus: IntegrityManifestVerificationReport['overallStatus'] =
+          items.length > 0 && verifiedCount === items.length
+            ? 'verified'
+            : verifiedCount > 0
+            ? 'partially_verified'
+            : 'failed';
+        return {
+          report: {
+            verifiedAt: Date.now(),
+            format: parsed.format,
+            totalEntries: items.length,
+            verifiedCount,
+            changedCount,
+            missingCount,
+            unreadableCount,
+            malformedCount,
+            overallStatus,
+            items,
+          },
+        };
+      }
+    ),
+
+  toolsHexSearch: (relPath: string, query: string, mode: 'hex' | 'ascii' = 'hex', maxMatches = 50) =>
+    withFallback(
+      () =>
+        request<{
+          path: string;
+          query: string;
+          mode: 'hex' | 'ascii';
+          fileSize: number;
+          bytesScanned: number;
+          truncated: boolean;
+          matches: Array<{ offset: number; offsetHex: string }>;
+        }>('/api/tools/hex-search', {
+          method: 'POST',
+          body: JSON.stringify({ path: relPath, query, mode, maxMatches }),
+        }),
+      async () => {
+        const needle = parseHexSearchQuery(query, mode);
+        const raw = await standaloneApi.readRawFileData('local_internal', null, relPath);
+        const bytes =
+          raw.base64 !== undefined
+            ? standaloneBase64ToBytes(raw.base64)
+            : raw.text !== undefined
+            ? new TextEncoder().encode(raw.text)
+            : new Uint8Array(0);
+        const offsets = searchBytesInBuffer(bytes, needle, maxMatches);
+        return {
+          path: relPath,
+          query,
+          mode,
+          fileSize: bytes.length,
+          bytesScanned: bytes.length,
+          truncated: false,
+          matches: offsets.map((offset) => ({
+            offset,
+            offsetHex: `0x${offset.toString(16).toUpperCase().padStart(8, '0')}`,
+          })),
+        };
+      }
+    ),
+
+  toolsFileSafetyCheck: (relPath: string) =>
+    withFallback(
+      () =>
+        request<{ report: FileSafetyReport }>('/api/tools/safety-check', {
+          method: 'POST',
+          body: JSON.stringify({ path: relPath }),
+        }),
+      async () => {
+        const raw = await standaloneApi.readRawFileData('local_internal', null, relPath);
+        const bytes =
+          raw.base64 !== undefined
+            ? standaloneBase64ToBytes(raw.base64)
+            : raw.text !== undefined
+            ? new TextEncoder().encode(raw.text)
+            : new Uint8Array(0);
+        const fileName = relPath.split('/').pop() || relPath;
+        const report = analyzeFileSafetyBuffer({
+          path: relPath,
+          name: fileName,
+          size: bytes.length,
+          headBytes: bytes,
+        });
+        return { report };
+      }
+    ),
+
+  toolsDeviceInfo: async (): Promise<{ report: DeviceDiagnosticsReport }> => {
+    const r = getNativeDeviceDiagnostics();
+    if (r && r.ok) {
+      const now = r.collectedAt || Date.now();
+      const wholeDeviceMem = r.memory?.find((m) => m.scope === 'whole_device') || null;
+      const appProcessMem = r.memory?.find((m) => m.scope === 'app_process') || null;
+      return {
+        report: {
+          collectedAt: now,
+          platform: 'android_native',
+          privacyNotice:
+            r.privacyNote ||
+            'Privacy-safe diagnostics: IMEI, hardware serial numbers, SIM/IMSI, MAC addresses, and advertising IDs are never collected.',
+          os: {
+            name: 'Android',
+            version: r.osLabel || 'Android',
+            apiLevel: typeof r.androidApiLevel === 'number' ? r.androidApiLevel : null,
+            manufacturer: null,
+            model: r.deviceModel || null,
+            supportedAbis: Array.isArray(r.supportedAbis) ? r.supportedAbis.map(String) : [],
+          },
+          app: {
+            name: 'ZManager',
+            versionName: r.appVersion || '2.6.0',
+            versionCode: typeof r.appVersionCode === 'number' ? r.appVersionCode : 22,
+            buildType: 'android',
+          },
+          memory: {
+            deviceTotalBytes: wholeDeviceMem ? wholeDeviceMem.totalBytes : null,
+            deviceAvailableBytes: wholeDeviceMem ? wholeDeviceMem.availableBytes : null,
+            deviceLowMemory:
+              typeof wholeDeviceMem?.lowMemory === 'boolean' ? wholeDeviceMem.lowMemory : null,
+            appProcessUsedBytes: appProcessMem ? appProcessMem.usedBytes : null,
+            appProcessMaxBytes: appProcessMem ? appProcessMem.totalBytes : null,
+            scopeLabel: 'Whole-device RAM (ActivityManager) + App JVM Heap (Runtime).',
+          },
+          storageVolumes: Array.isArray(r.volumes)
+            ? r.volumes.map((v) => ({
+                id: v.id,
+                label: v.label,
+                scope: v.scope === 'whole_volume' ? 'whole_volume' : 'app_accessible',
+                totalBytes: v.totalBytes ?? null,
+                freeBytes: v.freeBytes ?? null,
+                usedBytes: v.usedBytes ?? null,
+                isEstimated: v.scope !== 'whole_volume',
+                note: v.note,
+              }))
+            : [],
+          permissions: Array.isArray(r.permissions)
+            ? r.permissions.map((p) => ({
+                name: p.name,
+                status:
+                  p.status === 'granted' || p.status === 'denied' || p.status === 'not_applicable'
+                    ? p.status
+                    : 'unknown',
+                detail: p.detail,
+              }))
+            : [],
+          connectivity: {
+            online: Boolean(r.network?.connected ?? true),
+            type: r.network?.type || 'Unknown',
+            metered: typeof r.network?.isMetered === 'boolean' ? r.network.isMetered : null,
+          },
+        },
+      };
+    }
+    return withFallback(
+      () => request<{ report: DeviceDiagnosticsReport }>('/api/tools/device-info'),
+      async (): Promise<{ report: DeviceDiagnosticsReport }> => {
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        return {
+          report: {
+            collectedAt: Date.now(),
+            platform: Capacitor.isNativePlatform() ? 'android_native' : 'web_standalone',
+            privacyNotice:
+              'Privacy-safe diagnostics: IMEI, hardware serial numbers, SIM/IMSI, MAC addresses, and advertising IDs are never collected.',
+            os: {
+              name: nav?.platform || 'Web Browser',
+              version: 'Browser Runtime',
+              apiLevel: null,
+              manufacturer: null,
+              model: 'Browser Runtime (User-Agent Masked)',
+              supportedAbis: [],
+            },
+            app: {
+              name: 'ZManager',
+              versionName: '2.6.0',
+              versionCode: 22,
+              buildType: 'standalone',
+            },
+            memory: {
+              deviceTotalBytes: null,
+              deviceAvailableBytes: null,
+              deviceLowMemory: null,
+              appProcessUsedBytes: null,
+              appProcessMaxBytes: null,
+              scopeLabel: 'Browser runtime does not expose whole-device physical RAM accurately.',
+            },
+            storageVolumes: [],
+            permissions: [],
+            connectivity: {
+              online: nav ? Boolean(nav.onLine) : true,
+              type: nav && 'onLine' in nav ? (nav.onLine ? 'Online (Browser)' : 'Offline') : 'Unknown',
+              metered: null,
+            },
+          },
+        };
+      }
+    );
+  },
+
+  toolsNetworkDiagnostics: (options?: { probeRemoteCloud?: boolean }) =>
+    withFallback(
+      () =>
+        request<{ report: NetworkDiagnosticsReport }>('/api/tools/network-diagnostics', {
+          method: 'POST',
+          body: JSON.stringify({ probeRemoteCloud: options?.probeRemoteCloud !== false }),
+        }),
+      async (): Promise<{ report: NetworkDiagnosticsReport }> => {
+        const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+        const now = Date.now();
+        return {
+          report: {
+            checkedAt: now,
+            redactionPolicy:
+              'Strict secret redaction active: tokens, cookies, passwords, and signed URL parameters are never included.',
+            probes: [
+              {
+                id: 'browser_connectivity',
+                label: 'Device Network Interface',
+                kind: 'backend',
+                status: online ? 'healthy' : 'offline',
+                latencyMs: 0,
+                summary: online
+                  ? 'Operating in standalone on-device mode; network interface reports online.'
+                  : 'Device reports offline.',
+                checkedAt: now,
+              },
+              {
+                id: 'lan_share',
+                label: 'Local Wi-Fi LAN Share Server',
+                kind: 'lan_share',
+                status: 'inactive',
+                latencyMs: 0,
+                summary: 'LAN Share server is stopped (diagnostics never auto-start network servers).',
+                checkedAt: now,
+              },
+            ],
+          },
+        };
+      }
     ),
 
   toolsSplitFile: (payload: {
@@ -1743,6 +2350,8 @@ export const api = {
             actualExtension: string;
             extensionMismatch: boolean;
             isBinary: boolean;
+            polyglotSuspicion?: string | null;
+            isExecutableOrScript?: boolean;
             note?: string;
           };
           hexDump: Array<{ offset: string; hex: string; ascii: string }>;
@@ -2031,24 +2640,36 @@ export const api = {
       () => standaloneToolsApi.toolsArchiveBenchmark(relPath)
     ),
 
-  toolsAnalyzeApkPath: (relPath: string) =>
+  toolsAnalyzeApkPath: (
+    relPath: string,
+    options?: { trustedPublisherSha256?: string; deviceSdk?: number; deviceAbis?: string[] }
+  ) =>
     withFallback(
       () =>
         request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
           '/api/tools/apk/analyze',
           {
             method: 'POST',
-            body: JSON.stringify({ path: relPath }),
+            body: JSON.stringify({ path: relPath, ...options }),
           }
         ),
       () => standaloneToolsApi.toolsAnalyzeApkPath(relPath)
     ),
 
-  toolsAnalyzeApkUpload: (file: File) =>
+  toolsAnalyzeApkUpload: (
+    file: File,
+    options?: { trustedPublisherSha256?: string; deviceSdk?: number }
+  ) =>
     withFallback(
       () => {
         const fd = new FormData();
         fd.append('apk', file);
+        if (options?.trustedPublisherSha256) {
+          fd.append('trustedPublisherSha256', options.trustedPublisherSha256);
+        }
+        if (options?.deviceSdk !== undefined) {
+          fd.append('deviceSdk', String(options.deviceSdk));
+        }
         return request<{ report: import('../../server/lib/apkAnalyzerService').ApkAnalysisReport }>(
           '/api/tools/apk/analyze-upload',
           {

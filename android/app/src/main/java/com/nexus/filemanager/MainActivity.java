@@ -1962,5 +1962,29 @@ public class MainActivity extends BridgeActivity {
                 return errorJson("LAN_STATUS_FAILED", "Unable to query LAN Share status.");
             }
         }
+
+        /* ==================== Part 5: Privacy-Safe Device Info & Confirmed APK Install ==================== */
+
+        @JavascriptInterface
+        public String getDeviceDiagnostics() {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            return DeviceDiagnosticsManager.collectDiagnostics(getApplicationContext()).toString();
+        }
+
+        @JavascriptInterface
+        public String installApkWithConfirmation(String pathOrUri) {
+            if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
+            if (pathOrUri == null || !pathOrUri.trim().toLowerCase().endsWith(".apk")) {
+                return errorJson("INVALID_APK", "Only .apk files can be handed to the Android system Package Installer.");
+            }
+            try {
+                Uri contentUri = resolveShareableContentUri(pathOrUri);
+                return ApkInspector.launchSystemApkInstaller(MainActivity.this, contentUri).toString();
+            } catch (SecurityException sec) {
+                return errorJson("PERMISSION_DENIED", "Access to the requested APK was denied.");
+            } catch (Exception e) {
+                return errorJson("INSTALL_LAUNCH_FAILED", "Unable to launch Android Package Installer for this APK.");
+            }
+        }
     }
 }

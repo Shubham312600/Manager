@@ -1,6 +1,7 @@
 package com.nexus.filemanager;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -9,19 +10,27 @@ import android.content.pm.ProviderInfo;
 import android.content.pm.ServiceInfo;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
+import android.net.Uri;
 import android.os.Build;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.security.MessageDigest;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
  * Native Android APK archive inspector backed by PackageManager.getPackageArchiveInfo.
  * Reads package metadata, SDK targets, requested permissions, exported components,
- * and X.509 signing certificate fingerprints without executing or installing the APK.
+ * ABI compatibility, and X.509 signing certificate fingerprints without executing the APK.
  */
 public final class ApkInspector {
     private ApkInspector() {}
@@ -71,15 +80,33 @@ public final class ApkInspector {
                 : pkgInfo.versionCode;
             result.put("versionCode", versionCode);
 
+            int minSdk = 0;
             if (appInfo != null) {
                 CharSequence label = pm.getApplicationLabel(appInfo);
                 result.put("appLabel", label != null ? label.toString() : pkgInfo.packageName);
                 result.put("targetSdkVersion", appInfo.targetSdkVersion);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    result.put("minSdkVersion", appInfo.minSdkVersion);
+                    minSdk = appInfo.minSdkVersion;
+                    result.put("minSdkVersion", minSdk);
                 }
                 result.put("debuggable", (appInfo.flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0);
             }
+
+            String[] apkAbis = extractApkAbis(apkFile);
+            JSONArray abisArr = new JSONArray();
+            for (String abi : apkAbis) {
+                abisArr.put(abi);
+            }
+            result.put("nativeAbis", abisArr);
+            result.put(
+                "deviceCompatibility",
+                DeviceDiagnosticsManager.evaluateApkCompatibility(
+                    Build.VERSION.SDK_INT,
+                    Build.SUPPORTED_ABIS,
+                    minSdk,
+                    apkAbis
+                )
+            );
 
             JSONArray permsArr = new JSONArray();
             if (pkgInfo.requestedPermissions != null) {
@@ -133,6 +160,12 @@ public final class ApkInspector {
                 }
             }
             result.put("certificates", certsArr);
+            result.put(
+                "signatureVerificationNote",
+                certsArr.length() > 0
+                    ? "Signing certificates parsed by Android PackageManager. System installer performs full signature enforcement on install."
+                    : "No signing certificates returned by PackageManager for this APK."
+            );
             return result;
         } catch (Exception e) {
             try {
@@ -142,6 +175,69 @@ public final class ApkInspector {
             } catch (Exception ignored) {}
             return result;
         }
+    }
+
+    /**
+     * Pure deterministic validation helper for system APK installer handoff arguments.
+     * Returns an error code string when invalid, or null when arguments are acceptable.
+     */
+    public static String validateInstallerLaunchArgs(Context context, Uri contentUri) {
+        if (context == null || contentUri == null) {
+            return "INVALID_URI";
+        }
+        return null;
+    }
+
+    /**
+     * Launches Android's standard system APK installer confirmation screen.
+     * Never attempts silent installation.
+     */
+    public static JSONObject launchSystemApkInstaller(Context context, Uri contentUri) {
+        JSONObject result = new JSONObject();
+        try {
+            String validationError = validateInstallerLaunchArgs(context, contentUri);
+            if (validationError != null) {
+                result.put("ok", false);
+                result.put("errorCode", validationError);
+                result.put("error", "Valid scoped APK content URI is required.");
+                return result;
+            }
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(installIntent);
+            result.put("ok", true);
+            result.put("note", "Handed off to Android system Package Installer for explicit user confirmation.");
+            return result;
+        } catch (Exception e) {
+            try {
+                result.put("ok", false);
+                result.put("errorCode", "INSTALL_LAUNCH_FAILED");
+                result.put("error", "Unable to open Android system APK installer.");
+            } catch (Exception ignored) {}
+            return result;
+        }
+    }
+
+    private static String[] extractApkAbis(File apkFile) {
+        Set<String> abis = new HashSet<>();
+        try (ZipFile zf = new ZipFile(apkFile)) {
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            int count = 0;
+            while (entries.hasMoreElements() && count < 10000) {
+                count++;
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                if (name != null && name.startsWith("lib/") && name.endsWith(".so")) {
+                    String[] parts = name.split("/");
+                    if (parts.length >= 3 && parts[1].length() > 0) {
+                        abis.add(parts[1]);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        List<String> list = new ArrayList<>(abis);
+        return list.toArray(new String[0]);
     }
 
     @SuppressWarnings("deprecation")

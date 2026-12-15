@@ -21,13 +21,21 @@ import {
 import { useFirebase } from '../context/FirebaseContext';
 import { api } from '../lib/api';
 import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/format';
+import {
+  clusterSimilarImagesByDHash,
+  computeDHashFromBrowserBlob,
+  type PerceptualImageCandidate,
+} from '../lib/perceptualHashEngine';
+import { emitStorageMutation, subscribeStorageMutation } from '../lib/part5OperationLifecycle';
 import type {
   BookmarkEntry,
-  DuplicateGroup,
+  DuplicateScanReport,
   FavoriteEntry,
   FileCompareResult,
   OperationRecord,
   RecycleBinEntry,
+  SimilarImageGroup,
+  SimilarImageItem,
   StorageAnalysisReport,
   StorageItem,
   StorageProviderId,
@@ -356,21 +364,33 @@ export const RecycleBinView: React.FC<{
   );
 };
 
-/* ==================== DUPLICATE FINDER VIEW (Spec §15) ==================== */
+/* ==================== DUPLICATE FINDER VIEW (Part 5: Exact SHA-256 + dHash Similar Images) ==================== */
+
+const SIMILAR_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif']);
 
 export const DuplicateFinderView: React.FC<{
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onChanged: () => void;
-}> = ({ onNotify, onChanged }) => {
+  onCompareFiles?: (leftPath: string, rightPath: string) => void;
+}> = ({ onNotify, onChanged, onCompareFiles }) => {
+  const [mode, setMode] = useState<'exact' | 'similar'>('exact');
   const [scopePath, setScopePath] = useState('');
   const [excludeExts, setExcludeExts] = useState('');
+  const [includeZeroByte, setIncludeZeroByte] = useState(true);
   const [scanning, setScanning] = useState(false);
-  const [result, setResult] = useState<{
-    scannedFiles: number;
-    groups: DuplicateGroup[];
-    totalWastedBytes: number;
-  } | null>(null);
+  const [result, setResult] = useState<DuplicateScanReport | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+
+  // Perceptual dHash Similar Images state (manual review only — never auto-deletes)
+  const [maxHammingDistance, setMaxHammingDistance] = useState(10);
+  const [similarScanning, setSimilarScanning] = useState(false);
+  const [similarGroups, setSimilarGroups] = useState<SimilarImageGroup[]>([]);
+  const [similarMeta, setSimilarMeta] = useState<{
+    scannedImages: number;
+    skippedImages: number;
+    errors: Array<{ path: string; reason: string }>;
+  } | null>(null);
+  const [selectedSimilarPaths, setSelectedSimilarPaths] = useState<Set<string>>(new Set());
 
   const runScan = async (silent = false) => {
     setScanning(true);
@@ -379,7 +399,11 @@ export const DuplicateFinderView: React.FC<{
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const res = await api.scanDuplicates({ scopePath, excludeExtensions: exts });
+      const res = await api.scanDuplicates({
+        scopePath,
+        excludeExtensions: exts,
+        includeZeroByte,
+      });
       setResult(res);
       setSelectedPaths(new Set());
       if (!silent) {
@@ -395,6 +419,68 @@ export const DuplicateFinderView: React.FC<{
     }
   };
 
+  const runSimilarImageScan = async () => {
+    setSimilarScanning(true);
+    setSelectedSimilarPaths(new Set());
+    try {
+      const searchRes = await api.search({
+        providerId: 'local_internal',
+        accountId: null,
+        basePath: scopePath.trim(),
+        q: '',
+        showHidden: false,
+      });
+      const candidates = (searchRes.results || [])
+        .filter((item) => !item.isDirectory && item.size > 0 && item.size <= 25 * 1024 * 1024)
+        .filter((item) => SIMILAR_IMAGE_EXTS.has((item.extension || '').toLowerCase()))
+        .slice(0, 120);
+
+      const hashedItems: PerceptualImageCandidate[] = [];
+      const errors: Array<{ path: string; reason: string }> = [];
+      let skipped = 0;
+
+      for (const item of candidates) {
+        try {
+          const blob = await api.readRawFileBlob('local_internal', null, item.path);
+          const { dHashHex, width, height } = await computeDHashFromBrowserBlob(blob);
+          const lastSlash = item.path.lastIndexOf('/');
+          hashedItems.push({
+            path: item.path,
+            parentPath: lastSlash >= 0 ? item.path.slice(0, lastSlash) : '',
+            name: item.name,
+            size: item.size,
+            modifiedAt: item.modifiedAt,
+            dHashHex,
+            width,
+            height,
+          });
+        } catch (err) {
+          skipped++;
+          errors.push({
+            path: item.path,
+            reason: err instanceof Error ? err.message : 'Unable to decode image for dHash.',
+          });
+        }
+      }
+
+      const groups = clusterSimilarImagesByDHash(hashedItems, maxHammingDistance);
+      setSimilarGroups(groups);
+      setSimilarMeta({
+        scannedImages: hashedItems.length,
+        skippedImages: skipped,
+        errors,
+      });
+      onNotify(
+        `Hashed ${hashedItems.length} image(s) via 64-bit dHash · Found ${groups.length} visually similar group(s) for manual review`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Similar-image scan failed.', 'error');
+    } finally {
+      setSimilarScanning(false);
+    }
+  };
+
   useEffect(() => {
     runScan(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -404,22 +490,56 @@ export const DuplicateFinderView: React.FC<{
     if (!result) return;
     const next = new Set<string>();
     for (const g of result.groups) {
-      // Keep the first copy safe, select all additional duplicates
       g.files.slice(1).forEach((f) => next.add(f.path));
     }
     setSelectedPaths(next);
   };
 
   const handleRecycleSelected = async () => {
-    if (selectedPaths.size === 0) return;
+    if (selectedPaths.size === 0 || !result) return;
+    const targets: Array<{ path: string; expectedSha256: string; keepSurvivorPath?: string }> = [];
+    for (const g of result.groups) {
+      const survivor = g.files.find((f) => !selectedPaths.has(f.path))?.path;
+      for (const f of g.files) {
+        if (selectedPaths.has(f.path)) {
+          targets.push({
+            path: f.path,
+            expectedSha256: g.sha256,
+            keepSurvivorPath: survivor,
+          });
+        }
+      }
+    }
     try {
-      await api.deleteItems('local_internal', null, Array.from(selectedPaths), false);
+      const cleanup = await api.cleanupDuplicates({ targets, permanent: false });
+      const skippedNote =
+        cleanup.skippedPaths.length > 0
+          ? ` · Skipped ${cleanup.skippedPaths.length} modified file(s) for safety`
+          : '';
       onNotify(
-        `Moved ${selectedPaths.size} duplicate file(s) to Recycle Bin (recoverable)`,
+        `Revalidated & moved ${cleanup.cleanedPaths.length} duplicate(s) to Recycle Bin (${formatBytes(cleanup.reclaimedBytes)})${skippedNote}`,
         'success'
       );
+      emitStorageMutation('duplicates_cleanup');
       onChanged();
-      await runScan();
+      await runScan(true);
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handleRecycleSimilarSelected = async () => {
+    if (selectedSimilarPaths.size === 0) return;
+    try {
+      await api.deleteItems('local_internal', null, Array.from(selectedSimilarPaths), false);
+      onNotify(
+        `Moved ${selectedSimilarPaths.size} reviewed similar image(s) to Recycle Bin (recoverable)`,
+        'success'
+      );
+      emitStorageMutation('similar_images_cleanup');
+      setSelectedSimilarPaths(new Set());
+      onChanged();
+      await runSimilarImageScan();
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -430,29 +550,63 @@ export const DuplicateFinderView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50">
-            Duplicate Finder
+            Duplicate & Similar Media Finder
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Verifies byte-identical files using size pre-filtering followed by streaming SHA-256
-            cryptographic hashing. Never deletes automatically.
+            Exact byte-identical detection via size + partial fingerprint + streaming SHA-256, plus
+            64-bit perceptual dHash for visually similar images. Never deletes automatically.
           </p>
         </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => (mode === 'exact' ? runScan(false) : runSimilarImageScan())}
+            disabled={scanning || similarScanning}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
+          >
+            <Search className="w-4 h-4" />
+            {mode === 'exact'
+              ? scanning
+                ? 'Hashing Files...'
+                : 'Scan Exact Duplicates'
+              : similarScanning
+              ? 'Computing dHash...'
+              : 'Scan Similar Images'}
+          </button>
+        </div>
+      </div>
+
+      {/* Mode Switcher */}
+      <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1 gap-1">
         <button
           type="button"
-          onClick={() => runScan(false)}
-          disabled={scanning}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
+          onClick={() => setMode('exact')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+            mode === 'exact'
+              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-sky-400 shadow-xs'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
         >
-          <Search className="w-4 h-4" />
-          {scanning ? 'Hashing Files...' : 'Scan for Duplicates'}
+          Exact Duplicates (SHA-256)
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('similar')}
+          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+            mode === 'similar'
+              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-sky-400 shadow-xs'
+              : 'text-slate-600 dark:text-slate-300'
+          }`}
+        >
+          Similar Images (64-bit dHash · Manual Review)
         </button>
       </div>
 
       {/* Scan Controls */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4 grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
         <div>
           <label htmlFor="dup-scope" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-            Folder Scope (leave blank for entire Internal Storage)
+            Folder Scope (blank = entire Internal Storage)
           </label>
           <input
             id="dup-scope"
@@ -463,116 +617,283 @@ export const DuplicateFinderView: React.FC<{
             className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
           />
         </div>
-        <div>
-          <label htmlFor="dup-exclude" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-            Exclude Extensions (comma-separated)
-          </label>
-          <input
-            id="dup-exclude"
-            type="text"
-            value={excludeExts}
-            onChange={(e) => setExcludeExts(e.target.value)}
-            placeholder="e.g. tmp, log, bak"
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
-          />
-        </div>
+        {mode === 'exact' ? (
+          <>
+            <div>
+              <label htmlFor="dup-exclude" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Exclude Extensions (comma-separated)
+              </label>
+              <input
+                id="dup-exclude"
+                type="text"
+                value={excludeExts}
+                onChange={(e) => setExcludeExts(e.target.value)}
+                placeholder="e.g. tmp, log, bak"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer pb-2">
+              <input
+                type="checkbox"
+                checked={includeZeroByte}
+                onChange={(e) => setIncludeZeroByte(e.target.checked)}
+                className="w-4 h-4 rounded accent-blue-600"
+              />
+              Include 0-byte empty file groups
+            </label>
+          </>
+        ) : (
+          <div className="md:col-span-2">
+            <label htmlFor="dhash-threshold" className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Max dHash Hamming Distance: {maxHammingDistance} / 64 (lower = stricter visual match)
+            </label>
+            <input
+              id="dhash-threshold"
+              type="range"
+              min={2}
+              max={18}
+              value={maxHammingDistance}
+              onChange={(e) => setMaxHammingDistance(Number(e.target.value))}
+              className="w-full accent-blue-600"
+            />
+          </div>
+        )}
       </div>
 
-      {/* Results Summary */}
-      {result && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] px-5 py-4">
-          <div className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
-            <span className="font-semibold">{result.groups.length} duplicate group(s)</span> across{' '}
-            {result.scannedFiles} scanned files · Estimated recoverable space:{' '}
-            <span className="font-semibold text-blue-600 dark:text-blue-400">
-              {formatBytes(result.totalWastedBytes)}
-            </span>
-          </div>
-          {result.groups.length > 0 && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleSelectExtras}
-                className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                Select Extra Copies (Keep 1 Each)
-              </button>
-              <button
-                type="button"
-                disabled={selectedPaths.size === 0}
-                onClick={handleRecycleSelected}
-                className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-40"
-              >
-                Move Selected to Recycle Bin ({selectedPaths.size})
-              </button>
+      {mode === 'exact' ? (
+        <>
+          {/* Results Summary */}
+          {result && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] px-5 py-4">
+              <div className="text-sm text-slate-700 dark:text-slate-200 tabular-nums">
+                <span className="font-semibold">{result.groups.length} duplicate group(s)</span> across{' '}
+                {result.scannedFiles} scanned files · Estimated recoverable space:{' '}
+                <span className="font-semibold text-blue-600 dark:text-blue-400">
+                  {formatBytes(result.totalReclaimableBytes)}
+                </span>
+                {result.unknownErrors && result.unknownErrors.length > 0 && (
+                  <span className="ml-2 text-xs text-amber-600 dark:text-amber-400">
+                    · {result.unknownErrors.length} unreadable file(s) marked unknown
+                  </span>
+                )}
+              </div>
+              {result.groups.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleSelectExtras}
+                    className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Select Extra Copies (Keep 1 Each)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedPaths.size === 0}
+                    onClick={handleRecycleSelected}
+                    className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700 disabled:opacity-40"
+                  >
+                    Revalidate & Trash Selected ({selectedPaths.size})
+                  </button>
+                </div>
+              )}
             </div>
           )}
-        </div>
-      )}
 
-      {/* Groups List */}
-      {result && result.groups.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-12 text-center space-y-2">
-          <CopyCheck className="w-10 h-10 text-emerald-500 mx-auto" />
-          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            No duplicate files detected
-          </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Every file in the scanned scope has a unique SHA-256 content hash.
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {result?.groups.map((group) => (
-            <section
-              key={group.sha256}
-              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden"
-            >
-              <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-mono text-slate-600 dark:text-slate-300 truncate max-w-lg">
-                  SHA-256: {group.sha256}
-                </span>
-                <span className="text-slate-600 dark:text-slate-300 tabular-nums">
-                  {group.files.length} identical files · {formatBytes(group.size)} each ·{' '}
-                  {formatBytes(group.wastedBytes)} wasted
-                </span>
+          {/* Read Errors Disclosure */}
+          {result && result.unknownErrors && result.unknownErrors.length > 0 && (
+            <div className="rounded-2xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4" />
+                {result.unknownErrors.length} file(s) could not be read and were NOT classified as duplicates
               </div>
-              <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {group.files.map((f, idx) => (
-                  <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
-                    <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={selectedPaths.has(f.path)}
-                        onChange={() =>
-                          setSelectedPaths((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(f.path)) next.delete(f.path);
-                            else next.add(f.path);
-                            return next;
-                          })
-                        }
-                        className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {f.name}
-                          {idx === 0 && (
-                            <span className="ml-2 text-xs font-normal text-emerald-600 dark:text-emerald-400">
-                              Suggested keep
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
-                          /{f.path} · {formatDateTime(f.modifiedAt)}
-                        </div>
-                      </div>
-                    </label>
+              <ul className="list-disc pl-5 font-mono space-y-0.5 max-h-24 overflow-y-auto">
+                {result.unknownErrors.slice(0, 10).map((e) => (
+                  <li key={e.path}>
+                    /{e.path}: {e.reason}
                   </li>
                 ))}
               </ul>
-            </section>
-          ))}
+            </div>
+          )}
+
+          {/* Groups List */}
+          {result && result.groups.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-12 text-center space-y-2">
+              <CopyCheck className="w-10 h-10 text-emerald-500 mx-auto" />
+              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                No duplicate files detected
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Every readable file in the scanned scope has a unique SHA-256 content hash.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {result?.groups.map((group) => (
+                <section
+                  key={group.sha256}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden"
+                >
+                  <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-slate-600 dark:text-slate-300 truncate max-w-md">
+                        SHA-256: {group.sha256}
+                      </span>
+                      {group.size === 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-bold">
+                          0-byte empty files
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-slate-600 dark:text-slate-300 tabular-nums">
+                        {group.files.length} identical files · {formatBytes(group.size)} each ·{' '}
+                        {formatBytes(group.wastedBytes)} wasted
+                      </span>
+                      {onCompareFiles && group.files.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => onCompareFiles(group.files[0].path, group.files[1].path)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-sky-300 font-semibold hover:bg-blue-100"
+                        >
+                          <GitCompare className="w-3.5 h-3.5" />
+                          Compare
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {group.files.map((f, idx) => (
+                      <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
+                        <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedPaths.has(f.path)}
+                            onChange={() =>
+                              setSelectedPaths((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(f.path)) next.delete(f.path);
+                                else next.add(f.path);
+                                return next;
+                              })
+                            }
+                            className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {f.name}
+                              {idx === 0 && (
+                                <span className="ml-2 text-xs font-normal text-emerald-600 dark:text-emerald-400">
+                                  Suggested keep
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
+                              /{f.path} · {formatDateTime(f.modifiedAt)}
+                            </div>
+                          </div>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-sky-500/40 bg-sky-50/70 dark:bg-sky-950/30 p-4 text-xs text-sky-900 dark:text-sky-200 flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
+            <div>
+              <strong>Manual Review Required:</strong> Similar images are clustered using a bounded
+              64-bit perceptual difference hash (dHash). Visually similar photos may differ in
+              resolution, crop, or metadata — nothing is pre-selected or auto-deleted.
+            </div>
+          </div>
+
+          {similarMeta && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] px-5 py-4 text-sm">
+              <div className="text-slate-700 dark:text-slate-200 tabular-nums">
+                Hashed <strong>{similarMeta.scannedImages}</strong> image(s) · Found{' '}
+                <strong>{similarGroups.length}</strong> similar group(s)
+                {similarMeta.skippedImages > 0 ? ` · ${similarMeta.skippedImages} skipped` : ''}
+              </div>
+              {selectedSimilarPaths.size > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRecycleSimilarSelected}
+                  className="px-3.5 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-medium hover:bg-rose-700"
+                >
+                  Move Reviewed Selection to Recycle Bin ({selectedSimilarPaths.size})
+                </button>
+              )}
+            </div>
+          )}
+
+          {!similarMeta ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-10 text-center text-xs text-slate-500">
+              Click <strong>Scan Similar Images</strong> above to compute 64-bit perceptual dHashes
+              for JPG/PNG/WebP images in scope.
+            </div>
+          ) : similarGroups.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-10 text-center text-xs text-slate-500">
+              No visually similar image clusters found within Hamming distance ≤ {maxHammingDistance}.
+            </div>
+          ) : (
+            similarGroups.map((group) => (
+              <section
+                key={group.groupId}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden"
+              >
+                <div className="px-5 py-3 bg-slate-50 dark:bg-slate-900/50 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Perceptual Cluster · {group.items.length} similar images · ~{Math.round(((64 - group.maxHammingDistance) / 64) * 100)}% visual match (dHash Δ ≤ {group.maxHammingDistance})
+                  </span>
+                  {onCompareFiles && group.items.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => onCompareFiles(group.items[0].path, group.items[1].path)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-sky-300 font-semibold"
+                    >
+                      <GitCompare className="w-3.5 h-3.5" />
+                      Compare Metadata
+                    </button>
+                  )}
+                </div>
+                <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {group.items.map((item) => (
+                    <li key={item.path} className="px-5 py-3 flex items-center justify-between gap-3">
+                      <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={selectedSimilarPaths.has(item.path)}
+                          onChange={() =>
+                            setSelectedSimilarPaths((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.path)) next.delete(item.path);
+                              else next.add(item.path);
+                              return next;
+                            })
+                          }
+                          className="w-4 h-4 rounded accent-blue-600 cursor-pointer"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-xs text-slate-500 font-mono truncate">
+                            /{item.path} · {formatBytes(item.size)}
+                            {item.width && item.height ? ` · ${item.width}×${item.height}px` : ''} · dHash {item.dHashHex}
+                          </div>
+                        </div>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))
+          )}
         </div>
       )}
     </div>
@@ -717,21 +1038,27 @@ export const FileCompareView: React.FC<{
           {/* Verdict Banner */}
           <div
             className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
-              result.identicalContent
+              result.verdict === 'unable_to_compare'
+                ? 'border-rose-500/40 bg-rose-50/70 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200'
+                : result.identicalContent
                 ? 'border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
                 : 'border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
             }`}
           >
             <div className="flex items-center gap-2.5 text-sm font-semibold">
-              {result.identicalContent ? (
+              {result.verdict === 'unable_to_compare' ? (
+                <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+              ) : result.identicalContent ? (
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
               ) : (
                 <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400" />
               )}
               <span>
-                {result.identicalContent
-                  ? 'Files are byte-for-byte identical (matching SHA-256 digest)'
-                  : 'Files differ in content'}
+                {result.verdict === 'unable_to_compare'
+                  ? 'Unable to Compare (incomplete or unreadable file)'
+                  : result.identicalContent
+                  ? 'Equal — Files are byte-for-byte identical (matching SHA-256 digest)'
+                  : 'Different — Files differ in content'}
               </span>
             </div>
             {!result.left.isBinary && !result.right.isBinary && (
@@ -761,6 +1088,28 @@ export const FileCompareView: React.FC<{
                 </div>
                 <div className="text-slate-700 dark:text-slate-300 tabular-nums">
                   Size: {formatBytes(side.data.size)} · Modified: {formatDateTime(side.data.modifiedAt)}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {side.data.encoding && (
+                    <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
+                      {side.data.encoding}
+                    </span>
+                  )}
+                  {side.data.hasUtf8Bom && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 font-mono">
+                      UTF-8 BOM
+                    </span>
+                  )}
+                  {side.data.lineEnding && side.data.lineEnding !== 'None' && (
+                    <span className="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-sky-300 font-mono">
+                      EOL: {side.data.lineEnding}
+                    </span>
+                  )}
+                  {side.data.imageDimensions && (
+                    <span className="px-2 py-0.5 rounded-md bg-violet-50 dark:bg-violet-500/15 text-violet-700 dark:text-violet-300 font-mono">
+                      {side.data.imageDimensions.width}×{side.data.imageDimensions.height} ({side.data.imageDimensions.format})
+                    </span>
+                  )}
                 </div>
                 <div className="text-slate-600 dark:text-slate-400 font-mono break-all">
                   SHA-256: {side.data.sha256}
@@ -830,10 +1179,13 @@ export const StorageAnalyzerView: React.FC<{
     totalBytes: number;
   } | null>(null);
   const [cleaning, setCleaning] = useState(false);
+  const [itemSortBy, setItemSortBy] = useState<'size' | 'name' | 'modified'>('size');
+  const [staleNotice, setStaleNotice] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setStaleNotice(null);
     try {
       const next = await api.getStorageAnalysis();
       setReport(next);
@@ -844,10 +1196,16 @@ export const StorageAnalyzerView: React.FC<{
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    return subscribeStorageMutation((evt) => {
+      setStaleNotice(`Storage changed (${evt.sourceToolId}) — click Rescan to refresh totals.`);
+    });
   }, []);
 
   const executeConfirmedCleanup = async () => {
@@ -859,6 +1217,7 @@ export const StorageAnalyzerView: React.FC<{
         `Moved ${cleanupPreview.paths.length} item(s) to Recycle Bin (${formatBytes(cleanupPreview.totalBytes)})`,
         'success'
       );
+      emitStorageMutation('storage_analyzer_cleanup');
       setCleanupPreview(null);
       await load();
       onChanged?.();
@@ -915,10 +1274,46 @@ export const StorageAnalyzerView: React.FC<{
         </button>
       </div>
 
+      {staleNotice && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+          <span>{staleNotice}</span>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="font-semibold underline cursor-pointer"
+          >
+            Rescan Now
+          </button>
+        </div>
+      )}
+
+      {/* Scope & Partial Coverage Disclosure (Part 5) */}
+      {(report.coverage || (report.inaccessibleEntries && report.inaccessibleEntries.length > 0)) && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/50 px-4 py-3 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+          <div className="font-semibold text-slate-800 dark:text-slate-100">
+            Measurement Scope:{' '}
+            {report.coverage === 'complete'
+              ? 'Complete Accessible Workspace Scan'
+              : 'Partial Scan (Some Entries Inaccessible or Capped)'}
+          </div>
+          {report.inaccessibleEntries && report.inaccessibleEntries.length > 0 && (
+            <div className="text-amber-700 dark:text-amber-300">
+              {report.inaccessibleEntries.length} inaccessible path(s) skipped (not counted as 0 bytes):{' '}
+              {report.inaccessibleEntries.slice(0, 3).map((e) => e.path).join(', ')}
+            </div>
+          )}
+          {report.skippedLocations && report.skippedLocations.length > 0 && (
+            <div className="text-slate-500 dark:text-slate-400">
+              Skipped: {report.skippedLocations.join(' · ')}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Top Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Managed Storage</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">App-Accessible Storage</div>
           <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50 mt-1">
             {formatBytes(report.managedUsedBytes)}
           </div>
@@ -927,7 +1322,7 @@ export const StorageAnalyzerView: React.FC<{
           </div>
         </div>
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Volume Free Space</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">Whole Volume Free Space</div>
           <div className="text-xl font-bold tabular-nums text-slate-900 dark:text-slate-50 mt-1">
             {formatBytes(report.volumeFreeBytes)}
           </div>
@@ -1066,21 +1461,45 @@ export const StorageAnalyzerView: React.FC<{
       </section>
 
       {/* Largest Folders & Largest Files */}
+      <div className="flex items-center justify-end gap-2 text-xs">
+        <span className="text-slate-500">Sort folders & files by:</span>
+        <select
+          aria-label="Sort largest folders and files"
+          value={itemSortBy}
+          onChange={(e) => setItemSortBy(e.target.value as 'size' | 'name' | 'modified')}
+          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#161d2d] px-2.5 py-1 text-slate-800 dark:text-slate-100"
+        >
+          <option value="size">Largest First</option>
+          <option value="name">Name (A–Z)</option>
+          <option value="modified">Newest Modified</option>
+        </select>
+      </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#161d2d] overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 font-semibold text-sm text-slate-900 dark:text-slate-100">
             Largest Folders
           </div>
           <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
-            {report.largestFolders.map((f) => (
+            {[...report.largestFolders]
+              .sort((a, b) =>
+                itemSortBy === 'name'
+                  ? a.name.localeCompare(b.name)
+                  : b.size - a.size
+              )
+              .map((f) => (
               <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={() => onNavigateFolder(f.path)}
                   className="text-left min-w-0 flex-1 hover:text-blue-600 dark:hover:text-blue-400"
                 >
-                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                    {f.name}
+                  <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate flex items-center gap-1.5">
+                    <span className="truncate">{f.name}</span>
+                    {f.isPartial && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-semibold shrink-0">
+                        Partial
+                      </span>
+                    )}
                   </div>
                   <div className="text-xs text-slate-500 font-mono truncate">
                     /{f.path} · {f.itemCount} items
@@ -1118,7 +1537,16 @@ export const StorageAnalyzerView: React.FC<{
             )}
           </div>
           <ul className="divide-y divide-slate-100 dark:divide-slate-800/70">
-            {report.largestFiles.slice(0, 10).map((f) => (
+            {[...report.largestFiles]
+              .sort((a, b) =>
+                itemSortBy === 'name'
+                  ? a.name.localeCompare(b.name)
+                  : itemSortBy === 'modified'
+                  ? b.modifiedAt - a.modifiedAt
+                  : b.size - a.size
+              )
+              .slice(0, 12)
+              .map((f) => (
               <li key={f.path} className="px-5 py-3 flex items-center justify-between gap-3">
                 <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
                   <input

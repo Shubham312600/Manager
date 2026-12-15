@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, RotateCw, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, RotateCw, Upload } from 'lucide-react';
 import { formatBytes } from '../../lib/format';
 import {
   parseImageExifAndHeader,
   parseWavHeader,
   trimWavBuffer,
+  verifyExifStripped,
   type ImageExifMetadata,
   type WavHeaderInfo,
 } from '../../lib/exifAndMediaEngine';
@@ -83,6 +84,11 @@ export function MediaToolsWorkspace({
 
   // EXIF
   const [exifReport, setExifReport] = useState<ImageExifMetadata | null>(null);
+  const [stripVerification, setStripVerification] = useState<{
+    clean: boolean;
+    remainingTags: number;
+    hasGps: boolean;
+  } | null>(null);
 
   // Compare two images
   const [cmpLeftUrl, setCmpLeftUrl] = useState<string | null>(null);
@@ -109,6 +115,7 @@ export function MediaToolsWorkspace({
     setTrackedBlobUrl('img', url, setImgUrl);
     setTrackedBlobUrl('out', null, setOutputBlobUrl);
     setOutputBytes(0);
+    setStripVerification(null);
 
     const buf = new Uint8Array(await file.arrayBuffer());
     setExifReport(parseImageExifAndHeader(buf));
@@ -161,12 +168,25 @@ export function MediaToolsWorkspace({
           setTrackedBlobUrl('out', URL.createObjectURL(blob), setOutputBlobUrl);
           setOutputMime(blob.type || mime);
           setOutputBytes(blob.size);
-          onNotify(
-            `Processed image (${formatBytes(blob.size)}${
-              mode === 'strip_exif' ? ' · EXIF stripped via clean re-encode' : ''
-            })`,
-            'success'
-          );
+          if (mode === 'strip_exif') {
+            void blob.arrayBuffer().then((ab) => {
+              const check = verifyExifStripped(new Uint8Array(ab));
+              setStripVerification({
+                clean: check.verified,
+                remainingTags: check.remainingTags,
+                hasGps: check.hasGpsData,
+              });
+              onNotify(
+                check.verified
+                  ? `Verified clean copy (${formatBytes(blob.size)} · 0 EXIF / 0 GPS tags remaining).`
+                  : `Warning: exported file still contains ${check.remainingTags} metadata tag(s).`,
+                check.verified ? 'success' : 'error'
+              );
+            });
+          } else {
+            setStripVerification(null);
+            onNotify(`Processed image (${formatBytes(blob.size)})`, 'success');
+          }
         },
         mime,
         mode === 'compress' || mode === 'strip_exif' ? quality : 0.92
@@ -305,6 +325,20 @@ export function MediaToolsWorkspace({
 
           {tab === 'exif' && exifReport && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-2.5">
+              {exifReport.hasGpsData && (
+                <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/60 px-3 py-2 text-amber-900 dark:text-amber-200 flex items-center gap-2 font-semibold">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                  Privacy Notice: Embedded GPS location coordinates detected in this image. Use Strip EXIF / GPS before sharing publicly.
+                </div>
+              )}
+              {exifReport.parseWarnings && exifReport.parseWarnings.length > 0 && (
+                <div className="rounded-xl bg-slate-100 dark:bg-slate-900 px-3 py-2 text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                  <div className="font-semibold">Metadata Parser Warnings:</div>
+                  {exifReport.parseWarnings.map((w, i) => (
+                    <div key={i}>• {w}</div>
+                  ))}
+                </div>
+              )}
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="font-bold">
                   Format: {exifReport.format} · EXIF: {exifReport.hasExif ? 'Present' : 'Not Found'} · GPS:{' '}
@@ -334,10 +368,29 @@ export function MediaToolsWorkspace({
 
           {outputBlobUrl && imgFile && (
             <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800 p-4 bg-emerald-50/40 dark:bg-emerald-950/20 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs">
+              <div className="text-xs space-y-1">
                 <div className="font-bold text-emerald-800 dark:text-emerald-300">
                   Output Ready: {formatBytes(outputBytes)} (Original: {formatBytes(imgFile.size)})
                 </div>
+                {stripVerification && (
+                  <div
+                    className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                      stripVerification.clean
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {stripVerification.clean ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Verified Clean Copy (0 EXIF / 0 GPS tags after re-parse)
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="w-3.5 h-3.5" /> Verification failed ({stripVerification.remainingTags} tags remain)
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
               <a
                 href={outputBlobUrl}

@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { generateQrMatrix } from '../../lib/exifAndMediaEngine';
-import type { LanShareStatus, NavSection } from '../../types/fileManager';
+import type { LanShareStatus, NavSection, NetworkDiagnosticsReport } from '../../types/fileManager';
 import { WorkspaceFilePicker } from './ToolIconResolver';
 
 export const LAN_SHARE_STATUS_EVENT = 'zmanager-lan-share-changed';
@@ -89,13 +89,8 @@ export function NetworkToolsWorkspace({
   const cleanShareFolder = shareFolder.trim().replace(/^\/+|\/+$/g, '');
   const isValidSubfolder = Boolean(cleanShareFolder && cleanShareFolder !== '.');
 
-  const [diagResult, setDiagResult] = useState<{
-    ok: boolean;
-    latencyMs: number;
-    version: string;
-    online: boolean;
-    checkedAt: string;
-  } | null>(null);
+  const [diagReport, setDiagReport] = useState<NetworkDiagnosticsReport | null>(null);
+  const [diagLatencyMs, setDiagLatencyMs] = useState<number | null>(null);
 
   const broadcastLanStatus = (status: LanShareStatus) => {
     setLanStatus(status);
@@ -185,16 +180,11 @@ export function NetworkToolsWorkspace({
     setBusy(true);
     const t0 = performance.now();
     try {
-      const health = await api.checkHealth();
-      setDiagResult({
-        ok: health.ok,
-        latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-        version: health.version,
-        online: typeof navigator !== 'undefined' ? navigator.onLine : true,
-        checkedAt: new Date().toLocaleTimeString(),
-      });
+      const res = await api.toolsNetworkDiagnostics({ probeRemoteCloud: true });
+      setDiagReport(res.report);
+      setDiagLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Health probe failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Diagnostics probe failed', 'error');
     } finally {
       setBusy(false);
     }
@@ -440,38 +430,71 @@ export function NetworkToolsWorkspace({
 
       {tab === 'diagnostics' && (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 space-y-3 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-bold text-sm">
-              <Activity className="w-4 h-4 text-cyan-600" /> Local Backend &amp; Network Diagnostics
+              <Activity className="w-4 h-4 text-cyan-600" /> Non-Destructive Network &amp; Cloud Diagnostics
             </div>
             <button
               type="button"
               disabled={busy}
               onClick={() => void runDiagnostics()}
-              className="px-4 py-1.5 rounded-xl bg-cyan-600 text-white font-semibold"
+              className="px-4 py-1.5 rounded-xl bg-cyan-600 text-white font-semibold disabled:opacity-50"
             >
-              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Run Health Check'}
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Run Safe Diagnostics'}
             </button>
           </div>
-          {diagResult && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-3">
-                <div className="text-[10px] uppercase text-slate-500">API Status</div>
-                <div className="font-bold text-emerald-600 flex items-center gap-1 mt-0.5">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Healthy
-                </div>
+          <div className="rounded-xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 p-3 text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+            <span>
+              {diagReport?.redactionPolicy ||
+                'Strict secret redaction active: Bearer/Basic tokens, cookies, passwords, private keys, and signed URL parameters are never exposed. Diagnostics never start LAN servers or mutate remote files.'}
+            </span>
+          </div>
+          {diagReport && (
+            <div className="space-y-2.5 pt-1">
+              <div className="text-[11px] text-slate-500">
+                Completed at {new Date(diagReport.checkedAt).toLocaleTimeString()}
+                {diagLatencyMs !== null ? ` · Total ${diagLatencyMs} ms` : ''}
               </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-3">
-                <div className="text-[10px] uppercase text-slate-500">Round-Trip</div>
-                <div className="font-bold mt-0.5">{diagResult.latencyMs} ms</div>
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-3">
-                <div className="text-[10px] uppercase text-slate-500">Server Version</div>
-                <div className="font-bold mt-0.5">v{diagResult.version}</div>
-              </div>
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-900 p-3">
-                <div className="text-[10px] uppercase text-slate-500">Navigator Online</div>
-                <div className="font-bold mt-0.5">{diagResult.online ? 'Online' : 'Offline'}</div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
+                {diagReport.probes.map((probe) => (
+                  <div key={probe.id} className="p-3 flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0 flex-1">
+                      <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        {probe.status === 'healthy' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        )}
+                        <span>{probe.label}</span>
+                      </div>
+                      <div className="text-slate-600 dark:text-slate-300 break-words">
+                        {probe.summary}
+                      </div>
+                      {probe.remediation && (
+                        <div className="text-[11px] text-slate-500">{probe.remediation}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {probe.latencyMs !== null && (
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {probe.latencyMs} ms
+                        </span>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-bold text-[10px] uppercase ${
+                          probe.status === 'healthy'
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                            : probe.status === 'inactive' || probe.status === 'not_configured'
+                            ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                        }`}
+                      >
+                        {probe.status}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}

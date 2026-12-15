@@ -73,23 +73,26 @@ test('Tool search, filtering, favorites, recent tracking, and honest availabilit
 
   // Android-only tool reports honest availability on web vs native Android
   const appMgr = TOOL_REGISTRY.find((t) => t.id === 'installed_apps')!;
-  assert.equal(evaluateToolAvailability(appMgr, webEnv).state, 'android_only');
-  assert.equal(evaluateToolAvailability(appMgr, androidEnv).state, 'available');
+  assert.equal(evaluateToolAvailability(appMgr, webEnv).state, 'unsupported');
+  assert.equal(evaluateToolAvailability(appMgr, androidEnv).state, 'device_test_required');
 
-  // Partially implemented tools report honest 'limited_support' state instead of 'available' or 'requires_configuration'
+  // Partially supported tools report honest 'partially_supported' state instead of 'implemented'
   const apkSig = TOOL_REGISTRY.find((t) => t.id === 'apk_signature')!;
-  assert.equal(evaluateToolAvailability(apkSig, webEnv).state, 'limited_support');
+  assert.equal(evaluateToolAvailability(apkSig, webEnv).state, 'partially_supported');
   const protocols = TOOL_REGISTRY.find((t) => t.id === 'ftp_sftp_smb')!;
-  assert.equal(evaluateToolAvailability(protocols, webEnv).state, 'limited_support');
-  const limitedMatches = searchAndFilterTools({ query: '', statusFilter: 'limited_support', prefs, env: webEnv });
-  assert.ok(limitedMatches.some((t) => t.id === 'apk_signature'));
-  assert.ok(limitedMatches.some((t) => t.id === 'archive_extended_codecs'));
+  assert.equal(evaluateToolAvailability(protocols, webEnv).state, 'partially_supported');
+  const partialMatches = searchAndFilterTools({ query: '', statusFilter: 'partially_supported', prefs, env: webEnv });
+  assert.ok(partialMatches.some((t) => t.id === 'apk_signature'));
+  assert.ok(partialMatches.some((t) => t.id === 'archive_extended_codecs'));
 
-  // PDF Studio category and File Version History are registered and searchable
+  // PDF Studio category, File Version History, and Part 5 tools are registered and searchable
   assert.ok(TOOL_CATEGORIES.pdf);
   const pdfMatches = searchAndFilterTools({ query: 'PDF', category: 'pdf', prefs, env: webEnv });
   assert.ok(pdfMatches.length >= 5);
   assert.ok(TOOL_REGISTRY.some((t) => t.id === 'file_version_history'));
+  assert.ok(TOOL_REGISTRY.some((t) => t.id === 'file_safety_check'));
+  assert.ok(TOOL_REGISTRY.some((t) => t.id === 'device_system_info'));
+  assert.ok(TOOL_REGISTRY.some((t) => t.id === 'backup_verifier'));
 
   // Favorites, recents, most-used, and recent search queries
   const favToggled = toggleToolFavoriteInPrefs(prefs, 'json_tools');

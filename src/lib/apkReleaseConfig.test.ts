@@ -263,12 +263,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.pfx/);
 });
 
-test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 76 Tools are configured', () => {
+test('Version bumped to 2.6.0 (versionCode 22) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 79 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.5.0');
+  assert.equal(pkg.version, '2.6.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -278,8 +278,8 @@ test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keys
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.5\.0"/);
-  assert.match(buildGradle, /:\s*21\b/);
+  assert.match(buildGradle, /:\s*"2\.6\.0"/);
+  assert.match(buildGradle, /:\s*22\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);
@@ -366,8 +366,17 @@ test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keys
   assert.match(mainActivity, /stopLanShare/);
   assert.match(mainActivity, /getLanShareStatus/);
   assert.match(mainActivity, /getVaultDeviceSecurityStatus/);
+  assert.match(mainActivity, /getDeviceDiagnostics/);
+  assert.match(mainActivity, /installApkWithConfirmation/);
   assert.match(mainActivity, /onReceivedSslError/);
   assert.match(mainActivity, /evaluateBridgeOriginTrust/);
+
+  const deviceDiagJava = readFile('android/app/src/main/java/com/nexus/filemanager/DeviceDiagnosticsManager.java');
+  assert.match(deviceDiagJava, /collectDiagnostics/);
+  assert.match(deviceDiagJava, /evaluateApkCompatibility/);
+
+  const part5JavaTest = readFile('android/app/src/test/java/com/nexus/filemanager/Part5DiagnosticsAndApkTest.java');
+  assert.match(part5JavaTest, /compatibilityEvaluationFlagsHigherMinSdk/);
 
   const originValidatorJava = readFile('android/app/src/main/java/com/nexus/filemanager/OriginValidator.java');
   assert.match(originValidatorJava, /evaluateBridgeOriginTrust/);
@@ -388,6 +397,7 @@ test('Version bumped to 2.5.0 (versionCode 21) and hardened Android bridge, Keys
   const apkInspectorJava = readFile('android/app/src/main/java/com/nexus/filemanager/ApkInspector.java');
   assert.match(apkInspectorJava, /getPackageArchiveInfo/);
   assert.match(apkInspectorJava, /GET_SIGNING_CERTIFICATES/);
+  assert.match(apkInspectorJava, /launchSystemApkInstaller/);
 
   const installedAppsJava = readFile('android/app/src/main/java/com/nexus/filemanager/InstalledAppsManager.java');
   assert.match(installedAppsJava, /ACTION_MAIN/);

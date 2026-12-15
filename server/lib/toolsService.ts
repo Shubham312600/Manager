@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { INTERNAL_ROOT, normalizeRelPath, STORAGE_BASE } from './storageService';
+import { bumpStorageCacheEpoch, INTERNAL_ROOT, normalizeRelPath, STORAGE_BASE } from './storageService';
 import { assertRealPathWithinRoot, resolveSafeSubpath, validateSingleName } from './security';
 import {
   getDb,
@@ -12,7 +12,23 @@ import {
   updateMetadataPathsOnRename,
 } from './database';
 import { extractArchive, listArchiveEntries } from './archiveService';
-import { detectFileSignature, formatHexDump } from '../../src/lib/textCodeToolsEngine';
+import {
+  detectFileSignature,
+  formatHexDump,
+  parseHexSearchQuery,
+  searchBytesInBuffer,
+} from '../../src/lib/textCodeToolsEngine';
+import {
+  ChecksumAlgorithm,
+  formatJsonIntegrityManifest,
+  formatSha256SumsManifest,
+  getAlgorithmSecurityWarning,
+  parseIntegrityManifest,
+} from '../../src/lib/checksumManifestEngine';
+import type {
+  IntegrityManifestVerificationItem,
+  IntegrityManifestVerificationReport,
+} from '../../src/types/fileManager';
 
 async function atomicWriteFile(
   targetFull: string,
@@ -46,16 +62,49 @@ function resolveInternal(relPath: string): { normalized: string; fullPath: strin
   return { normalized, fullPath };
 }
 
-/* ==================== Batch Rename with Undo ==================== */
+/* ==================== Batch Rename with Recovery Journal & Verified Undo ==================== */
 
 export interface BatchRenameOperationInput {
   sourcePath: string;
   newName: string;
+  provider?: string;
+}
+
+export interface BatchRenameJournalEntry {
+  from: string;
+  to: string;
+  size: number;
+  mtimeMs: number;
 }
 
 export interface BatchRenameResult {
+  journalId: string;
   renamed: Array<{ from: string; to: string }>;
   undoOperations: BatchRenameOperationInput[];
+  journalEntries: BatchRenameJournalEntry[];
+}
+
+const RENAME_JOURNAL_FILE = path.join(STORAGE_BASE, 'batch_rename_journal.json');
+
+interface PersistedRenameJournal {
+  journalId: string;
+  createdAt: number;
+  status: 'in_progress' | 'committed' | 'rolled_back';
+  entries: BatchRenameJournalEntry[];
+}
+
+async function writeRenameJournal(journal: PersistedRenameJournal): Promise<void> {
+  await atomicWriteFile(RENAME_JOURNAL_FILE, JSON.stringify(journal, null, 2), 'utf8');
+}
+
+export async function getLastBatchRenameJournal(): Promise<PersistedRenameJournal | null> {
+  try {
+    const raw = await fsp.readFile(RENAME_JOURNAL_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as PersistedRenameJournal;
+    return parsed?.journalId ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function applyBatchRename(
@@ -68,12 +117,20 @@ export async function applyBatchRename(
     throw new Error('Batch rename is limited to 500 items per operation.');
   }
 
+  // Reject mixed storage providers in one atomic batch rename
+  const providers = new Set(operations.map((o) => o.provider || 'local_internal'));
+  if (providers.size > 1) {
+    throw new Error('Batch rename cannot span multiple storage providers in one operation.');
+  }
+
   const planned: Array<{
     fromRel: string;
     toRel: string;
     fromFull: string;
     toFull: string;
     tempFull: string;
+    size: number;
+    mtimeMs: number;
   }> = [];
 
   const seenSources = new Set<string>();
@@ -85,12 +142,12 @@ export async function applyBatchRename(
     if (!fromRel) {
       throw new Error('Cannot rename the storage root directory.');
     }
-    if (seenSources.has(fromRel)) {
+    if (seenSources.has(fromRel.toLowerCase())) {
       throw new Error(`Duplicate source path in batch: ${fromRel}`);
     }
-    seenSources.add(fromRel);
+    seenSources.add(fromRel.toLowerCase());
 
-    await fsp.access(fromFull).catch(() => {
+    const srcStat = await fsp.lstat(fromFull).catch(() => {
       throw new Error(`Source file not found: ${fromRel}`);
     });
 
@@ -109,17 +166,26 @@ export async function applyBatchRename(
       path.dirname(fromFull),
       `.zmanager_rename_${crypto.randomBytes(6).toString('hex')}`
     );
-    planned.push({ fromRel, toRel, fromFull, toFull, tempFull });
+    planned.push({
+      fromRel,
+      toRel,
+      fromFull,
+      toFull,
+      tempFull,
+      size: srcStat.size,
+      mtimeMs: srcStat.mtimeMs,
+    });
   }
 
+  const journalId = `ren_${crypto.randomBytes(8).toString('hex')}`;
   if (planned.length === 0) {
-    return { renamed: [], undoOperations: [] };
+    return { journalId, renamed: [], undoOperations: [], journalEntries: [] };
   }
 
   // Check for pre-existing target files that are NOT themselves being renamed away
-  const sourceFullSet = new Set(planned.map((p) => p.fromFull));
+  const sourceFullSet = new Set(planned.map((p) => p.fromFull.toLowerCase()));
   for (const item of planned) {
-    if (!sourceFullSet.has(item.toFull)) {
+    if (!sourceFullSet.has(item.toFull.toLowerCase())) {
       const exists = await fsp
         .access(item.toFull)
         .then(() => true)
@@ -129,6 +195,19 @@ export async function applyBatchRename(
       }
     }
   }
+
+  // Persist recovery journal BEFORE filesystem mutations
+  await writeRenameJournal({
+    journalId,
+    createdAt: Date.now(),
+    status: 'in_progress',
+    entries: planned.map((p) => ({
+      from: p.fromRel,
+      to: p.toRel,
+      size: p.size,
+      mtimeMs: p.mtimeMs,
+    })),
+  });
 
   // Two-phase rename prevents collisions on circular renames (A -> B, B -> A)
   const staged: typeof planned = [];
@@ -143,11 +222,9 @@ export async function applyBatchRename(
       committed.push(item);
     }
   } catch (err) {
-    // Roll back already-committed Phase 2 targets back to temp first (prevents collisions on circular renames)
     for (const item of [...committed].reverse()) {
       await fsp.rename(item.toFull, item.tempFull).catch(() => {});
     }
-    // Restore all staged temp files back to their original paths
     for (const item of [...staged].reverse()) {
       const tempExists = await fsp
         .access(item.tempFull)
@@ -157,12 +234,24 @@ export async function applyBatchRename(
         await fsp.rename(item.tempFull, item.fromFull).catch(() => {});
       }
     }
+    await writeRenameJournal({
+      journalId,
+      createdAt: Date.now(),
+      status: 'rolled_back',
+      entries: planned.map((p) => ({
+        from: p.fromRel,
+        to: p.toRel,
+        size: p.size,
+        mtimeMs: p.mtimeMs,
+      })),
+    }).catch(() => {});
     throw err;
   }
 
   const db = getDb();
   const renamed: Array<{ from: string; to: string }> = [];
   const undoOperations: BatchRenameOperationInput[] = [];
+  const journalEntries: BatchRenameJournalEntry[] = [];
 
   for (const item of planned) {
     const parentRel = item.fromRel.includes('/')
@@ -177,12 +266,27 @@ export async function applyBatchRename(
       item.toRel,
       path.basename(item.toRel)
     );
+    const postStat = await fsp.lstat(item.toFull).catch(() => null);
     renamed.push({ from: item.fromRel, to: item.toRel });
     undoOperations.push({
       sourcePath: item.toRel,
       newName: path.basename(item.fromRel),
     });
+    journalEntries.push({
+      from: item.fromRel,
+      to: item.toRel,
+      size: postStat?.size ?? item.size,
+      mtimeMs: postStat?.mtimeMs ?? item.mtimeMs,
+    });
   }
+
+  await writeRenameJournal({
+    journalId,
+    createdAt: Date.now(),
+    status: 'committed',
+    entries: journalEntries,
+  });
+  bumpStorageCacheEpoch();
 
   const now = Date.now();
   recordOperation(db, {
@@ -199,23 +303,131 @@ export async function applyBatchRename(
     completedAt: now,
   });
 
-  return { renamed, undoOperations };
+  return { journalId, renamed, undoOperations, journalEntries };
 }
 
-/* ==================== Streaming Checksum Generator ==================== */
+/**
+ * Verifies against the persisted rename journal that targets were not externally
+ * modified or replaced before undoing a batch rename.
+ */
+export async function undoVerifiedBatchRename(
+  journalIdOrEntries?: string | BatchRenameJournalEntry[]
+): Promise<{
+  journalId: string;
+  restored: Array<{ from: string; to: string }>;
+  reverted: Array<{ from: string; to: string }>;
+  skipped: Array<{ path: string; reason: string }>;
+}> {
+  const latest = await getLastBatchRenameJournal();
+  let entries: BatchRenameJournalEntry[] = [];
+  let journalId = latest?.journalId || 'manual';
 
-export type HashAlgorithm = 'md5' | 'sha1' | 'sha256' | 'sha512';
+  if (Array.isArray(journalIdOrEntries) && journalIdOrEntries.length > 0) {
+    entries = journalIdOrEntries;
+  } else {
+    if (typeof journalIdOrEntries === 'string' && latest && latest.journalId !== journalIdOrEntries) {
+      throw new Error('Requested batch rename journal ID does not match the latest persisted journal.');
+    }
+    entries = latest?.entries || [];
+  }
+
+  if (entries.length === 0) {
+    throw new Error('No verifiable batch rename journal is available to undo.');
+  }
+
+  const eligibleOps: BatchRenameOperationInput[] = [];
+  const skipped: Array<{ path: string; reason: string }> = [];
+
+  for (const entry of entries) {
+    const current = resolveInternal(entry.to);
+    const stat = await fsp.lstat(current.fullPath).catch(() => null);
+    if (!stat) {
+      skipped.push({ path: entry.to, reason: 'File no longer exists at renamed path (moved or deleted externally).' });
+      continue;
+    }
+    if (stat.size !== entry.size || Math.abs(stat.mtimeMs - entry.mtimeMs) > 2000) {
+      skipped.push({
+        path: entry.to,
+        reason: 'File was modified externally after rename; skipped undo to avoid clobbering changes.',
+      });
+      continue;
+    }
+    eligibleOps.push({
+      sourcePath: entry.to,
+      newName: path.basename(entry.from),
+    });
+  }
+
+  if (eligibleOps.length === 0) {
+    return { journalId, restored: [], reverted: [], skipped };
+  }
+
+  const res = await applyBatchRename(eligibleOps);
+  return { journalId, restored: res.renamed, reverted: res.renamed, skipped };
+}
+
+/* ==================== Streaming Checksum Generator & Integrity Manifests ==================== */
+
+export type HashAlgorithm = ChecksumAlgorithm;
 
 export interface FileChecksumResult {
   path: string;
   name: string;
   size: number;
   hashes: Partial<Record<HashAlgorithm, string>>;
+  algorithmWarnings?: Partial<Record<HashAlgorithm, string>>;
+  error?: string;
+}
+
+async function streamFileHashes(
+  fullPath: string,
+  algorithms: HashAlgorithm[],
+  signal?: AbortSignal
+): Promise<Partial<Record<HashAlgorithm, string>>> {
+  if (signal?.aborted) {
+    throw new Error('Checksum computation cancelled.');
+  }
+  const hashers = algorithms.map((alg) => ({ alg, hasher: crypto.createHash(alg) }));
+  await new Promise<void>((resolve, reject) => {
+    const stream = fs.createReadStream(fullPath, { highWaterMark: 128 * 1024 });
+    const onAbort = () => {
+      stream.destroy(new Error('Checksum computation cancelled.'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        stream.destroy(new Error('Checksum computation cancelled.'));
+        reject(new Error('Checksum computation cancelled.'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    stream.on('data', (chunk) => {
+      for (const h of hashers) h.hasher.update(chunk);
+    });
+    stream.on('error', (err) => {
+      cleanup();
+      reject(err);
+    });
+    stream.on('end', () => {
+      cleanup();
+      resolve();
+    });
+  });
+
+  const hashes: Partial<Record<HashAlgorithm, string>> = {};
+  for (const h of hashers) {
+    hashes[h.alg] = h.hasher.digest('hex');
+  }
+  return hashes;
 }
 
 export async function computeFileChecksums(
   relPaths: string[],
-  algorithms: HashAlgorithm[] = ['md5', 'sha1', 'sha256', 'sha512']
+  algorithms: HashAlgorithm[] = ['md5', 'sha1', 'sha256', 'sha512'],
+  options?: { signal?: AbortSignal }
 ): Promise<FileChecksumResult[]> {
   if (!Array.isArray(relPaths) || relPaths.length === 0) {
     throw new Error('At least one file path is required.');
@@ -226,36 +438,244 @@ export async function computeFileChecksums(
     throw new Error('Select at least one valid hash algorithm (MD5, SHA-1, SHA-256, SHA-512).');
   }
 
+  const warnings: Partial<Record<HashAlgorithm, string>> = {};
+  for (const alg of activeAlgs) {
+    const warn = getAlgorithmSecurityWarning(alg);
+    if (warn) warnings[alg] = warn;
+  }
+
   const results: FileChecksumResult[] = [];
-  for (const rawPath of relPaths.slice(0, 50)) {
+  for (const rawPath of relPaths.slice(0, 100)) {
+    if (options?.signal?.aborted) {
+      throw new Error('Checksum batch cancelled by user.');
+    }
+    // Security boundary check MUST fail fast (HTTP 400) rather than being swallowed into per-item errors
     const { normalized, fullPath } = resolveInternal(rawPath);
-    const stat = await fsp.stat(fullPath);
-    if (!stat.isFile()) {
-      throw new Error(`Checksum requires a regular file: ${normalized}`);
-    }
+    try {
+      const stat = await fsp.stat(fullPath);
+      if (!stat.isFile()) {
+        results.push({
+          path: normalized,
+          name: path.basename(fullPath),
+          size: 0,
+          hashes: {},
+          error: 'Path is not a regular file.',
+        });
+        continue;
+      }
 
-    const hashers = activeAlgs.map((alg) => ({ alg, hasher: crypto.createHash(alg) }));
-    await new Promise<void>((resolve, reject) => {
-      const stream = fs.createReadStream(fullPath, { highWaterMark: 128 * 1024 });
-      stream.on('data', (chunk) => {
-        for (const h of hashers) h.hasher.update(chunk);
+      const hashes = await streamFileHashes(fullPath, activeAlgs, options?.signal);
+      results.push({
+        path: normalized,
+        name: path.basename(fullPath),
+        size: stat.size,
+        hashes,
+        ...(Object.keys(warnings).length > 0 ? { algorithmWarnings: warnings } : {}),
       });
-      stream.on('error', reject);
-      stream.on('end', () => resolve());
-    });
-
-    const hashes: Partial<Record<HashAlgorithm, string>> = {};
-    for (const h of hashers) {
-      hashes[h.alg] = h.hasher.digest('hex');
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw new Error('Checksum batch cancelled by user.');
+      }
+      results.push({
+        path: normalized,
+        name: path.basename(fullPath),
+        size: 0,
+        hashes: {},
+        error: err instanceof Error ? err.message : 'Unable to read file for checksum.',
+      });
     }
-    results.push({
-      path: normalized,
-      name: path.basename(fullPath),
-      size: stat.size,
-      hashes,
-    });
   }
   return results;
+}
+
+export async function generateIntegrityManifest(
+  relPaths: string[],
+  format: 'sha256sums' | 'zmanager_json' = 'sha256sums',
+  algorithm: HashAlgorithm = 'sha256',
+  signal?: AbortSignal
+): Promise<{
+  format: 'sha256sums' | 'zmanager_json';
+  algorithm: HashAlgorithm;
+  manifestText: string;
+  entryCount: number;
+  skippedErrors: Array<{ path: string; error: string }>;
+  securityWarning: string | null;
+}> {
+  const checksums = await computeFileChecksums(relPaths, [algorithm], { signal });
+  const validItems = checksums
+    .filter((item) => !item.error && item.hashes[algorithm])
+    .map((item) => ({
+      path: item.path,
+      hash: item.hashes[algorithm]!,
+      size: item.size,
+    }));
+  const skippedErrors = checksums
+    .filter((item) => Boolean(item.error))
+    .map((item) => ({ path: item.path, error: item.error || 'Read error' }));
+
+  const manifestText =
+    format === 'zmanager_json'
+      ? formatJsonIntegrityManifest(validItems, algorithm)
+      : formatSha256SumsManifest(validItems, algorithm);
+
+  return {
+    format,
+    algorithm,
+    manifestText,
+    entryCount: validItems.length,
+    skippedErrors,
+    securityWarning: getAlgorithmSecurityWarning(algorithm),
+  };
+}
+
+export async function verifyIntegrityManifest(
+  manifestText: string,
+  baseRelDir = '',
+  defaultAlgorithm: HashAlgorithm = 'sha256',
+  signal?: AbortSignal
+): Promise<IntegrityManifestVerificationReport> {
+  const parsed = parseIntegrityManifest(manifestText, defaultAlgorithm);
+  const normalizedBase = normalizeRelPath(baseRelDir);
+  const items: IntegrityManifestVerificationItem[] = [];
+  let verifiedCount = 0;
+  let changedCount = 0;
+  let missingCount = 0;
+  let unreadableCount = 0;
+  let malformedCount = 0;
+
+  for (const row of parsed.rows) {
+    if (signal?.aborted) {
+      throw new Error('Manifest verification cancelled by user.');
+    }
+
+    if (row.malformedReason || !row.safePath) {
+      malformedCount++;
+      items.push({
+        path: row.rawPath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'malformed',
+        reason: row.malformedReason || 'Malformed manifest entry.',
+      });
+      continue;
+    }
+
+    const combinedRel = normalizedBase ? `${normalizedBase}/${row.safePath}` : row.safePath;
+    let fullPath: string;
+    try {
+      fullPath = resolveSafeSubpath(INTERNAL_ROOT, combinedRel);
+    } catch (err) {
+      malformedCount++;
+      items.push({
+        path: row.safePath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'malformed',
+        reason: err instanceof Error ? err.message : 'Path rejected by security boundary.',
+      });
+      continue;
+    }
+
+    const stat = await fsp.lstat(fullPath).catch(() => null);
+    if (!stat) {
+      missingCount++;
+      items.push({
+        path: row.safePath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'missing',
+        reason: 'Target file does not exist.',
+      });
+      continue;
+    }
+    try {
+      await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
+    } catch (err) {
+      malformedCount++;
+      items.push({
+        path: row.safePath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'malformed',
+        reason: err instanceof Error ? err.message : 'Path rejected by symlink/root security boundary.',
+      });
+      continue;
+    }
+    if (!stat.isFile()) {
+      unreadableCount++;
+      items.push({
+        path: row.safePath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'unreadable',
+        reason: 'Target path is a directory or non-regular file.',
+      });
+      continue;
+    }
+
+    try {
+      const hashes = await streamFileHashes(fullPath, [row.algorithm], signal);
+      const actualHash = hashes[row.algorithm] || null;
+      if (actualHash && actualHash.toLowerCase() === row.expectedHash.toLowerCase()) {
+        verifiedCount++;
+        items.push({
+          path: row.safePath,
+          algorithm: row.algorithm,
+          expectedHash: row.expectedHash,
+          actualHash,
+          status: 'verified',
+        });
+      } else {
+        changedCount++;
+        items.push({
+          path: row.safePath,
+          algorithm: row.algorithm,
+          expectedHash: row.expectedHash,
+          actualHash,
+          status: 'changed',
+          reason: 'Computed digest differs from manifest expectation.',
+        });
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new Error('Manifest verification cancelled by user.');
+      }
+      unreadableCount++;
+      items.push({
+        path: row.safePath,
+        algorithm: row.algorithm,
+        expectedHash: row.expectedHash,
+        actualHash: null,
+        status: 'unreadable',
+        reason: err instanceof Error ? err.message : 'Failed to read file.',
+      });
+    }
+  }
+
+  const overallStatus: IntegrityManifestVerificationReport['overallStatus'] =
+    items.length > 0 && verifiedCount === items.length
+      ? 'verified'
+      : verifiedCount > 0
+      ? 'partially_verified'
+      : 'failed';
+
+  return {
+    verifiedAt: Date.now(),
+    format: parsed.format,
+    totalEntries: items.length,
+    verifiedCount,
+    changedCount,
+    missingCount,
+    unreadableCount,
+    malformedCount,
+    overallStatus,
+    items,
+  };
 }
 
 /* ==================== File Splitter & Joiner ==================== */
@@ -528,8 +948,8 @@ export async function inspectFileMagicAndHex(
   const safeLength = Math.max(64, Math.min(8192, Math.floor(length)));
   const fh = await fsp.open(fullPath, 'r');
   try {
-    // Always inspect header bytes (first 512 bytes) for magic detection
-    const headSize = Math.min(512, stat.size);
+    // Inspect first 8 KB for magic + conservative polyglot detection
+    const headSize = Math.min(8192, stat.size);
     const headBuf = Buffer.alloc(headSize);
     if (headSize > 0) {
       await fh.read(headBuf, 0, headSize, 0);
@@ -552,6 +972,87 @@ export async function inspectFileMagicAndHex(
       bytesRead: sliceSize,
       signature,
       hexDump,
+    };
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Bounded streaming byte/ASCII search for the Hex Viewer.
+ * Reads in 256 KB chunks with overlap so multi-hundred-MB files never spike RAM.
+ */
+export async function searchHexPattern(
+  relPath: string,
+  query: string,
+  mode: 'hex' | 'ascii' = 'hex',
+  maxMatches = 50,
+  maxScanBytes = 32 * 1024 * 1024
+): Promise<{
+  path: string;
+  query: string;
+  mode: 'hex' | 'ascii';
+  fileSize: number;
+  bytesScanned: number;
+  truncated: boolean;
+  matches: Array<{ offset: number; offsetHex: string }>;
+}> {
+  const needle = parseHexSearchQuery(query, mode);
+  const { normalized, fullPath } = resolveInternal(relPath);
+  const stat = await fsp.stat(fullPath);
+  if (!stat.isFile()) {
+    throw new Error('Hex search requires a regular file.');
+  }
+
+  const boundedLimit = Math.max(1, Math.min(200, Math.floor(maxMatches)));
+  const chunkSize = 256 * 1024;
+  const overlap = Math.max(0, needle.length - 1);
+  const scanLimit = Math.min(stat.size, maxScanBytes);
+  const foundOffsets: number[] = [];
+
+  const fh = await fsp.open(fullPath, 'r');
+  try {
+    let filePos = 0;
+    let tail = new Uint8Array(0);
+    const readBuf = Buffer.alloc(chunkSize);
+
+    while (filePos < scanLimit && foundOffsets.length < boundedLimit) {
+      const toRead = Math.min(chunkSize, scanLimit - filePos);
+      const { bytesRead } = await fh.read(readBuf, 0, toRead, filePos);
+      if (bytesRead <= 0) break;
+
+      const combined = new Uint8Array(tail.length + bytesRead);
+      combined.set(tail, 0);
+      combined.set(readBuf.subarray(0, bytesRead), tail.length);
+
+      const baseOffset = filePos - tail.length;
+      const chunkHits = searchBytesInBuffer(
+        combined,
+        needle,
+        baseOffset,
+        boundedLimit - foundOffsets.length
+      );
+      for (const hit of chunkHits) {
+        if (foundOffsets.length === 0 || hit > foundOffsets[foundOffsets.length - 1]) {
+          foundOffsets.push(hit);
+        }
+      }
+
+      filePos += bytesRead;
+      tail = overlap > 0 ? combined.slice(Math.max(0, combined.length - overlap)) : new Uint8Array(0);
+    }
+
+    return {
+      path: normalized,
+      query,
+      mode,
+      fileSize: stat.size,
+      bytesScanned: filePos,
+      truncated: filePos < stat.size || foundOffsets.length >= boundedLimit,
+      matches: foundOffsets.map((off) => ({
+        offset: off,
+        offsetHex: `0x${off.toString(16).padStart(8, '0').toUpperCase()}`,
+      })),
     };
   } finally {
     await fh.close();

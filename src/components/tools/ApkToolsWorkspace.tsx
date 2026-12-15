@@ -13,6 +13,8 @@ import {
 import { api } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import {
+  getNativeDeviceDiagnostics,
+  installNativeApkWithConfirmation,
   isNativeAndroid,
   launchNativeInstalledApp,
   listNativeInstalledApps,
@@ -55,6 +57,7 @@ export function ApkToolsWorkspace({
     }
   }, [initialTab]);
   const [apkPath, setApkPath] = useState('');
+  const [trustedPublisherSha, setTrustedPublisherSha] = useState('');
   const [report, setReport] = useState<ApkAnalysisReport | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -185,10 +188,19 @@ export function ApkToolsWorkspace({
     );
   }
 
+  const getDeviceContext = () => {
+    const diag = isNativeAndroid() ? getNativeDeviceDiagnostics() : null;
+    return {
+      trustedPublisherSha256: trustedPublisherSha.trim() || undefined,
+      deviceSdk: diag?.ok ? diag.androidApiLevel : undefined,
+      deviceAbis: diag?.ok ? diag.supportedAbis : undefined,
+    };
+  };
+
   const analyzeWorkspaceApk = async (pathStr: string) => {
     setLoading(true);
     try {
-      const res = await api.toolsAnalyzeApkPath(pathStr);
+      const res = await api.toolsAnalyzeApkPath(pathStr, getDeviceContext());
       setReport(res.report);
       onNotify(`Analyzed ${res.report.fileName}`, 'success');
     } catch (err) {
@@ -202,7 +214,11 @@ export function ApkToolsWorkspace({
     if (!file) return;
     setLoading(true);
     try {
-      const res = await api.toolsAnalyzeApkUpload(file);
+      const ctx = getDeviceContext();
+      const res = await api.toolsAnalyzeApkUpload(file, {
+        trustedPublisherSha256: ctx.trustedPublisherSha256,
+        deviceSdk: ctx.deviceSdk,
+      });
       setReport(res.report);
       onNotify(`Analyzed uploaded ${res.report.fileName}`, 'success');
     } catch (err) {
@@ -246,32 +262,68 @@ export function ApkToolsWorkspace({
 
       {tab !== 'compare' ? (
         <>
-          <div className="flex flex-wrap items-center gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
-            <WorkspaceFilePicker
-              mode="file"
-              value={apkPath}
-              extensionsFilter={['.apk', '.xapk', '.apks']}
-              label="Pick APK / XAPK from Workspace"
-              onSelect={(p) => {
-                if (p[0]) {
-                  setApkPath(p[0]);
-                  void analyzeWorkspaceApk(p[0]);
-                }
-              }}
-            />
-            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white cursor-pointer hover:bg-emerald-700">
-              <Upload className="w-3.5 h-3.5" /> Upload APK / XAPK / APKS
-              <input
-                type="file"
-                accept=".apk,.xapk,.apks"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  void handleUploadApk(file);
+          <div className="space-y-2.5 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-3">
+              <WorkspaceFilePicker
+                mode="file"
+                value={apkPath}
+                extensionsFilter={['.apk', '.xapk', '.apks']}
+                label="Pick APK / XAPK from Workspace"
+                onSelect={(p) => {
+                  if (p[0]) {
+                    setApkPath(p[0]);
+                    void analyzeWorkspaceApk(p[0]);
+                  }
                 }}
               />
-            </label>
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white cursor-pointer hover:bg-emerald-700">
+                <Upload className="w-3.5 h-3.5" /> Upload APK / XAPK / APKS
+                <input
+                  type="file"
+                  accept=".apk,.xapk,.apks"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    void handleUploadApk(file);
+                  }}
+                />
+              </label>
+              {isNativeAndroid() && apkPath && apkPath.toLowerCase().endsWith('.apk') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = installNativeApkWithConfirmation(apkPath);
+                    if (!res.ok) {
+                      onNotify(res.error || 'Unable to launch Android Package Installer.', 'error');
+                    } else {
+                      onNotify('Opened Android system Package Installer prompt for confirmation.', 'info');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700"
+                >
+                  <Smartphone className="w-3.5 h-3.5" /> Install APK (System Prompt)
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={trustedPublisherSha}
+                onChange={(e) => setTrustedPublisherSha(e.target.value)}
+                placeholder="Optional: expected trusted publisher signing cert SHA-256 (64 hex or colon-separated)"
+                className="flex-1 min-w-[240px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-[11px] font-mono"
+              />
+              {apkPath && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void analyzeWorkspaceApk(apkPath)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold"
+                >
+                  Re-check
+                </button>
+              )}
+            </div>
           </div>
 
           {loading && (
@@ -306,6 +358,26 @@ export function ApkToolsWorkspace({
                   </div>
                 ))}
               </div>
+              {report.deviceCompatibility && (
+                <div
+                  className={`rounded-2xl border p-3.5 text-xs space-y-1 ${
+                    report.deviceCompatibility.compatible
+                      ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-900 dark:text-emerald-200'
+                      : 'border-rose-200 dark:border-rose-800 bg-rose-50/40 dark:bg-rose-950/20 text-rose-900 dark:text-rose-200'
+                  }`}
+                >
+                  <div className="font-bold">
+                    Device Compatibility (API {report.deviceCompatibility.deviceSdk} ·{' '}
+                    {report.deviceCompatibility.deviceAbis.join(', ') || 'ABI n/a'}):{' '}
+                    {report.deviceCompatibility.compatible ? 'Compatible' : 'Incompatible / Warnings'}
+                  </div>
+                  {report.deviceCompatibility.warnings.map((w, idx) => (
+                    <div key={idx} className="text-[11px]">
+                      • {w}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-950 text-xs space-y-1.5">
                 <div className="font-bold">Static Configuration Observations (Not Confirmed Vulnerabilities)</div>
                 {report.observations.length === 0 ? (
@@ -405,10 +477,36 @@ export function ApkToolsWorkspace({
               </div>
 
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 bg-white dark:bg-slate-950 text-xs space-y-2">
-                <div className="flex items-center gap-2 font-bold">
+                <div className="flex flex-wrap items-center gap-2 font-bold">
                   <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                  Signing Schemes: v1 JAR ({report.signatureSchemesDetected.v1JarSignature ? 'Present' : 'Absent'}) · v2/v3 APK Sig Block ({report.signatureSchemesDetected.apkSigningBlockV2V3Present ? 'Marker Found' : 'Absent'})
+                  <span>Signing Schemes:</span>
+                  {report.signatureSchemesDetected.schemes ? (
+                    (['v1', 'v2', 'v3', 'v4'] as const).map((sch) => (
+                      <span
+                        key={sch}
+                        className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] font-mono uppercase"
+                      >
+                        {sch}: {report.signatureSchemesDetected.schemes[sch].replace(/_/g, ' ')}
+                      </span>
+                    ))
+                  ) : (
+                    <span>
+                      v1 ({report.signatureSchemesDetected.v1JarSignature ? 'Present' : 'Absent'}) · v2/v3 ({report.signatureSchemesDetected.apkSigningBlockV2V3Present ? 'Marker Found' : 'Absent'})
+                    </span>
+                  )}
                 </div>
+                {report.signatureSchemesDetected.trustedPublisherComparison && (
+                  <div
+                    className={`rounded-xl px-3 py-2 text-[11px] font-semibold ${
+                      report.signatureSchemesDetected.trustedPublisherComparison.status === 'matched'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800'
+                        : 'bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 border border-rose-200 dark:border-rose-800'
+                    }`}
+                  >
+                    Trusted Publisher Check ({report.signatureSchemesDetected.trustedPublisherComparison.status.replace(/_/g, ' ')}):{' '}
+                    {report.signatureSchemesDetected.trustedPublisherComparison.detail}
+                  </div>
+                )}
                 <p className="text-slate-500">{report.signatureSchemesDetected.verificationNote}</p>
                 <div className="font-mono text-[11px] break-all">APK SHA-256: {report.sha256}</div>
               </div>
@@ -496,6 +594,14 @@ export function ApkToolsWorkspace({
                       <div><span className="text-slate-500">Size:</span> {formatBytes(d.fileSize)}</div>
                       <div><span className="text-slate-500">Adler32:</span> <span className="font-mono">{d.checksumAdler32}</span></div>
                     </div>
+                    {d.validationWarnings && d.validationWarnings.length > 0 && (
+                      <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-0.5">
+                        <div className="font-bold">DEX Header Bounds Warnings (Header Valid: {String(d.headerValid)})</div>
+                        {d.validationWarnings.map((w, wi) => (
+                          <div key={wi}>• {w}</div>
+                        ))}
+                      </div>
+                    )}
                     {d.sampleClasses && d.sampleClasses.length > 0 && (
                       <div className="space-y-1">
                         <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300">

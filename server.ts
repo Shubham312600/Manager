@@ -70,6 +70,7 @@ import {
   normalizeRelPath,
   permanentlyDeleteRecycleEntries,
   renameItemOnDisk,
+  revalidateAndCleanupDuplicates,
   restoreFromRecycleBin,
   safeSaveFileOnDisk,
   scanForDuplicates,
@@ -94,9 +95,11 @@ import {
   deleteBackup,
   deleteWebDavItem,
   downloadWebDavFile,
+  getBackupRecoveryState,
   getConnectedWebDavQuotas,
   listWebDavDirectory,
   moveWebDavItem,
+  previewBackupRestore,
   runSyncPair,
   searchConnectedWebDavAccounts,
   testCloudAccountConnection,
@@ -104,6 +107,7 @@ import {
   updateCloudAccountConfig,
   uploadWebDavFile,
   verifyAndRestoreBackup,
+  verifyBackupArchive,
 } from './server/lib/cloudAndBackupService';
 import {
   createSftpDirectory,
@@ -163,6 +167,8 @@ import {
   findEmptyFolders,
   findLargeFiles,
   findSensitiveFiles,
+  generateIntegrityManifest,
+  getLastBatchRenameJournal,
   inspectCertificateFile,
   inspectFileMagicAndHex,
   joinFilePartsOnDisk,
@@ -172,19 +178,25 @@ import {
   organizeFolderFiles,
   recoverVaultItems,
   searchFileContents,
+  searchHexPattern,
   searchInsideArchives,
   splitFileOnDisk,
   syncFolderEntries,
+  undoVerifiedBatchRename,
   unlockVaultFile,
+  verifyIntegrityManifest,
 } from './server/lib/toolsService';
 import {
   getLanShareStatus,
   startLanShare,
   stopLanShare,
 } from './server/lib/lanShareService';
+import { runFileSafetyCheck } from './server/lib/fileSafetyService';
+import { getHostDeviceDiagnostics } from './server/lib/deviceDiagnosticsService';
+import { runNetworkDiagnostics } from './server/lib/networkDiagnosticsService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.6.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -1969,6 +1981,23 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         scopeRelPath: req.body.scopePath || '',
         excludeExtensions: req.body.excludeExtensions || [],
         excludeFolders: req.body.excludeFolders || [],
+        includeZeroByte: req.body.includeZeroByte !== false,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/duplicates/cleanup', requireAdmin, async (req, res) => {
+    try {
+      const targets = Array.isArray(req.body?.targets) ? req.body.targets : [];
+      if (targets.length === 0) {
+        return res.status(400).json({ error: 'Provide at least one duplicate target to clean up.' });
+      }
+      const result = await revalidateAndCleanupDuplicates({
+        targets,
+        permanent: Boolean(req.body?.permanent),
       });
       res.json(result);
     } catch (err) {
@@ -2526,9 +2555,41 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     }
   });
 
+  app.get('/api/backups/recovery-state', async (_req, res) => {
+    try {
+      const state = await getBackupRecoveryState();
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/backups/:id/verify', async (req, res) => {
+    try {
+      const report = await verifyBackupArchive(req.params.id);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/backups/:id/preview', async (req, res) => {
+    try {
+      const preview = await previewBackupRestore(req.params.id);
+      res.json({ preview });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
   app.post('/api/backups/:id/restore', requireAdmin, async (req, res) => {
     try {
-      const result = await verifyAndRestoreBackup(req.params.id);
+      if (req.body?.confirmOverwrite !== true) {
+        return res.status(400).json({
+          error: 'Explicit confirmation (confirmOverwrite: true) is required before restoring a backup.',
+        });
+      }
+      const result = await verifyAndRestoreBackup(req.params.id, { confirmOverwrite: true });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -2618,6 +2679,25 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     }
   });
 
+  app.get('/api/tools/batch-rename/journal', async (_req, res) => {
+    try {
+      const journal = await getLastBatchRenameJournal();
+      res.json({ journal });
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/batch-rename/undo', requireAdmin, async (req, res) => {
+    try {
+      const journalId = req.body?.journalId ? String(req.body.journalId) : undefined;
+      const result = await undoVerifiedBatchRename(journalId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
   app.post('/api/tools/checksum', async (req, res) => {
     try {
       const paths = Array.isArray(req.body?.paths) ? req.body.paths.map(String) : [];
@@ -2626,6 +2706,83 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         : ['md5', 'sha1', 'sha256', 'sha512'];
       const results = await computeFileChecksums(paths, algorithms);
       res.json({ results });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/checksum/manifest/generate', async (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths) ? req.body.paths.map(String) : [];
+      const format = req.body?.format === 'zmanager_json' ? 'zmanager_json' : 'sha256sums';
+      const algorithm =
+        req.body?.algorithm === 'md5' ||
+        req.body?.algorithm === 'sha1' ||
+        req.body?.algorithm === 'sha512'
+          ? req.body.algorithm
+          : 'sha256';
+      const result = await generateIntegrityManifest(paths, format, algorithm);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/checksum/manifest/verify', async (req, res) => {
+    try {
+      const manifestText = String(req.body?.manifestText || '');
+      const baseDir = String(req.body?.baseDir || '');
+      const defaultAlgorithm =
+        req.body?.defaultAlgorithm === 'md5' ||
+        req.body?.defaultAlgorithm === 'sha1' ||
+        req.body?.defaultAlgorithm === 'sha512'
+          ? req.body.defaultAlgorithm
+          : 'sha256';
+      const report = await verifyIntegrityManifest(manifestText, baseDir, defaultAlgorithm);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/hex-search', scanRateLimiter, async (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      const query = String(req.body?.query || '');
+      const mode = req.body?.mode === 'ascii' ? 'ascii' : 'hex';
+      const maxMatches = parseFiniteNumber(req.body?.maxMatches, 50);
+      const result = await searchHexPattern(relPath, query, mode, maxMatches);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/safety-check', async (req, res) => {
+    try {
+      const relPath = String(req.body?.path || '');
+      const report = await runFileSafetyCheck(relPath);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.get('/api/tools/device-info', async (_req, res) => {
+    try {
+      const report = await getHostDeviceDiagnostics(APP_VERSION);
+      res.json({ report });
+    } catch (err) {
+      res.status(500).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/network-diagnostics', async (req, res) => {
+    try {
+      const report = await runNetworkDiagnostics(db, {
+        probeRemoteCloud: req.body?.probeRemoteCloud !== false,
+      });
+      res.json({ report });
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
     }
@@ -2846,7 +3003,15 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       if (!relPath) return res.status(400).json({ error: 'APK file path is required.' });
       const fullPath = resolveSafeSubpath(INTERNAL_ROOT, relPath);
       await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
-      const report = await analyzeApkFile(fullPath);
+      const report = await analyzeApkFile(fullPath, {
+        trustedPublisherSha256: req.body?.trustedPublisherSha256
+          ? String(req.body.trustedPublisherSha256)
+          : undefined,
+        deviceSdk: req.body?.deviceSdk !== undefined ? Number(req.body.deviceSdk) : undefined,
+        deviceAbis: Array.isArray(req.body?.deviceAbis)
+          ? req.body.deviceAbis.map(String)
+          : undefined,
+      });
       res.json({ report });
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
@@ -2872,7 +3037,12 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
         return res.status(400).json({ error: 'Upload an .apk, .xapk, or .apks file to analyze.' });
       }
       const buffer = await fsp.readFile(file.path);
-      const report = await analyzeApkBuffer(file.originalname || 'uploaded.apk', buffer);
+      const report = await analyzeApkBuffer(file.originalname || 'uploaded.apk', buffer, {
+        trustedPublisherSha256: req.body?.trustedPublisherSha256
+          ? String(req.body.trustedPublisherSha256)
+          : undefined,
+        deviceSdk: req.body?.deviceSdk !== undefined ? Number(req.body.deviceSdk) : undefined,
+      });
       res.json({ report });
     } catch (err) {
       res.status(400).json({ error: safeError(err) });

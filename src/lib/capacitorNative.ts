@@ -171,6 +171,8 @@ interface NexusNativeBridgeInterface {
   hasCloudCredential?: (providerId: string, accountId: string) => string;
   deleteCloudCredential?: (providerId: string, accountId: string) => string;
   clearAllCloudCredentials?: () => string;
+  getDeviceDiagnostics?: () => string;
+  installApkWithConfirmation?: (pathOrUri: string) => string;
 }
 
 export type MediaStoreCategory = 'images' | 'videos' | 'audio' | 'documents' | 'downloads';
@@ -1654,4 +1656,87 @@ export function clearAllNativeCloudCredentials(): { ok: boolean; error?: string 
     }
   }
   return { ok: false, error: 'Android Keystore credential vault unavailable.' };
+}
+
+export interface NativeDeviceDiagnosticsPayload {
+  ok: boolean;
+  runtime?: string;
+  appVersion?: string;
+  appVersionCode?: number;
+  osLabel?: string;
+  androidApiLevel?: number;
+  deviceModel?: string;
+  cpuArch?: string;
+  supportedAbis?: string[];
+  memory?: Array<{
+    scope: 'whole_device' | 'app_process';
+    label: string;
+    totalBytes: number;
+    availableBytes: number;
+    usedBytes: number;
+    lowMemory?: boolean;
+  }>;
+  volumes?: Array<{
+    id: string;
+    label: string;
+    scope: 'whole_volume' | 'app_accessible';
+    totalBytes?: number | null;
+    freeBytes?: number | null;
+    usedBytes?: number | null;
+    accessible?: boolean;
+    note?: string;
+  }>;
+  permissions?: Array<{
+    name: string;
+    status: string;
+    detail: string;
+  }>;
+  network?: {
+    connected?: boolean;
+    type?: string;
+    isMetered?: boolean | null;
+    detail?: string;
+  };
+  privacyNote?: string;
+  collectedAt?: number;
+  error?: string;
+}
+
+export function getNativeDeviceDiagnostics(): NativeDeviceDiagnosticsPayload | null {
+  if (typeof window !== 'undefined' && window.NexusNative?.getDeviceDiagnostics) {
+    try {
+      const parsed = JSON.parse(window.NexusNative.getDeviceDiagnostics()) as NativeDeviceDiagnosticsPayload;
+      return parsed && parsed.ok ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function installNativeApkWithConfirmation(pathOrUri: string): {
+  ok: boolean;
+  note?: string;
+  errorCode?: string;
+  error?: string;
+} {
+  if (typeof window !== 'undefined' && window.NexusNative?.installApkWithConfirmation) {
+    try {
+      return JSON.parse(window.NexusNative.installApkWithConfirmation(pathOrUri)) as {
+        ok: boolean;
+        note?: string;
+        errorCode?: string;
+        error?: string;
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to launch system APK installer.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: 'System APK installation handoff is only available inside the native Android APK.',
+  };
 }

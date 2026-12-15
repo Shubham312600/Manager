@@ -75,6 +75,7 @@ import {
   storagePermissionManager,
 } from './lib/standaloneStorage';
 import { LAN_SHARE_STATUS_EVENT } from './components/tools/NetworkToolsWorkspace';
+import { emitStorageMutation } from './lib/part5OperationLifecycle';
 import { HomeView } from './components/HomeView';
 import { FileBrowserPane, type ClipboardState } from './components/FileBrowserPane';
 import { BuiltInViewersModal, type ViewerKind } from './components/BuiltInViewersModal';
@@ -1257,6 +1258,7 @@ export const App: React.FC = () => {
             <OperationsCenterView
               onNotify={notify}
               onStorageChanged={() => {
+                emitStorageMutation('transfers');
                 setBrowserRefreshTick((t) => t + 1);
                 void refreshOverview();
               }}
@@ -1264,11 +1266,27 @@ export const App: React.FC = () => {
           )}
 
           {section === 'recycle_bin' && (
-            <RecycleBinView onNotify={notify} onChanged={refreshOverview} />
+            <RecycleBinView
+              onNotify={notify}
+              onChanged={() => {
+                emitStorageMutation('recycle_bin');
+                void refreshOverview();
+              }}
+            />
           )}
 
           {section === 'duplicates' && (
-            <DuplicateFinderView onNotify={notify} onChanged={refreshOverview} />
+            <DuplicateFinderView
+              onNotify={notify}
+              onChanged={() => {
+                emitStorageMutation('duplicates_cleanup');
+                void refreshOverview();
+              }}
+              onCompareFiles={(leftPath, rightPath) => {
+                setComparePaths({ left: leftPath, right: rightPath });
+                setSection('compare');
+              }}
+            />
           )}
 
           {section === 'compare' && (
@@ -1284,6 +1302,7 @@ export const App: React.FC = () => {
               onNavigateFolder={(folderPath) => navigateTo('internal', folderPath)}
               onNotify={notify}
               onChanged={() => {
+                emitStorageMutation('storage_analyzer');
                 setBrowserRefreshTick((t) => t + 1);
                 void refreshOverview();
               }}
@@ -1306,6 +1325,7 @@ export const App: React.FC = () => {
               onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
               onNotify={notify}
               onStorageChanged={() => {
+                emitStorageMutation('tools_hub');
                 setBrowserRefreshTick((t) => t + 1);
                 void refreshOverview();
               }}
@@ -1316,6 +1336,7 @@ export const App: React.FC = () => {
             <AppBuilderView
               onOpenFile={handleOpenFile}
               onStorageChanged={() => {
+                emitStorageMutation('app_builder');
                 setBrowserRefreshTick((t) => t + 1);
                 void refreshOverview();
               }}

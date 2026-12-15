@@ -1,4 +1,12 @@
-import type { NavSection, ToolCategoryId, ToolboxPreferences, ToolboxUsageEntry } from '../types/fileManager';
+import type {
+  NavSection,
+  ToolCapabilityStatus,
+  ToolCategoryId,
+  ToolboxPreferences,
+  ToolboxUsageEntry,
+} from '../types/fileManager';
+
+export type { ToolCapabilityStatus };
 
 export type ToolImplementationStatus =
   | 'fully_implemented'
@@ -6,12 +14,30 @@ export type ToolImplementationStatus =
   | 'android_native_required'
   | 'requires_configuration';
 
-export type ToolAvailabilityState =
-  | 'available'
-  | 'limited_support'
-  | 'requires_permission'
-  | 'requires_configuration'
-  | 'android_only';
+/**
+ * Part 5 7-state capability status model adopted across registry, UI, and tests.
+ */
+export type ToolAvailabilityState = ToolCapabilityStatus;
+
+export const ALL_TOOL_CAPABILITY_STATUSES: readonly ToolCapabilityStatus[] = [
+  'implemented',
+  'device_test_required',
+  'partially_supported',
+  'permission_required',
+  'credentials_required',
+  'unsupported',
+  'unavailable',
+] as const;
+
+export const TOOL_CAPABILITY_LABELS: Record<ToolCapabilityStatus, string> = {
+  implemented: 'Implemented',
+  device_test_required: 'Device Test Required',
+  partially_supported: 'Partially Supported',
+  permission_required: 'Permission Required',
+  credentials_required: 'Credentials Required',
+  unsupported: 'Unsupported',
+  unavailable: 'Unavailable',
+};
 
 export type ToolExecutionTarget =
   | { kind: 'workspace'; workspaceId: string; initialTab?: string }
@@ -30,7 +56,7 @@ export interface ToolCategoryMeta {
   shortcutIconColor: string;
 }
 
-export interface ToolDefinition {
+export interface RawToolDefinition {
   id: string;
   name: string;
   shortDescription: string;
@@ -43,14 +69,30 @@ export interface ToolDefinition {
   requiredPermissions: string[];
   platformRequirements: 'all' | 'android' | 'backend';
   implementationStatus: ToolImplementationStatus;
+  capabilityStatus?: ToolCapabilityStatus;
+  behavior?: 'read_only' | 'destructive';
+  supportsCancellation?: boolean;
+  supportedOutputs?: string[];
+  requiresCredentials?: boolean;
+  handlerId?: string;
   badge?: 'New' | 'Android' | 'Setup';
   limitationsNote?: string;
   target: ToolExecutionTarget;
   featuredInCategory?: boolean;
 }
 
+export interface ToolDefinition extends RawToolDefinition {
+  capabilityStatus: ToolCapabilityStatus;
+  behavior: 'read_only' | 'destructive';
+  supportsCancellation: boolean;
+  supportedOutputs: string[];
+  requiresCredentials: boolean;
+  handlerId: string;
+}
+
 export interface ToolAvailabilityResult {
-  state: ToolAvailabilityState;
+  state: ToolCapabilityStatus;
+  capabilityStatus: ToolCapabilityStatus;
   label: string;
   reason?: string;
   canLaunch: boolean;
@@ -175,7 +217,7 @@ export const TOOL_CATEGORIES: Record<ToolCategoryId, ToolCategoryMeta> = {
  * Adding a new tool only requires registering it here and implementing its workspace handler.
  * Counts shown in the UI are derived strictly from this array — never hardcoded.
  */
-export const TOOL_REGISTRY: readonly ToolDefinition[] = [
+const RAW_TOOL_REGISTRY: readonly RawToolDefinition[] = [
   /* ==================== 1. FILE MANAGEMENT TOOLS (12) ==================== */
   {
     id: 'batch_renamer',
@@ -1137,6 +1179,28 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     implementationStatus: 'fully_implemented',
     target: { kind: 'workspace', workspaceId: 'file_permissions' },
   },
+  {
+    id: 'file_safety_check',
+    name: 'File Safety Check',
+    shortDescription: 'Heuristic format & archive audit',
+    fullDescription: 'Inspect local files for structural risk indicators including magic-byte/MIME/extension mismatch, double extensions, executable/installable types, archive path traversal, zip-bomb expansion ratios, malformed metadata, and embedded active links. Heuristic inspection only — not antivirus or malware detection.',
+    category: 'security',
+    iconName: 'ShieldAlert',
+    iconTint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    keywords: ['safety', 'heuristic', 'risk', 'spoof', 'double extension', 'zip bomb', 'traversal', 'audit', 'malware'],
+    supportedFileTypes: ['*'],
+    requiredPermissions: ['Storage Read'],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    capabilityStatus: 'implemented',
+    behavior: 'read_only',
+    supportsCancellation: true,
+    supportedOutputs: ['safety_report_json'],
+    badge: 'New',
+    limitationsNote: 'Heuristic structural check only; does not perform antivirus signature scanning or guarantee that any file is safe.',
+    target: { kind: 'workspace', workspaceId: 'security_suite', initialTab: 'safety_check' },
+    featuredInCategory: true,
+  },
 
   /* ==================== 7. TEXT, CODE & DOCUMENT TOOLS (12) ==================== */
   {
@@ -1408,11 +1472,118 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
     implementationStatus: 'fully_implemented',
     target: { kind: 'navigate', section: 'sdcard' },
   },
+  {
+    id: 'device_system_info',
+    name: 'Device & System Info',
+    shortDescription: 'Privacy-safe hardware & OS info',
+    fullDescription: 'Inspect Android/runtime OS version, model, CPU ABIs, labeled app-process vs. whole-device memory, accessible storage volumes, permission status, and connectivity type. Never collects IMEI, hardware serials, advertising IDs, contacts, or location.',
+    category: 'storage',
+    iconName: 'Cpu',
+    iconTint: 'bg-teal-500/12 text-teal-600 dark:text-teal-400',
+    keywords: ['device', 'system', 'info', 'diagnostics', 'ram', 'memory', 'abi', 'android', 'permissions', 'hardware'],
+    supportedFileTypes: [],
+    requiredPermissions: [],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    capabilityStatus: 'implemented',
+    behavior: 'read_only',
+    supportsCancellation: false,
+    supportedOutputs: ['diagnostics_report_json'],
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'storage_suite', initialTab: 'device_info' },
+    featuredInCategory: true,
+  },
+  {
+    id: 'backup_verifier',
+    name: 'Backup Verifier & Preview',
+    shortDescription: 'Verify backups & preview restore',
+    fullDescription: 'Independently verify backup archive manifests, SHA-256 checksums, and zip-slip safety, preview exact restore creates/replacements/conflicts before confirmation, and perform staged restore with recovery state.',
+    category: 'storage',
+    iconName: 'ShieldCheck',
+    iconTint: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400',
+    keywords: ['backup', 'verify', 'restore', 'preview', 'dry run', 'integrity', 'manifest', 'recovery'],
+    supportedFileTypes: ['zip'],
+    requiredPermissions: ['Storage Read', 'Admin Session'],
+    platformRequirements: 'all',
+    implementationStatus: 'fully_implemented',
+    capabilityStatus: 'implemented',
+    behavior: 'destructive',
+    supportsCancellation: false,
+    supportedOutputs: ['verification_report_json', 'restore_preview'],
+    badge: 'New',
+    target: { kind: 'workspace', workspaceId: 'storage_suite', initialTab: 'backup_verify' },
+    featuredInCategory: true,
+  },
 ];
+
+const DESTRUCTIVE_TOOL_IDS = new Set([
+  'batch_renamer',
+  'folder_sync',
+  'file_permissions',
+  'file_splitter',
+  'duplicate_finder',
+  'batch_organizer',
+  'file_version_history',
+  'archive_manager',
+  'batch_extract',
+  'file_encryption',
+  'secure_vault',
+  'privacy_cleaner',
+  'empty_folder_finder',
+  'backup_verifier',
+  'cloud_backup_scheduler',
+  'metadata_cleaner',
+]);
+
+const CANCELLABLE_TOOL_IDS = new Set([
+  'storage_analyzer',
+  'duplicate_finder',
+  'checksum_generator',
+  'file_integrity_verifier',
+  'large_file_finder',
+  'empty_folder_finder',
+  'directory_tree',
+  'file_age_cleanup',
+  'content_search',
+  'archive_search',
+  'batch_extract',
+  'file_safety_check',
+  'sensitive_file_finder',
+]);
+
+const CREDENTIAL_TOOL_IDS = new Set(['webdav_tools', 'cloud_manager', 'ftp_sftp_smb']);
+
+function deriveDefaultCapabilityStatus(tool: RawToolDefinition): ToolCapabilityStatus {
+  if (tool.capabilityStatus) return tool.capabilityStatus;
+  if (tool.implementationStatus === 'requires_configuration') return 'credentials_required';
+  if (tool.implementationStatus === 'android_native_required') return 'device_test_required';
+  if (tool.implementationStatus === 'partially_implemented') return 'partially_supported';
+  return 'implemented';
+}
+
+function deriveHandlerId(target: ToolExecutionTarget): string {
+  if (target.kind === 'workspace') {
+    return target.initialTab ? `${target.workspaceId}:${target.initialTab}` : target.workspaceId;
+  }
+  if (target.kind === 'navigate') return `nav:${target.section}`;
+  return 'modal:global_search';
+}
+
+export const TOOL_REGISTRY: readonly ToolDefinition[] = RAW_TOOL_REGISTRY.map((raw) => ({
+  ...raw,
+  capabilityStatus: deriveDefaultCapabilityStatus(raw),
+  behavior: raw.behavior ?? (DESTRUCTIVE_TOOL_IDS.has(raw.id) ? 'destructive' : 'read_only'),
+  supportsCancellation: raw.supportsCancellation ?? CANCELLABLE_TOOL_IDS.has(raw.id),
+  supportedOutputs: raw.supportedOutputs ?? ['interactive_view'],
+  requiresCredentials: raw.requiresCredentials ?? CREDENTIAL_TOOL_IDS.has(raw.id),
+  handlerId: raw.handlerId ?? deriveHandlerId(raw.target),
+}));
 
 export interface ToolRuntimeEnvironment {
   isNativeAndroid: boolean;
   hasBackendConnection: boolean;
+  hasStoragePermission?: boolean;
+  hasConfiguredCloudCredentials?: boolean;
 }
 
 export function normalizeToolboxPreferences(
@@ -1484,47 +1655,143 @@ export function evaluateToolAvailability(
   tool: ToolDefinition,
   env: ToolRuntimeEnvironment
 ): ToolAvailabilityResult {
-  if (tool.implementationStatus === 'requires_configuration') {
-    return {
-      state: 'requires_configuration',
-      label: 'Requires Setup',
-      reason: tool.limitationsNote || 'External credentials or protocol drivers are required.',
-      canLaunch: true,
-    };
+  const makeResult = (
+    status: ToolCapabilityStatus,
+    reason?: string,
+    canLaunch = true
+  ): ToolAvailabilityResult => ({
+    state: status,
+    capabilityStatus: status,
+    label: TOOL_CAPABILITY_LABELS[status],
+    reason,
+    canLaunch,
+  });
+
+  if (tool.capabilityStatus === 'unsupported') {
+    return makeResult(
+      'unsupported',
+      tool.limitationsNote || 'Unsupported on this platform or runtime.',
+      true
+    );
   }
   if (tool.platformRequirements === 'android' && !env.isNativeAndroid) {
-    return {
-      state: 'android_only',
-      label: 'Android Only',
-      reason: tool.limitationsNote || 'Requires the native Android APK runtime.',
-      canLaunch: true,
-    };
+    return makeResult(
+      'unsupported',
+      tool.limitationsNote || 'Requires the native Android APK runtime (PackageManager / native OS APIs).',
+      true
+    );
+  }
+  if (tool.platformRequirements === 'android' && env.isNativeAndroid) {
+    return makeResult(
+      tool.capabilityStatus === 'device_test_required' ? 'device_test_required' : 'implemented',
+      tool.limitationsNote || 'Native Android implementation requires physical Android device verification.',
+      true
+    );
   }
   if (tool.platformRequirements === 'backend' && !env.hasBackendConnection && !env.isNativeAndroid) {
-    return {
-      state: 'requires_configuration',
-      label: 'Backend Required',
-      reason: 'Start the local backend server with "npm run dev" to use this tool.',
-      canLaunch: true,
-    };
+    return makeResult(
+      'unavailable',
+      'Backend service is currently unreachable. Start the local backend server with "npm run dev".',
+      true
+    );
   }
-  if (tool.implementationStatus === 'partially_implemented') {
-    return {
-      state: 'limited_support',
-      label: 'Limited Support',
-      reason: tool.limitationsNote || 'Core workflows are live with documented platform/codec limits.',
-      canLaunch: true,
-    };
+  if (
+    env.hasStoragePermission === false &&
+    tool.requiredPermissions.some((p) => /storage/i.test(p))
+  ) {
+    return makeResult(
+      'permission_required',
+      `Required permission not granted: ${tool.requiredPermissions.join(', ')}.`,
+      true
+    );
   }
-  return {
-    state: 'available',
-    label: 'Available',
-    canLaunch: true,
-  };
+  if (
+    tool.implementationStatus === 'requires_configuration' ||
+    (tool.requiresCredentials && env.hasConfiguredCloudCredentials === false && tool.id === 'webdav_tools')
+  ) {
+    return makeResult(
+      'credentials_required',
+      tool.limitationsNote || 'Configure valid server credentials or account sign-in to use this tool.',
+      true
+    );
+  }
+  if (
+    tool.implementationStatus === 'partially_implemented' ||
+    tool.capabilityStatus === 'partially_supported'
+  ) {
+    return makeResult(
+      'partially_supported',
+      tool.limitationsNote || 'Core workflows are live with documented platform/codec limits.',
+      true
+    );
+  }
+  if (tool.capabilityStatus === 'device_test_required') {
+    return makeResult(
+      'device_test_required',
+      tool.limitationsNote || 'Implemented and tested locally; requires verification on a physical Android device.',
+      true
+    );
+  }
+  if (tool.capabilityStatus === 'permission_required') {
+    return makeResult(
+      'permission_required',
+      tool.limitationsNote || `Requires permissions: ${tool.requiredPermissions.join(', ')}.`,
+      true
+    );
+  }
+  if (tool.capabilityStatus === 'unavailable') {
+    return makeResult(
+      'unavailable',
+      tool.limitationsNote || 'Temporarily unavailable in this runtime environment.',
+      true
+    );
+  }
+  return makeResult('implemented', undefined, true);
 }
 
 export function getToolById(toolId: string): ToolDefinition | undefined {
   return TOOL_REGISTRY.find((t) => t.id === toolId);
+}
+
+export interface ToolRegistryValidationIssue {
+  toolId: string;
+  message: string;
+}
+
+export function validateToolRegistry(
+  registry: readonly ToolDefinition[] = TOOL_REGISTRY
+): { valid: boolean; issues: ToolRegistryValidationIssue[] } {
+  const issues: ToolRegistryValidationIssue[] = [];
+  const seenIds = new Set<string>();
+  const validStatuses = new Set<ToolCapabilityStatus>(ALL_TOOL_CAPABILITY_STATUSES);
+
+  for (const tool of registry) {
+    if (!tool.id || !tool.id.trim()) {
+      issues.push({ toolId: '(empty)', message: 'Tool ID must not be empty.' });
+    } else if (seenIds.has(tool.id)) {
+      issues.push({ toolId: tool.id, message: `Duplicate tool ID "${tool.id}".` });
+    } else {
+      seenIds.add(tool.id);
+    }
+
+    if (!TOOL_CATEGORIES[tool.category]) {
+      issues.push({ toolId: tool.id, message: `Invalid category "${tool.category}".` });
+    }
+    if (!validStatuses.has(tool.capabilityStatus)) {
+      issues.push({
+        toolId: tool.id,
+        message: `Invalid 7-state capabilityStatus "${String(tool.capabilityStatus)}".`,
+      });
+    }
+    if (!tool.handlerId || !tool.handlerId.trim()) {
+      issues.push({ toolId: tool.id, message: 'Missing handlerId for tool dispatch.' });
+    }
+    if (!tool.name.trim() || !tool.shortDescription.trim() || !tool.fullDescription.trim()) {
+      issues.push({ toolId: tool.id, message: 'Tool must provide non-empty name and descriptions.' });
+    }
+  }
+
+  return { valid: issues.length === 0, issues };
 }
 
 export interface ToolSearchFilterOptions {
@@ -1532,7 +1799,7 @@ export interface ToolSearchFilterOptions {
   category?: ToolCategoryId | 'all';
   onlyFavorites?: boolean;
   onlyAvailable?: boolean;
-  statusFilter?: 'all' | ToolAvailabilityState;
+  statusFilter?: 'all' | ToolCapabilityStatus;
   includeDisabled?: boolean;
   prefs: ToolboxPreferences;
   env: ToolRuntimeEnvironment;
@@ -1552,11 +1819,17 @@ export function searchAndFilterTools(options: ToolSearchFilterOptions): ToolDefi
     if (options.onlyFavorites && !favSet.has(tool.id)) return false;
     if (options.onlyAvailable) {
       const avail = evaluateToolAvailability(tool, options.env);
-      if (avail.state !== 'available' && avail.state !== 'limited_support') return false;
+      if (
+        avail.capabilityStatus !== 'implemented' &&
+        avail.capabilityStatus !== 'partially_supported' &&
+        avail.capabilityStatus !== 'device_test_required'
+      ) {
+        return false;
+      }
     }
     if (options.statusFilter && options.statusFilter !== 'all') {
       const avail = evaluateToolAvailability(tool, options.env);
-      if (avail.state !== options.statusFilter) return false;
+      if (avail.capabilityStatus !== options.statusFilter) return false;
     }
     if (tokens.length === 0) return true;
 
@@ -1673,6 +1946,7 @@ export function getRegistryCounts(): {
   partiallyImplemented: number;
   androidNativeRequired: number;
   requiresConfiguration: number;
+  byCapabilityStatus: Record<ToolCapabilityStatus, number>;
   byCategory: Record<ToolCategoryId, number>;
 } {
   const byCategory: Record<ToolCategoryId, number> = {
@@ -1686,6 +1960,15 @@ export function getRegistryCounts(): {
     code: 0,
     storage: 0,
   };
+  const byCapabilityStatus: Record<ToolCapabilityStatus, number> = {
+    implemented: 0,
+    device_test_required: 0,
+    partially_supported: 0,
+    permission_required: 0,
+    credentials_required: 0,
+    unsupported: 0,
+    unavailable: 0,
+  };
   let fullyImplemented = 0;
   let partiallyImplemented = 0;
   let androidNativeRequired = 0;
@@ -1693,6 +1976,7 @@ export function getRegistryCounts(): {
 
   for (const t of TOOL_REGISTRY) {
     byCategory[t.category]++;
+    byCapabilityStatus[t.capabilityStatus]++;
     if (t.implementationStatus === 'fully_implemented') fullyImplemented++;
     else if (t.implementationStatus === 'partially_implemented') partiallyImplemented++;
     else if (t.implementationStatus === 'android_native_required') androidNativeRequired++;
@@ -1705,6 +1989,7 @@ export function getRegistryCounts(): {
     partiallyImplemented,
     androidNativeRequired,
     requiresConfiguration,
+    byCapabilityStatus,
     byCategory,
   };
 }

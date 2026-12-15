@@ -669,6 +669,8 @@ export interface FileSignatureDetection {
   actualExtension: string;
   extensionMismatch: boolean;
   isBinary: boolean;
+  isExecutableOrScript?: boolean;
+  polyglotSuspicion?: string | null;
   note?: string;
 }
 
@@ -676,6 +678,7 @@ const MAGIC_SIGNATURES: Array<{
   format: string;
   mime: string;
   exts: string[];
+  executable?: boolean;
   match: (b: Uint8Array) => boolean;
 }> = [
   { format: 'PNG Image', mime: 'image/png', exts: ['png'], match: (b) => b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
@@ -690,16 +693,37 @@ const MAGIC_SIGNATURES: Array<{
   { format: '7-Zip Archive', mime: 'application/x-7z-compressed', exts: ['7z'], match: (b) => b.length >= 6 && b[0] === 0x37 && b[1] === 0x7a && b[2] === 0xbc && b[3] === 0xaf && b[4] === 0x27 && b[5] === 0x1c },
   { format: 'RAR Archive', mime: 'application/vnd.rar', exts: ['rar'], match: (b) => b.length >= 7 && b[0] === 0x52 && b[1] === 0x61 && b[2] === 0x72 && b[3] === 0x21 && b[4] === 0x1a && b[5] === 0x07 },
   { format: 'POSIX TAR Archive', mime: 'application/x-tar', exts: ['tar'], match: (b) => b.length >= 263 && b[257] === 0x75 && b[258] === 0x73 && b[259] === 0x74 && b[260] === 0x61 && b[261] === 0x72 },
-  { format: 'Android Dalvik Executable (DEX)', mime: 'application/vnd.android.dex', exts: ['dex'], match: (b) => b.length >= 4 && b[0] === 0x64 && b[1] === 0x65 && b[2] === 0x78 && b[3] === 0x0a },
-  { format: 'ELF Executable / Shared Library', mime: 'application/x-elf', exts: ['so', 'elf', 'o', 'bin'], match: (b) => b.length >= 4 && b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46 },
+  { format: 'Android Dalvik Executable (DEX)', mime: 'application/vnd.android.dex', exts: ['dex'], executable: true, match: (b) => b.length >= 4 && b[0] === 0x64 && b[1] === 0x65 && b[2] === 0x78 && b[3] === 0x0a },
+  { format: 'ELF Executable / Shared Library', mime: 'application/x-elf', exts: ['so', 'elf', 'o', 'bin'], executable: true, match: (b) => b.length >= 4 && b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46 },
+  { format: 'Windows PE / MZ Executable', mime: 'application/vnd.microsoft.portable-executable', exts: ['exe', 'dll', 'sys', 'scr'], executable: true, match: (b) => b.length >= 2 && b[0] === 0x4d && b[1] === 0x5a },
   { format: 'SQLite 3 Database', mime: 'application/vnd.sqlite3', exts: ['sqlite', 'sqlite3', 'db'], match: (b) => b.length >= 16 && new TextDecoder().decode(b.slice(0, 15)) === 'SQLite format 3' },
   { format: 'WAV Audio (RIFF)', mime: 'audio/wav', exts: ['wav'], match: (b) => b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x41 && b[10] === 0x56 && b[11] === 0x45 },
   { format: 'MP4 / QuickTime Video', mime: 'video/mp4', exts: ['mp4', 'm4v', 'm4a', 'mov'], match: (b) => b.length >= 8 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 },
   { format: 'MP3 Audio', mime: 'audio/mpeg', exts: ['mp3'], match: (b) => (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) || (b.length >= 2 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0) },
   { format: 'OGG Media', mime: 'audio/ogg', exts: ['ogg', 'oga', 'ogv'], match: (b) => b.length >= 4 && b[0] === 0x4f && b[1] === 0x67 && b[2] === 0x67 && b[3] === 0x53 },
   { format: 'FLAC Audio', mime: 'audio/flac', exts: ['flac'], match: (b) => b.length >= 4 && b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43 },
-  { format: 'WebAssembly Binary', mime: 'application/wasm', exts: ['wasm'], match: (b) => b.length >= 4 && b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d },
+  { format: 'WebAssembly Binary', mime: 'application/wasm', exts: ['wasm'], executable: true, match: (b) => b.length >= 4 && b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d },
 ];
+
+function detectConservativePolyglot(bytes: Uint8Array, primaryFormat: string): string | null {
+  if (bytes.length < 16) return null;
+  // Check for ZIP local header embedded after image/PDF header (common JPEG+ZIP or GIF+ZIP polyglot)
+  if (
+    primaryFormat.includes('Image') ||
+    primaryFormat.includes('PDF')
+  ) {
+    for (let i = 8; i + 4 <= Math.min(bytes.length, 65536); i++) {
+      if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x03 && bytes[i + 3] === 0x04) {
+        return `Embedded ZIP local file header (PK\\x03\\x04) found inside ${primaryFormat} at offset 0x${i.toString(16).toUpperCase()} (possible polyglot/appended archive).`;
+      }
+    }
+    const asciiScan = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 8192)));
+    if (/<script[\s>]/i.test(asciiScan)) {
+      return `Embedded <script> marker detected inside ${primaryFormat} header window (possible polyglot payload).`;
+    }
+  }
+  return null;
+}
 
 export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSignatureDetection {
   const actualExtension = filename.includes('.')
@@ -713,6 +737,7 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
   for (const sig of MAGIC_SIGNATURES) {
     if (sig.match(bytes)) {
       const extensionMismatch = Boolean(actualExtension && !sig.exts.includes(actualExtension));
+      const polyglotSuspicion = detectConservativePolyglot(bytes, sig.format);
       return {
         detectedFormat: sig.format,
         mimeType: sig.mime,
@@ -721,9 +746,11 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
         actualExtension,
         extensionMismatch,
         isBinary: true,
+        isExecutableOrScript: Boolean(sig.executable || actualExtension === 'apk'),
+        polyglotSuspicion,
         note: extensionMismatch
           ? `Warning: File extension ".${actualExtension}" does not match detected magic header (${sig.format}).`
-          : undefined,
+          : polyglotSuspicion || undefined,
       };
     }
   }
@@ -742,6 +769,21 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
   const isText = checkLen > 0 && nonPrintable / checkLen < 0.05;
   if (isText) {
     const sample = new TextDecoder('utf-8', { fatal: false }).decode(bytes.slice(0, 512)).trim();
+    const hasShebang = sample.startsWith('#!');
+    if (hasShebang) {
+      return {
+        detectedFormat: 'Executable Script (Shebang #!)',
+        mimeType: 'text/x-shellscript',
+        signatureHex,
+        expectedExtensions: ['sh', 'bash', 'py', 'rb', 'pl', 'js'],
+        actualExtension,
+        extensionMismatch: Boolean(actualExtension && ['jpg', 'jpeg', 'png', 'pdf', 'mp3', 'mp4'].includes(actualExtension)),
+        isBinary: false,
+        isExecutableOrScript: true,
+        polyglotSuspicion: null,
+        note: 'Script begins with #! interpreter directive.',
+      };
+    }
     if (sample.startsWith('{') || sample.startsWith('[')) {
       return {
         detectedFormat: 'JSON / Structured Text',
@@ -751,17 +793,22 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
         actualExtension,
         extensionMismatch: false,
         isBinary: false,
+        isExecutableOrScript: false,
+        polyglotSuspicion: null,
       };
     }
-    if (sample.startsWith('<?xml') || sample.startsWith('<svg') || sample.startsWith('<!DOCTYPE html')) {
+    if (sample.startsWith('<?xml') || sample.startsWith('<svg') || sample.startsWith('<!DOCTYPE html') || /^<html[\s>]/i.test(sample)) {
+      const isHtml = sample.startsWith('<!DOCTYPE html') || /^<html[\s>]/i.test(sample);
       return {
-        detectedFormat: sample.startsWith('<!DOCTYPE html') ? 'HTML Document' : 'XML / SVG Document',
-        mimeType: sample.startsWith('<!DOCTYPE html') ? 'text/html' : 'application/xml',
+        detectedFormat: isHtml ? 'HTML Document' : 'XML / SVG Document',
+        mimeType: isHtml ? 'text/html' : 'application/xml',
         signatureHex,
         expectedExtensions: ['xml', 'svg', 'html', 'htm'],
         actualExtension,
-        extensionMismatch: false,
+        extensionMismatch: Boolean(actualExtension && ['jpg', 'jpeg', 'png', 'pdf', 'zip', 'mp4'].includes(actualExtension)),
         isBinary: false,
+        isExecutableOrScript: /<script[\s>]/i.test(sample),
+        polyglotSuspicion: null,
       };
     }
     return {
@@ -772,6 +819,8 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
       actualExtension,
       extensionMismatch: false,
       isBinary: false,
+      isExecutableOrScript: ['sh', 'bat', 'cmd', 'ps1', 'vbs'].includes(actualExtension),
+      polyglotSuspicion: null,
     };
   }
 
@@ -783,6 +832,8 @@ export function detectFileSignature(bytes: Uint8Array, filename = ''): FileSigna
     actualExtension,
     extensionMismatch: false,
     isBinary: bytes.length > 0,
+    isExecutableOrScript: false,
+    polyglotSuspicion: null,
     note: bytes.length === 0 ? 'File contains no bytes to classify.' : 'No known magic signature matched.',
   };
 }
@@ -818,4 +869,54 @@ export function formatHexDump(bytes: Uint8Array, baseOffset = 0, maxBytes = 4096
     });
   }
   return rows;
+}
+
+export function parseHexSearchQuery(query: string, mode: 'hex' | 'ascii'): Uint8Array {
+  const raw = String(query || '');
+  if (!raw.trim()) {
+    throw new Error('Search query cannot be empty.');
+  }
+  if (mode === 'ascii') {
+    const encoded = new TextEncoder().encode(raw);
+    if (encoded.length > 256) {
+      throw new Error('ASCII search query is capped at 256 bytes.');
+    }
+    return encoded;
+  }
+  const cleaned = raw.replace(/[\s,:-]+/g, '');
+  if (cleaned.length === 0 || cleaned.length % 2 !== 0 || !/^[a-fA-F0-9]+$/.test(cleaned)) {
+    throw new Error('Hex query must contain an even number of hexadecimal digits (e.g., "50 4B 03 04").');
+  }
+  if (cleaned.length > 512) {
+    throw new Error('Hex search query is capped at 256 bytes.');
+  }
+  const out = new Uint8Array(cleaned.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function searchBytesInBuffer(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  baseOffset = 0,
+  maxMatches = 100
+): number[] {
+  if (needle.length === 0 || haystack.length < needle.length) return [];
+  const matches: number[] = [];
+  const limit = haystack.length - needle.length;
+  for (let i = 0; i <= limit && matches.length < maxMatches; i++) {
+    let ok = true;
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matches.push(baseOffset + i);
+    }
+  }
+  return matches;
 }
