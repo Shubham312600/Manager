@@ -37,9 +37,11 @@ test('package.json includes Capacitor v7 Android dependencies and APK build scri
   }
 
   assert.equal(pkg.scripts['cap:sync'], 'npm run build && npx cap sync android');
+  assert.equal(pkg.scripts['release:dry-run'], 'node scripts/validate-release-dry-run.mjs');
   assert.ok(pkg.scripts['android:apk:debug']?.includes('assembleDebug'));
   assert.ok(pkg.scripts['android:apk:release']?.includes('assembleRelease'));
   assert.ok(fs.existsSync(path.join(ROOT, 'package-lock.json')), 'package-lock.json should exist for reproducible npm ci builds');
+  assert.ok(fs.existsSync(path.join(ROOT, 'scripts/validate-release-dry-run.mjs')), 'Zero-publish release dry-run script must exist');
 
   const fullPkg = JSON.parse(readFile('package.json')) as {
     version: string;
@@ -181,9 +183,11 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
   assert.match(ciWorkflow, /npm run lint/);
   assert.match(ciWorkflow, /npm test/);
   assert.match(ciWorkflow, /npx eslint firestore\.rules/);
+  assert.match(ciWorkflow, /npm audit --omit=dev/);
+  assert.match(ciWorkflow, /npm run release:dry-run/);
   assert.match(ciWorkflow, /npm run build/);
   assert.match(ciWorkflow, /npx cap sync android/);
-  assert.match(ciWorkflow, /\.\/gradlew testDebugUnitTest assembleDebug --no-daemon/);
+  assert.match(ciWorkflow, /\.\/gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon/);
   assert.match(ciWorkflow, /actions\/upload-artifact@v4/);
   assert.doesNotMatch(
     ciWorkflow,
@@ -216,8 +220,12 @@ test('GitHub Actions strictly separates CI verification (debug artifact only) fr
   assert.match(releaseWorkflow, /ANDROID_SIGNING_CERT_SHA256/);
   assert.match(releaseWorkflow, /android-actions\/setup-android@v3/);
   assert.match(releaseWorkflow, /packages:\s*'platform-tools build-tools;35\.0\.0 platforms;android-35'/);
+  assert.match(releaseWorkflow, /resolvedVersionName/);
+  assert.match(releaseWorkflow, /resolvedVersionCode/);
   assert.match(releaseWorkflow, /npm ci/);
   assert.match(releaseWorkflow, /npx eslint firestore\.rules/);
+  assert.match(releaseWorkflow, /npm audit --omit=dev/);
+  assert.match(releaseWorkflow, /npm run release:dry-run/);
   assert.match(releaseWorkflow, /npx cap sync android/);
   assert.match(releaseWorkflow, /\.\/gradlew testDebugUnitTest assembleRelease --no-daemon/);
   assert.match(releaseWorkflow, /apksigner/);
@@ -263,12 +271,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.pfx/);
 });
 
-test('Version bumped to 2.6.0 (versionCode 22) and hardened Android bridge, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, SAF, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Version History, and 79 Tools are configured', () => {
+test('Version bumped to 2.7.0 (versionCode 23) and hardened Android bridge, SAF sync/indexing, Keystore/Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.6.0');
+  assert.equal(pkg.version, '2.7.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -278,8 +286,8 @@ test('Version bumped to 2.6.0 (versionCode 22) and hardened Android bridge, Keys
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.6\.0"/);
-  assert.match(buildGradle, /:\s*22\b/);
+  assert.match(buildGradle, /:\s*"2\.7\.0"/);
+  assert.match(buildGradle, /:\s*23\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);
@@ -306,6 +314,17 @@ test('Version bumped to 2.6.0 (versionCode 22) and hardened Android bridge, Keys
   assert.match(workerJava, /ERROR_PROVIDER_UNAVAILABLE/);
   assert.match(workerJava, /ERROR_PERMISSION_REVOKED/);
   assert.match(workerJava, /setProgressAsync/);
+  assert.match(workerJava, /countReadableSafItemsBounded/);
+  assert.match(workerJava, /validateAndExtractConfinedHrefPath/);
+  assert.match(workerJava, /downloadToSafStreamingAtomic/);
+  assert.match(workerJava, /uploadSafFileStreaming/);
+
+  const safJava = readFile('android/app/src/main/java/com/nexus/filemanager/SafStorageManager.java');
+  assert.match(safJava, /resolveNonOverwritingLocalFile/);
+
+  const virtualListTs = readFile('src/lib/virtualList.ts');
+  assert.match(virtualListTs, /computeVirtualWindow/);
+  assert.match(virtualListTs, /VIRTUALIZATION_THRESHOLD/);
 
   const schedulerJava = readFile('android/app/src/main/java/com/nexus/filemanager/SyncWorkScheduler.java');
   assert.match(schedulerJava, /enqueueUniquePeriodicWork/);

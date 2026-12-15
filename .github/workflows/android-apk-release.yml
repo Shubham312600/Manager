@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Exact semantic version tag to release (e.g. v2.5.0). Must match package.json and android/app/build.gradle.'
+        description: 'Exact semantic version tag to release (e.g. v2.7.0). Must match package.json and android/app/build.gradle.'
         required: true
         type: string
       confirm_production_release:
@@ -82,9 +82,9 @@ jobs:
           EXPECTED_VERSION="${RELEASE_TAG#v}"
           PKG_VERSION=$(node -e "const p = require('./package.json'); console.log(p.version || '');")
           LOCK_VERSION=$(node -e "const l = require('./package-lock.json'); console.log(l.version || (l.packages && l.packages[''] && l.packages[''].version) || '');")
-          ANDROID_VERSION_NAME=$(sed -n 's/.*: "\([^"]*\)".*/\1/p' android/app/build.gradle | head -n 1)
-          ANDROID_VERSION_CODE=$(sed -n 's/^[[:space:]]*: \([0-9][0-9]*\)[[:space:]]*$/\1/p' android/app/build.gradle | head -n 1)
-          ANDROID_APP_ID=$(sed -n 's/.*applicationId "\([^"]*\)".*/\1/p' android/app/build.gradle | head -n 1)
+          ANDROID_VERSION_NAME=$(node -e "const s = require('node:fs').readFileSync('android/app/build.gradle','utf8'); const m = s.match(/def\\s+resolvedVersionName\\s*=[\\s\\S]*?:\\s*\"([^\"]+)\"/); console.log(m ? m[1] : '');")
+          ANDROID_VERSION_CODE=$(node -e "const s = require('node:fs').readFileSync('android/app/build.gradle','utf8'); const m = s.match(/def\\s+resolvedVersionCode\\s*=[\\s\\S]*?:\\s*([0-9]+)/); console.log(m ? m[1] : '');")
+          ANDROID_APP_ID=$(node -e "const s = require('node:fs').readFileSync('android/app/build.gradle','utf8'); const m = s.match(/applicationId\\s+\"([^\"]+)\"/); console.log(m ? m[1] : '');")
 
           if [[ -z "${PKG_VERSION}" || -z "${LOCK_VERSION}" || -z "${ANDROID_VERSION_NAME}" || -z "${ANDROID_VERSION_CODE}" || -z "${ANDROID_APP_ID}" ]]; then
             echo "Error: Unable to read canonical version metadata from package.json, package-lock.json, or android/app/build.gradle." >&2
@@ -230,6 +230,8 @@ jobs:
           npm run lint
           npm test
           npx eslint firestore.rules
+          npm audit --omit=dev
+          npm run release:dry-run
 
       - name: Build production web bundle
         env:

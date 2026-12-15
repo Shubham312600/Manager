@@ -2,19 +2,25 @@
 node_modules/
 dist/
 release-assets/
+release-staging/
+ci-debug-artifact/
+android/.gradle/
+android/app/build/
 
 # Local runtime state & private secrets
 workspace_data/
 workspace_storage/
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.jks
 *.keystore
 *.p12
 *.pfx
+*.pem
 
 # Local test/tool artifacts
 .playwright-cli/
 .DS_Store
 *.log
+*.hprof

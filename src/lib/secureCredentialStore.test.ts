@@ -72,12 +72,20 @@ function createMockNativeKeystore() {
 }
 
 function makePropfindSuccessFetch(capturedAuthHeaders: string[]) {
-  return async (_url: string | URL | Request, init?: RequestInit) => {
+  return async (url: string | URL | Request, init?: RequestInit) => {
     const hdrs = (init?.headers || {}) as Record<string, string>;
     if (hdrs.Authorization) capturedAuthHeaders.push(hdrs.Authorization);
+    const reqUrl = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+    let hrefPath = '/dav/';
+    try {
+      const parsed = new URL(reqUrl);
+      hrefPath = parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+    } catch {
+      hrefPath = '/dav/';
+    }
     const xml =
       '<?xml version="1.0" encoding="utf-8"?>' +
-      '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>';
+      `<D:multistatus xmlns:D="DAV:"><D:response><D:href>${hrefPath}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`;
     return new Response(xml, { status: 207, headers: { 'Content-Type': 'application/xml' } });
   };
 }

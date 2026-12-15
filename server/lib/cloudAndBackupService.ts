@@ -954,7 +954,8 @@ export function parseWebDavMultiStatus(
   accountId: string
 ): StorageItem[] {
   const items: StorageItem[] = [];
-  const basePathname = new URL(baseUrl).pathname.replace(/\/+$/, '');
+  const parsedBase = new URL(baseUrl);
+  const basePathname = parsedBase.pathname.replace(/\/+$/, '');
   const responseRegex = /<(?:\w+:)?response\b[^>]*>([\s\S]*?)<\/(?:\w+:)?response>/gi;
   let match: RegExpExecArray | null;
 
@@ -963,20 +964,45 @@ export function parseWebDavMultiStatus(
     const hrefMatch = /<(?:\w+:)?href\b[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i.exec(block);
     if (!hrefMatch) continue;
     const rawHref = unescapeXmlEntities(hrefMatch[1].trim());
-    let href = rawHref;
-    try {
-      href = decodeURIComponent(rawHref);
-    } catch {
-      href = rawHref;
+    if (!rawHref || rawHref.includes('\0') || rawHref.includes('\r') || rawHref.includes('\n')) {
+      continue;
     }
-    try {
-      if (href.startsWith('http://') || href.startsWith('https://')) {
-        href = new URL(href).pathname;
+
+    let rawPath = rawHref;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref) || rawHref.startsWith('//')) {
+      let hrefUrl: URL;
+      try {
+        hrefUrl = new URL(rawHref.startsWith('//') ? `${parsedBase.protocol}${rawHref}` : rawHref);
+      } catch {
+        continue;
       }
-    } catch {
-      // keep raw path
+      if (hrefUrl.origin !== parsedBase.origin) {
+        // Strictly drop cross-origin <href> entries
+        continue;
+      }
+      rawPath = hrefUrl.pathname;
     }
-    const stripped = href.startsWith(basePathname) ? href.slice(basePathname.length) : href;
+
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      decoded = rawPath;
+    }
+    if (decoded.includes('\0') || decoded.includes('\\') || decoded.split('/').some((s) => s === '..')) {
+      continue;
+    }
+    const normalizedDecoded = decoded.replace(/\/+$/, '');
+    if (
+      basePathname &&
+      normalizedDecoded !== basePathname &&
+      !normalizedDecoded.startsWith(`${basePathname}/`)
+    ) {
+      // Strictly confine <href> inside the configured WebDAV base path
+      continue;
+    }
+
+    const stripped = basePathname ? normalizedDecoded.slice(basePathname.length) : normalizedDecoded;
     const rel = normalizeRelPath(stripped);
     if (!rel || rel === parentRel) continue;
 
@@ -1251,6 +1277,22 @@ export async function runSyncPair(pairId: string): Promise<{
       }
     }
 
+    const writeSyncBufferAtomic = async (targetFull: string, buf: Buffer): Promise<void> => {
+      await fsp.mkdir(path.dirname(targetFull), { recursive: true });
+      const tmpFull = `${targetFull}.zm_sync_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fsp.writeFile(tmpFull, buf);
+        const st = await fsp.stat(tmpFull);
+        if (st.size !== buf.length) {
+          throw new Error('Staged sync file size verification failed.');
+        }
+        await fsp.rename(tmpFull, targetFull);
+      } catch (err) {
+        await fsp.unlink(tmpFull).catch(() => {});
+        throw err;
+      }
+    };
+
     const allKeys = new Set([...localMap.keys(), ...remoteFiles.keys()]);
     for (const rel of allKeys) {
       if (rel.includes('/')) continue;
@@ -1259,6 +1301,9 @@ export async function runSyncPair(pairId: string): Promise<{
 
       if (loc && !rem) {
         if (pair.direction === 'upload' || pair.direction === 'two_way') {
+          if (loc.size > MAX_WEBDAV_DOWNLOAD_BYTES) {
+            throw new Error(`Local file "${rel}" exceeds the ${Math.round(MAX_WEBDAV_DOWNLOAD_BYTES / (1024 * 1024))} MB sync transfer limit.`);
+          }
           const buf = await fsp.readFile(loc.full);
           if (isSftp) {
             await uploadSftpFile(account, remoteBaseRel ? `${remoteBaseRel}/${rel}` : rel, buf);
@@ -1276,8 +1321,7 @@ export async function runSyncPair(pairId: string): Promise<{
             ? await downloadSftpFile(account, rem.path)
             : await downloadWebDavFile(account, rem.path);
           const dst = resolveSafeSubpath(localDir, rel);
-          await fsp.mkdir(path.dirname(dst), { recursive: true });
-          await fsp.writeFile(dst, dl.buffer);
+          await writeSyncBufferAtomic(dst, dl.buffer);
           downloadedCount++;
         }
         continue;
@@ -1290,6 +1334,9 @@ export async function runSyncPair(pairId: string): Promise<{
         const remHash = crypto.createHash('sha256').update(dl.buffer).digest('hex');
         if (loc.sha256 !== remHash) {
           if (pair.conflictPolicy === 'keep_local') {
+            if (loc.size > MAX_WEBDAV_DOWNLOAD_BYTES) {
+              throw new Error(`Local file "${rel}" exceeds the ${Math.round(MAX_WEBDAV_DOWNLOAD_BYTES / (1024 * 1024))} MB sync transfer limit.`);
+            }
             const buf = await fsp.readFile(loc.full);
             if (isSftp) {
               await uploadSftpFile(account, remoteBaseRel ? `${remoteBaseRel}/${rel}` : rel, buf);
@@ -1298,14 +1345,14 @@ export async function runSyncPair(pairId: string): Promise<{
             }
             uploadedCount++;
           } else if (pair.conflictPolicy === 'keep_remote') {
-            await fsp.writeFile(loc.full, dl.buffer);
+            await writeSyncBufferAtomic(loc.full, dl.buffer);
             downloadedCount++;
           } else if (pair.conflictPolicy === 'keep_both') {
             const ext = path.extname(rel);
             const stem = ext ? rel.slice(0, -ext.length) : rel;
             const conflictCopy = `${stem}_remote_conflict_${Date.now()}${ext}`;
             const dst = resolveSafeSubpath(localDir, conflictCopy);
-            await fsp.writeFile(dst, dl.buffer);
+            await writeSyncBufferAtomic(dst, dl.buffer);
             downloadedCount++;
           } else {
             conflicts.push({

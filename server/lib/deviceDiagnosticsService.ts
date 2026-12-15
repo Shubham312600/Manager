@@ -8,7 +8,7 @@ import os from 'node:os';
 import type { DeviceDiagnosticsReport, StorageVolumeSummary } from '../../src/types/fileManager';
 import { getStorageLocations } from './storageService';
 
-export async function getHostDeviceDiagnostics(appVersion = '2.6.0'): Promise<DeviceDiagnosticsReport> {
+export async function getHostDeviceDiagnostics(appVersion = '2.7.0'): Promise<DeviceDiagnosticsReport> {
   const memUsage = process.memoryUsage();
   const totalRam = os.totalmem();
   const freeRam = os.freemem();

@@ -62,13 +62,15 @@ jobs:
           fi
           npm ci --no-audit --no-fund
 
-      - name: Type-check, run automated test suite, and lint Firestore rules
+      - name: Type-check, run automated test suite, security audit, release dry-run, and lint Firestore rules
         shell: bash
         run: |
           set -euo pipefail
           npm run lint
           npm test
           npx eslint firestore.rules
+          npm audit --omit=dev
+          npm run release:dry-run
 
       - name: Build production web bundle
         env:
@@ -92,7 +94,7 @@ jobs:
           fi
           echo "Verified: assembleRelease failed closed when production signing configuration is absent."
 
-      - name: Run Android JVM unit tests & compile Debug APK
+      - name: Run Android JVM unit tests, Android Lint & compile Debug APK
         shell: bash
         run: |
           set -euo pipefail
@@ -101,7 +103,7 @@ jobs:
           fi
           cd android
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
 
       - name: Verify exact CI Debug APK output
         shell: bash

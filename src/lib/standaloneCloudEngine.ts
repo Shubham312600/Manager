@@ -12,6 +12,7 @@ import type {
 import type { DirectoryResponse } from './api';
 import {
   standaloneBytesToBase64,
+  standaloneDeletePath,
   standaloneGetBaseName,
   standaloneGetExtension,
   standaloneGetParentPath,
@@ -23,6 +24,7 @@ import {
   standalonePathExists,
   standaloneReadBytes,
   standaloneRecordOperation,
+  standaloneRenamePath,
   standaloneSha256Hex,
   standaloneStatPath,
   standaloneValidateItemName,
@@ -406,28 +408,66 @@ export function parseWebDavMultiStatusXml(
       quotaAvailableBytes = Number(availRaw);
     }
 
-    let pathname = hrefRaw;
-    if (/^https?:\/\//i.test(hrefRaw)) {
-      try {
-        pathname = new URL(hrefRaw).pathname;
-      } catch {
-        pathname = hrefRaw;
-      }
+    const trimmedHref = hrefRaw.trim();
+    if (
+      !trimmedHref ||
+      trimmedHref.includes('\0') ||
+      trimmedHref.includes('\r') ||
+      trimmedHref.includes('\n')
+    ) {
+      throw new WebDavRequestError(
+        'MALFORMED_XML',
+        207,
+        'WebDAV PROPFIND <href> contains invalid control characters.'
+      );
     }
-    const decodedPathname = pathname
-      .split('/')
-      .map((s) => safeDecodeURIComponent(s))
-      .join('/')
-      .replace(/\/+$/, '');
 
-    if (decodedPathname === selfFullPath.replace(/\/+$/, '')) {
+    let pathname = trimmedHref;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedHref) || trimmedHref.startsWith('//')) {
+      let parsedHref: URL;
+      try {
+        parsedHref = new URL(trimmedHref.startsWith('//') ? `${base.protocol}${trimmedHref}` : trimmedHref);
+      } catch {
+        throw new WebDavRequestError(
+          'MALFORMED_XML',
+          207,
+          'WebDAV PROPFIND <href> contains an unparseable URL.'
+        );
+      }
+      if (parsedHref.origin !== base.origin) {
+        throw new WebDavRequestError(
+          'MALFORMED_XML',
+          207,
+          `WebDAV PROPFIND <href> origin (${parsedHref.origin}) does not match configured endpoint origin (${base.origin}).`
+        );
+      }
+      pathname = parsedHref.pathname;
+    }
+
+    const decodedSegments = pathname.split('/').map((s) => safeDecodeURIComponent(s));
+    if (decodedSegments.some((s) => s === '..' || s.includes('\\') || s.includes('\0'))) {
+      throw new WebDavRequestError(
+        'MALFORMED_XML',
+        207,
+        'WebDAV PROPFIND <href> contains illegal path traversal segments.'
+      );
+    }
+    const decodedPathname = decodedSegments.join('/').replace(/\/+$/, '');
+    const normalizedSelf = selfFullPath.replace(/\/+$/, '');
+
+    if (basePath && decodedPathname !== basePath && !decodedPathname.startsWith(`${basePath}/`)) {
+      throw new WebDavRequestError(
+        'MALFORMED_XML',
+        207,
+        `WebDAV PROPFIND <href> path escaped configured base folder (${basePath}).`
+      );
+    }
+
+    if (decodedPathname === normalizedSelf) {
       continue;
     }
 
-    let relPath = decodedPathname;
-    if (basePath && relPath.startsWith(basePath)) {
-      relPath = relPath.slice(basePath.length);
-    }
+    let relPath = basePath ? decodedPathname.slice(basePath.length) : decodedPathname;
     relPath = standaloneNormalizePath(relPath);
     if (!relPath || relPath === cleanReqDir) continue;
 
@@ -808,45 +848,140 @@ async function webDavPutBytes(
   };
 }
 
-async function webDavMkcol(account: StandaloneCloudAccountRecord, relPath: string): Promise<void> {
-  const url = buildWebDavUrl(account.endpointUrl!, relPath, true);
-  const res = await fetch(url, {
-    method: 'MKCOL',
-    headers: buildAuthHeadersForAccount(account),
-  });
-  if (!res.ok && res.status !== 201 && res.status !== 405) {
-    throw new Error(`Failed to create WebDAV folder "${relPath}" (HTTP ${res.status}).`);
+async function writeLocalFileStagedVerified(
+  targetPath: string,
+  bytes: Uint8Array,
+  expectedSha256?: string
+): Promise<string> {
+  const expectedSha = expectedSha256 || (await computeBytesSha256Hex(bytes));
+  const parentDir = standaloneGetParentPath(targetPath);
+  if (parentDir) {
+    await standaloneMkdir(parentDir);
+  }
+  const tempPath = standaloneJoinPath(
+    parentDir,
+    `.zm_sync_tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.tmp`
+  );
+  let committed = false;
+  try {
+    await standaloneWriteBytes(tempPath, bytes);
+    const written = await standaloneReadBytes(tempPath);
+    if (written.byteLength !== bytes.byteLength) {
+      throw new Error('Staged local file write failed length verification.');
+    }
+    const writtenSha = await computeBytesSha256Hex(written);
+    if (writtenSha !== expectedSha) {
+      throw new Error('Staged local file write failed SHA-256 verification.');
+    }
+    if (await standalonePathExists(targetPath)) {
+      await standaloneDeletePath(targetPath, false);
+    }
+    await standaloneRenamePath(tempPath, targetPath);
+    committed = true;
+    return expectedSha;
+  } finally {
+    if (!committed) {
+      await standaloneDeletePath(tempPath, false).catch(() => {});
+    }
   }
 }
 
-async function webDavDelete(account: StandaloneCloudAccountRecord, relPath: string): Promise<void> {
+async function webDavMkcol(
+  account: StandaloneCloudAccountRecord,
+  relPath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const url = buildWebDavUrl(account.endpointUrl!, relPath, true);
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'MKCOL',
+      headers: buildAuthHeadersForAccount(account),
+    },
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    signal
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
+      `WebDAV authentication failed creating folder "${relPath}" (HTTP ${res.status}).`
+    );
+  }
+  if (!res.ok && res.status !== 201 && res.status !== 405) {
+    throw new WebDavRequestError(
+      res.status >= 500 || res.status === 429 ? 'SERVER_ERROR' : 'NETWORK_ERROR',
+      res.status,
+      `Failed to create WebDAV folder "${relPath}" (HTTP ${res.status}).`
+    );
+  }
+}
+
+async function webDavDelete(
+  account: StandaloneCloudAccountRecord,
+  relPath: string,
+  signal?: AbortSignal
+): Promise<void> {
   const url = buildWebDavUrl(account.endpointUrl!, relPath, false);
-  const res = await fetch(url, {
-    method: 'DELETE',
-    headers: buildAuthHeadersForAccount(account),
-  });
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'DELETE',
+      headers: buildAuthHeadersForAccount(account),
+    },
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    signal
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
+      `WebDAV authentication failed deleting "${relPath}" (HTTP ${res.status}).`
+    );
+  }
   if (!res.ok && res.status !== 204 && res.status !== 404) {
-    throw new Error(`Failed to delete "${relPath}" on WebDAV (HTTP ${res.status}).`);
+    throw new WebDavRequestError(
+      res.status >= 500 || res.status === 429 ? 'SERVER_ERROR' : 'NETWORK_ERROR',
+      res.status,
+      `Failed to delete "${relPath}" on WebDAV (HTTP ${res.status}).`
+    );
   }
 }
 
 async function webDavMove(
   account: StandaloneCloudAccountRecord,
   fromRel: string,
-  toRel: string
+  toRel: string,
+  signal?: AbortSignal
 ): Promise<void> {
   const fromUrl = buildWebDavUrl(account.endpointUrl!, fromRel, false);
   const destUrl = buildWebDavUrl(account.endpointUrl!, toRel, false);
-  const res = await fetch(fromUrl, {
-    method: 'MOVE',
-    headers: {
-      ...buildAuthHeadersForAccount(account),
-      Destination: destUrl,
-      Overwrite: 'F',
+  const res = await fetchWithTimeout(
+    fromUrl,
+    {
+      method: 'MOVE',
+      headers: {
+        ...buildAuthHeadersForAccount(account),
+        Destination: destUrl,
+        Overwrite: 'F',
+      },
     },
-  });
+    DEFAULT_WEBDAV_TIMEOUT_MS,
+    signal
+  );
+  if (res.status === 401 || res.status === 403) {
+    throw new WebDavRequestError(
+      'AUTH_FAILED',
+      res.status,
+      `WebDAV authentication failed moving "${fromRel}" (HTTP ${res.status}).`
+    );
+  }
   if (!res.ok && res.status !== 201 && res.status !== 204) {
-    throw new Error(`Failed to rename/move "${fromRel}" on WebDAV (HTTP ${res.status}).`);
+    throw new WebDavRequestError(
+      res.status >= 500 || res.status === 429 ? 'SERVER_ERROR' : 'NETWORK_ERROR',
+      res.status,
+      `Failed to rename/move "${fromRel}" on WebDAV (HTTP ${res.status}).`
+    );
   }
 }
 
@@ -1354,15 +1489,14 @@ export const standaloneCloudApi = {
               }
             }
           }
-          await standaloneWriteBytes(destPath, bytes);
+          await writeLocalFileStagedVerified(destPath, bytes);
         }
 
         if (payload.action === 'move') {
           if (payload.sourceProviderId === 'cloud_webdav' && srcAcc) {
             await webDavDelete(srcAcc, src);
           } else {
-            const { standaloneDeletePath } = await import('./standaloneStorage');
-            await standaloneDeletePath(src);
+            await standaloneDeletePath(src, false);
           }
         }
 
@@ -1592,8 +1726,7 @@ export const standaloneCloudApi = {
       if (!loc && rem) {
         if (pair.direction === 'download' || pair.direction === 'two_way') {
           const dl = await webDavGetBytes(acc, rem.path, options?.signal);
-          const sha = await computeBytesSha256Hex(dl.bytes);
-          await standaloneWriteBytes(localFilePath, dl.bytes);
+          const sha = await writeLocalFileStagedVerified(localFilePath, dl.bytes);
           downloadedCount += 1;
           pairBaseline[fileName] = {
             localSha256: sha,
@@ -1726,8 +1859,7 @@ export const standaloneCloudApi = {
 
         if (!localChanged && remoteChanged && (pair.direction === 'download' || pair.direction === 'two_way')) {
           const dl = prefetchedRemote || (await webDavGetBytes(acc, rem.path, options?.signal));
-          const remoteSha = await computeBytesSha256Hex(dl.bytes);
-          await standaloneWriteBytes(localFilePath, dl.bytes);
+          const remoteSha = await writeLocalFileStagedVerified(localFilePath, dl.bytes);
           downloadedCount += 1;
           pairBaseline[fileName] = {
             localSha256: remoteSha,
@@ -1776,8 +1908,7 @@ export const standaloneCloudApi = {
           });
         } else if (pair.conflictPolicy === 'keep_remote' && (pair.direction === 'download' || pair.direction === 'two_way')) {
           const dl = prefetchedRemote || (await webDavGetBytes(acc, rem.path, options?.signal));
-          const remoteSha = await computeBytesSha256Hex(dl.bytes);
-          await standaloneWriteBytes(localFilePath, dl.bytes);
+          const remoteSha = await writeLocalFileStagedVerified(localFilePath, dl.bytes);
           downloadedCount += 1;
           pairBaseline[fileName] = {
             localSha256: remoteSha,
@@ -1800,7 +1931,7 @@ export const standaloneCloudApi = {
           const dot = fileName.lastIndexOf('.');
           const baseName = dot > 0 ? fileName.slice(0, dot) : fileName;
           const ext = dot > 0 ? fileName.slice(dot) : '';
-          await standaloneWriteBytes(
+          await writeLocalFileStagedVerified(
             standaloneJoinPath(pair.localPath, `${baseName}_remote_${Date.now()}${ext}`),
             dl.bytes
           );

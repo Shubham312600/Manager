@@ -1,7 +1,7 @@
 {
   "name": "nexus-file-manager",
   "private": true,
-  "version": "2.6.0",
+  "version": "2.7.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -9,6 +9,7 @@
     "start": "tsx server.ts",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts",
+    "release:dry-run": "node scripts/validate-release-dry-run.mjs",
     "cap:add:android": "npx cap add android",
     "cap:sync": "npm run build && npx cap sync android",
     "android:apk:debug": "npm run cap:sync && cd android && ./gradlew assembleDebug",
