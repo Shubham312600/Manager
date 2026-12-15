@@ -53,6 +53,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -671,7 +672,7 @@ public class MainActivity extends BridgeActivity {
         if (pathOrUri != null) {
             int dot = pathOrUri.lastIndexOf('.');
             if (dot >= 0 && dot < pathOrUri.length() - 1) {
-                String ext = pathOrUri.substring(dot + 1).toLowerCase();
+                String ext = pathOrUri.substring(dot + 1).toLowerCase(Locale.ROOT);
                 String detected = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
                 if (detected != null && !detected.isEmpty()) {
                     return detected;
@@ -824,10 +825,7 @@ public class MainActivity extends BridgeActivity {
                 }
 
                 PackageManager pm = getPackageManager();
-                int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    ? PackageManager.MATCH_ALL
-                    : PackageManager.MATCH_DEFAULT_ONLY;
-                List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, flags);
+                List<ResolveInfo> resolved = pm.queryIntentActivities(queryIntent, PackageManager.MATCH_ALL);
 
                 JSONArray apps = new JSONArray();
                 Set<String> seen = new HashSet<>();
@@ -1755,7 +1753,7 @@ public class MainActivity extends BridgeActivity {
                         volJson.put("freeBytes", free);
                         volJson.put("usedBytes", used);
 
-                        String lower = volumeRoot.toLowerCase();
+                        String lower = volumeRoot.toLowerCase(Locale.ROOT);
                         if (lower.contains("usb") || lower.contains("otg")) {
                             volJson.put("label", "USB OTG Storage");
                             if (!root.has("usbOtg")) root.put("usbOtg", volJson);
@@ -1974,7 +1972,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String installApkWithConfirmation(String pathOrUri) {
             if (!isTrustedWebViewOrigin()) return errorJson("ORIGIN_DENIED", "Untrusted WebView origin denied.");
-            if (pathOrUri == null || !pathOrUri.trim().toLowerCase().endsWith(".apk")) {
+            if (pathOrUri == null || !pathOrUri.trim().toLowerCase(Locale.ROOT).endsWith(".apk")) {
                 return errorJson("INVALID_APK", "Only .apk files can be handed to the Android system Package Installer.");
             }
             try {

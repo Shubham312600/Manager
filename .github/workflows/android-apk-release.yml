@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Exact semantic version tag to release (e.g. v2.7.0). Must match package.json and android/app/build.gradle.'
+        description: 'Exact semantic version tag to release (e.g. v2.8.0). Must match package.json and android/app/build.gradle.'
         required: true
         type: string
       confirm_production_release:

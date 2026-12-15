@@ -13,6 +13,7 @@ on:
       - 'feature/**'
       - 'fix/**'
       - 'chore/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,7 +48,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
+          packages: 'platform-tools build-tools;34.0.0 build-tools;35.0.0 platforms;android-35'
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -105,7 +106,7 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
 
-      - name: Verify exact CI Debug APK output
+      - name: Verify exact CI Debug APK output & metadata
         shell: bash
         run: |
           set -euo pipefail
@@ -114,8 +115,17 @@ jobs:
             echo "Error: Expected CI debug APK not found or empty at ${DEBUG_APK}." >&2
             exit 1
           fi
+          AAPT2_BIN=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -maxdepth 2 -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "${AAPT2_BIN}" ]; then
+            BADGING=$("${AAPT2_BIN}" dump badging "${DEBUG_APK}")
+            echo "${BADGING}" | head -n 5
+            echo "${BADGING}" | grep -q "package: name='com.nexus.filemanager'"
+          fi
           mkdir -p ci-debug-artifact
           cp "${DEBUG_APK}" "ci-debug-artifact/zmanager-ci-debug-${GITHUB_RUN_NUMBER}.apk"
+          if [ -f "android/app/build/reports/lint-results-debug.txt" ]; then
+            cp "android/app/build/reports/lint-results-debug.txt" "ci-debug-artifact/lint-results-debug.txt"
+          fi
           (cd ci-debug-artifact && sha256sum "zmanager-ci-debug-${GITHUB_RUN_NUMBER}.apk" > SHA256SUMS.txt)
 
       - name: Upload clearly labeled CI Debug APK artifact (NOT a GitHub Release)
@@ -125,5 +135,6 @@ jobs:
           path: |
             ci-debug-artifact/zmanager-ci-debug-${{ github.run_number }}.apk
             ci-debug-artifact/SHA256SUMS.txt
+            ci-debug-artifact/lint-results-debug.txt
           retention-days: 14
           if-no-files-found: error

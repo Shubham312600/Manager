@@ -1,6 +1,7 @@
 package com.nexus.filemanager;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.Context;
@@ -95,6 +96,7 @@ public final class MediaStoreIndexer {
         return Math.max(0, requested);
     }
 
+    @SuppressLint("InlinedApi")
     public static String[] getRequiredPermissionsForCategory(String category, int sdkInt) {
         String norm = normalizeCategory(category);
         if (sdkInt >= 34) { // Android 14+ (API 34)

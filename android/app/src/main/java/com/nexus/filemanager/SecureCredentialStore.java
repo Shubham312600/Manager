@@ -234,7 +234,7 @@ public final class SecureCredentialStore {
         }
         String key = storageKey(providerId, accountId);
         boolean existed = getPrefs().contains(key);
-        getPrefs().edit().remove(key).commit();
+        getPrefs().edit().remove(key).apply();
         try {
             JSONObject ok = new JSONObject();
             ok.put("ok", true);
@@ -246,7 +246,7 @@ public final class SecureCredentialStore {
     }
 
     public JSONObject clearAllCredentials() {
-        getPrefs().edit().clear().commit();
+        getPrefs().edit().clear().apply();
         try {
             JSONObject ok = new JSONObject();
             ok.put("ok", true);

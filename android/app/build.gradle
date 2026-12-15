@@ -3,11 +3,11 @@ apply plugin: 'com.android.application'
 def envVersionCode = System.getenv("ANDROID_VERSION_CODE")
 def resolvedVersionCode = (envVersionCode != null && envVersionCode.trim().isInteger())
     ? envVersionCode.trim().toInteger()
-    : 23
+    : 24
 def envVersionName = System.getenv("ANDROID_VERSION_NAME")
 def resolvedVersionName = (envVersionName != null && !envVersionName.trim().isEmpty())
     ? envVersionName.trim()
-    : "2.7.0"
+    : "2.8.0"
 def envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim()
 def envKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
 def envKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim()
@@ -110,6 +110,8 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation "androidx.work:work-runtime:$androidxWorkVersion"
+    implementation "androidx.biometric:biometric:$androidxBiometricVersion"
+    implementation "androidx.documentfile:documentfile:$androidxDocumentFileVersion"
     implementation "com.google.guava:listenablefuture:1.0"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"

@@ -12,6 +12,7 @@ import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import androidx.documentfile.provider.DocumentFile;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -73,6 +74,32 @@ public final class SafStorageManager {
         if (transferId != null) {
             cancelledTransfers.remove(transferId.trim());
         }
+    }
+
+    /**
+     * Resolves a Jetpack DocumentFile root for a persisted SAF tree URI for OEM provider interop.
+     */
+    public DocumentFile resolveDocumentFileTree(Uri treeUri) {
+        if (appContext == null || treeUri == null) {
+            return null;
+        }
+        try {
+            return DocumentFile.fromTreeUri(appContext, treeUri);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static String normalizeDocumentFileDisplayName(String rawName, String fallback) {
+        String safeFallback = (fallback == null || fallback.trim().isEmpty()) ? "External Storage" : fallback.trim();
+        if (rawName == null) {
+            return safeFallback;
+        }
+        String cleaned = rawName.replaceAll("[\\p{Cntrl}]", "").trim();
+        if (cleaned.isEmpty() || ".".equals(cleaned) || "..".equals(cleaned)) {
+            return safeFallback;
+        }
+        return cleaned.length() > 160 ? cleaned.substring(0, 160) : cleaned;
     }
 
     public static String buildTempTransferName(String finalName) {

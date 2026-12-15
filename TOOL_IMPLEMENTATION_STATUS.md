@@ -1,4 +1,4 @@
-# Tool Implementation Status — ZManager v2.7.0 (`versionCode 23`, Part 6)
+# Tool Implementation Status — ZManager v2.8.0 (`versionCode 24`, Unified 6-Spec Release)
 
 Status figures below match `getRegistryCounts()` and `evaluateToolAvailability()` in `src/lib/toolsRegistry.ts` verbatim.
 
@@ -37,7 +37,7 @@ Status figures below match `getRegistryCounts()` and `evaluateToolAvailability()
 
 2. **`device_system_info` (Device & System Info — `storage`, `implemented`)**
    - **Files**: `android/app/src/main/java/com/nexus/filemanager/DeviceDiagnosticsManager.java`, `server/lib/deviceDiagnosticsService.ts`, `src/lib/capacitorNative.ts`, `src/lib/api.ts`, `src/components/tools/StorageToolsWorkspace.tsx`, `server.ts` (`GET /api/tools/device-info`).
-   - **Capabilities**: Reports OS/API level, supported ABIs, app version (`2.7.0` / `versionCode 23`), clearly separated whole-device RAM vs app-process heap/RSS memory, whole-volume vs app-accessible storage volumes, permission states, and connectivity summary.
+   - **Capabilities**: Reports OS/API level, supported ABIs, app version (`2.8.0` / `versionCode 24`), clearly separated whole-device RAM vs app-process heap/RSS memory, whole-volume vs app-accessible storage volumes, permission states, and connectivity summary.
    - **Privacy & Limitation**: Never collects IMEI, hardware serial numbers, SIM/IMSI, MAC addresses, or advertising IDs. Native Android ActivityManager/StatFs/ConnectivityManager paths require physical Android device verification.
 
 3. **`backup_verifier` (Backup Verifier & Restore Preview — `storage`, `implemented`)**
@@ -71,4 +71,4 @@ Status figures below match `getRegistryCounts()` and `evaluateToolAvailability()
 ### `device_test_required` (1 on Android / `unsupported` on Web)
 1. **`installed_apps` (App Manager)**
    - **Implemented**: Native Android `InstalledAppsManager.java` + origin-locked `@JavascriptInterface` bridge in `MainActivity.java` + `<queries>` launcher intent in `AndroidManifest.xml`.
-   - **Limitation**: Requires Android APK runtime; compiled in debug APK (`v2.7.0` / `versionCode 23`) and awaits physical Android device verification.
+   - **Limitation**: Requires Android APK runtime; compiled in debug APK (`v2.8.0` / `versionCode 24`) and awaits physical Android device verification.

@@ -1356,7 +1356,7 @@ public class BackgroundSyncWorker extends Worker {
         }
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);
-        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.7.0");
+        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.8.0");
         if (authHeader != null && !authHeader.isEmpty()) {
             conn.setRequestProperty("Authorization", authHeader);
         }
@@ -1494,7 +1494,7 @@ public class BackgroundSyncWorker extends Worker {
             context.getSharedPreferences(PREFS_SYNC_MANIFEST, Context.MODE_PRIVATE)
                 .edit()
                 .putString(jobId, arr.toString())
-                .commit();
+                .apply();
         } catch (Exception ignored) {}
     }
 

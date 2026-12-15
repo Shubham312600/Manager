@@ -7,12 +7,12 @@ import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.NetworkInfo;
 import android.os.Build;
 import android.os.Environment;
 import android.os.StatFs;
 import androidx.core.content.ContextCompat;
 import java.io.File;
+import java.util.Locale;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -200,29 +200,21 @@ public final class DeviceDiagnosticsManager {
             boolean metered = cm.isActiveNetworkMetered();
             boolean connected = false;
             String type = "offline";
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                Network active = cm.getActiveNetwork();
-                NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;
-                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                    connected = true;
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) type = "wifi";
-                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) type = "cellular";
-                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) type = "ethernet";
-                    else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) type = "vpn";
-                    else type = "other";
-                }
-            } else {
-                NetworkInfo info = cm.getActiveNetworkInfo();
-                if (info != null && info.isConnected()) {
-                    connected = true;
-                    type = info.getTypeName() != null ? info.getTypeName().toLowerCase() : "connected";
-                }
+            Network active = cm.getActiveNetwork();
+            NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                connected = true;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) type = "wifi";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) type = "cellular";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) type = "ethernet";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) type = "vpn";
+                else type = "other";
             }
             net.put("connected", connected);
             net.put("type", type);
             net.put("isMetered", connected ? metered : JSONObject.NULL);
             net.put("detail", connected
-                ? ("Connected via " + type.toUpperCase() + (metered ? " (metered)" : " (unmetered)"))
+                ? ("Connected via " + type.toUpperCase(Locale.ROOT) + (metered ? " (metered)" : " (unmetered)"))
                 : "No active internet connectivity detected.");
         } catch (Exception e) {
             net.put("connected", false);

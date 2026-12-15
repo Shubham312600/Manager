@@ -2,6 +2,20 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.8.0] — 2026-12-15 (Android `versionCode 24`)
+
+### Unified 6-Spec Consolidation, Dependency Upgrades, Android Lint Cleanup & CI APK Hardening
+- **Dependency Upgrades & Zero-Deprecation Audit (`package.json`, `package-lock.json`, `android/app/build.gradle`, `android/variables.gradle`)**:
+  - Upgraded deprecated `multer@1.4.5-lts.2` to stable **`multer@^2.5.0`** (`@types/multer@^2.3.0`), eliminating upstream npm deprecation warnings while keeping `npm audit --omit=dev` at **`0 vulnerabilities`**.
+  - Added official Android Jetpack libraries **`androidx.biometric:biometric:1.1.0`** and **`androidx.documentfile:documentfile:1.0.1`**.
+- **Native Jetpack Biometric & DocumentFile Enhancements (`BiometricVaultManager.java`, `SafStorageManager.java`, `SecurityToolsWorkspace.tsx`)**:
+  - Upgraded `BiometricVaultManager` to query `BiometricManager.canAuthenticate(...)` across API 23–35 (following official Android 10 `KeyguardManager.isDeviceSecure()` fallback guidance), exposing accurate `biometricEnrolled`, `biometricStatus`, and `deviceCredentialSupported` states in the Secure Vault UI.
+  - Added `SafStorageManager.resolveDocumentFileTree()` and `normalizeDocumentFileDisplayName()` backed by Jetpack `DocumentFile` for improved OEM document-provider interoperability.
+- **Android Lint & Manifest Compliance Cleanup (`AndroidManifest.xml`, `data_extraction_rules.xml`, `backup_rules.xml`, `ic_launcher*.xml`, `MainActivity.java`, `DeviceDiagnosticsManager.java`, `MediaStoreIndexer.java`, `SecureCredentialStore.java`, `BackgroundSyncWorker.java`)**:
+  - Moved `<uses-permission>` declarations ahead of `<application>`, added Android 12+ zero-backup `data_extraction_rules.xml` & `backup_rules.xml`, added `<monochrome>` adaptive icon layers for Android 13+ themed icons, switched extension/protocol case conversions to `Locale.ROOT`, removed obsolete API 23 checks, annotated API 33/34 permission routing cleanly, and switched background SharedPreferences writes to `.apply()`.
+- **GitHub Actions CI APK Reliability (`.github/workflows/ci.yml`)**:
+  - Added manual `workflow_dispatch` trigger, pre-installed matching Build-Tools `34.0.0` + `35.0.0`, added `aapt2 dump badging` verification on the Debug APK, and bundled `lint-results-debug.txt` alongside the CI Debug APK and `SHA256SUMS.txt` (while keeping signed production releases strictly separated and fail-closed).
+
 ## [2.7.0] — 2026-12-15 (Android `versionCode 23`)
 
 ### Part 6: Security, Integration, Performance & Final Verification

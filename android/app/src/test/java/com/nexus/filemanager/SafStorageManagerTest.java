@@ -80,4 +80,12 @@ public class SafStorageManagerTest {
             tempDir.delete();
         }
     }
+
+    @Test
+    public void normalizesDocumentFileDisplayNamesSafely() {
+        assertEquals("SD Card", SafStorageManager.normalizeDocumentFileDisplayName("  SD Card\n", "Fallback"));
+        assertEquals("Fallback", SafStorageManager.normalizeDocumentFileDisplayName("..", "Fallback"));
+        assertEquals("Fallback", SafStorageManager.normalizeDocumentFileDisplayName("   ", "Fallback"));
+        assertEquals("External Storage", SafStorageManager.normalizeDocumentFileDisplayName(null, null));
+    }
 }

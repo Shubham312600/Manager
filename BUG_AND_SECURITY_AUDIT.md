@@ -1,6 +1,16 @@
 # Bug & Security Audit Report — ZManager
 
-## Current Security Audit Update — 2026-12-15 (`v2.7.0` / `versionCode 23`, Part 6: Security, Integration, Performance & Final Verification)
+## Current Security Audit Update — 2026-12-15 (`v2.8.0` / `versionCode 24`, Unified 6-Spec Build, Native Jetpack Libraries & Lint Hardening)
+
+| ID | Severity | Location | Finding / Remediation | Current Status | Verification Evidence |
+| --- | --- | --- | --- | --- | --- |
+| **U6-DEP-01** | **MEDIUM** | `package.json`, `package-lock.json` | **Deprecated `multer@1.4.5-lts.2` Dependency**: Upgraded `multer` to `^2.5.0` and `@types/multer` to `^2.3.0`, eliminating the upstream deprecation warning while maintaining streaming disk-backed upload caps and `0 vulnerabilities`. | `CI VERIFIED` | `npm audit --omit=dev` (exit 0, `found 0 vulnerabilities`), `npm test` (228/228 passed) |
+| **U6-SEC-01** | **MEDIUM** | `android/app/src/main/AndroidManifest.xml`, `res/xml/data_extraction_rules.xml`, `res/xml/backup_rules.xml` | **Android 12+ Cloud/Device-Transfer Backup Rules**: Added explicit zero-backup `data_extraction_rules.xml` and `backup_rules.xml` aligned with `android:allowBackup="false"`, preventing inadvertent cloud or D2D extraction of app-private data/vault metadata on Android 12–15. | `CI VERIFIED` | `./gradlew lintDebug` (0 errors; `DataExtractionRules` & `ManifestOrder` warnings cleared), `src/lib/apkReleaseConfig.test.ts` |
+| **U6-SEC-02** | **LOW** | `android/.../BiometricVaultManager.java`, `SafStorageManager.java`, `DeviceDiagnosticsManager.java`, `MainActivity.java`, `SecureCredentialStore.java` | **Jetpack Biometric Enrollment Status, Locale-Safe Parsing & Async Prefs**: Integrated `androidx.biometric:biometric:1.1.0` (distinguishing strong biometric enrollment vs hardware-present unenrolled vs device-credential fallback across API 23–35) and `androidx.documentfile:documentfile:1.0.1`; replaced bare `.toLowerCase()`/`.toUpperCase()` with `Locale.ROOT` and `.commit()` with `.apply()`. | `CI VERIFIED` (JVM); `NOT DEVICE-TESTED` | `BiometricVaultManagerTest` (5/5), `SafStorageManagerTest` (6/6), `./gradlew lintDebug` (41 → 11 warnings, 0 Java/Manifest/Security warnings) |
+
+---
+
+## Historical Security Audit Update — 2026-12-15 (`v2.7.0` / `versionCode 23`, Part 6: Security, Integration, Performance & Final Verification)
 
 | ID | Severity | Location | Finding / Remediation | Current Status | Verification Evidence |
 | --- | --- | --- | --- | --- | --- |
@@ -10,7 +20,7 @@
 | **P6-SEC-04** | **MEDIUM** | `android/.../SafStorageManager.java` | **Silent Local File Overwrite on SAF Copy Collision**: `copySafToInternal` previously deleted an existing local file at the destination path before copying. **Remediated:** added `resolveNonOverwritingLocalFile()` to preserve existing files by generating non-colliding `name (n).ext` paths and reporting `renamedOnCollision`. | `CI VERIFIED` (JVM); `NOT DEVICE-TESTED` | `SafStorageManagerTest.java` (`resolvesNonOverwritingLocalFilesWithoutSilentOverwrite`, 5/5 passed) |
 | **P6-REL-01** | **MEDIUM** | `server/lib/database.ts`, `src/lib/standaloneCloudEngine.ts` | **Non-Transactional Migrations & Non-Idempotent `keep_both` Sync**: Upgraded SQLite schema migrations to v4 (`migration_audit`) with automatic pre-upgrade `.bak` backups and per-step atomic `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK`. Updated standalone WebDAV `keep_both` sync to use `_remote_conflict_` naming, checkpoint baselines, filter local conflict artifacts on re-sync, and return structured `status: 'failed'` history on 401/429/500/abort without touching local files. | `CI VERIFIED` | `server/lib/part6Hardening.test.ts` (5/5 passed) |
 | **P6-HYG-01** | **LOW** | `src/components/cloud/ConnectedProvidersSection.tsx`, `server/lib/masterFile3Tools.test.ts`, `scripts/validate-release-dry-run.mjs` | **Source Secret-Hygiene & Zero-Publish Dry-Run**: Removed literal PEM private-key header strings from UI placeholder and test fixtures; verified `npm run release:dry-run` passes 11/11 checks and `assembleRelease` fails closed without production secrets. | `CI VERIFIED` | `npm run release:dry-run` (11/11 passed), `assembleRelease` fail-closed test |
-| **P6-DEP-01** | **INFO** | `package.json`, `package-lock.json` | **Production Dependency Audit (`npm audit --omit=dev`)**: 0 reported vulnerabilities. Note: `multer@1.4.5-lts.2` emits an upstream npm deprecation notice (upgrade to `multer@2.x` deferred to avoid unnecessary breaking multipart API churn during final stabilization; tracked in `KNOWN_LIMITATIONS.md`). | `CI VERIFIED` | `npm audit --omit=dev` (exit 0, `found 0 vulnerabilities`) |
+| **P6-DEP-01** | **INFO** | `package.json`, `package-lock.json` | **Production Dependency Audit (`npm audit --omit=dev`)**: 0 reported vulnerabilities (deprecated `multer@1.4.5-lts.2` subsequently upgraded to `multer@2.5.0` in `v2.8.0`). | `CI VERIFIED` | `npm audit --omit=dev` (exit 0, `found 0 vulnerabilities`) |
 
 ---
 
