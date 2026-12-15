@@ -373,7 +373,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.9.0' };
+      return { ok: true, version: '2.9.1' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -2144,8 +2144,8 @@ export const api = {
           },
           app: {
             name: 'ZManager',
-            versionName: r.appVersion || '2.9.0',
-            versionCode: typeof r.appVersionCode === 'number' ? r.appVersionCode : 25,
+            versionName: r.appVersion || '2.9.1',
+            versionCode: typeof r.appVersionCode === 'number' ? r.appVersionCode : 26,
             buildType: 'android',
           },
           memory: {
@@ -2207,8 +2207,8 @@ export const api = {
             },
             app: {
               name: 'ZManager',
-              versionName: '2.9.0',
-              versionCode: 25,
+              versionName: '2.9.1',
+              versionCode: 26,
               buildType: 'standalone',
             },
             memory: {

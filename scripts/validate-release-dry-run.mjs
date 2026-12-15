@@ -169,15 +169,15 @@ function main() {
     yamlErrors.length ? yamlErrors.join('; ') : workflowFiles.join(', ')
   );
 
-  const previewWorkflow = readUtf8('.github/workflows/android-debug-prerelease.yml');
+  const debugReleaseWorkflow = readUtf8('.github/workflows/android-debug-prerelease.yml');
   check(
-    'Debug Preview Pre-Release workflow stays isolated from production signing secrets and uses prerelease preview-v* tags',
-    previewWorkflow.includes('prerelease: true') &&
-      previewWorkflow.includes('make_latest: false') &&
-      previewWorkflow.includes('PREVIEW_TAG="preview-v${PKG_VERSION}"') &&
-      previewWorkflow.includes('softprops/action-gh-release@v2') &&
-      !previewWorkflow.includes('secrets.ANDROID_') &&
-      !previewWorkflow.includes('production-android-release'),
+    'Android Debug Release workflow stays isolated from production signing secrets and publishes standard Latest Releases under debug-v* tags',
+    debugReleaseWorkflow.includes('prerelease: false') &&
+      debugReleaseWorkflow.includes('make_latest: true') &&
+      debugReleaseWorkflow.includes('DEBUG_RELEASE_TAG="debug-v${PKG_VERSION}"') &&
+      debugReleaseWorkflow.includes('softprops/action-gh-release@v2') &&
+      !debugReleaseWorkflow.includes('secrets.ANDROID_') &&
+      !debugReleaseWorkflow.includes('production-android-release'),
     '.github/workflows/android-debug-prerelease.yml'
   );
 

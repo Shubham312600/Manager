@@ -2,6 +2,14 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.9.1] — 2026-12-15 (Android `versionCode 26`)
+
+### Main GitHub Releases Publication (`Latest release`, Non-Prerelease)
+- **Publish Directly in Main GitHub Releases Section (`.github/workflows/android-debug-prerelease.yml`)**:
+  - Updated the workflow (`Publish Android Debug Release`) to publish standard GitHub Releases (`prerelease: false`, `make_latest: true`) under `debug-v<version>` tags titled `ZManager v<version>`, so new APK builds appear directly as **`Latest release`** in the main Releases section rather than Pre-releases.
+- **Preserved Fail-Closed Signed Release Promotion (`.github/workflows/android-apk-release.yml`, `scripts/validate-release-dry-run.mjs`, `src/lib/apkReleaseConfig.test.ts`)**:
+  - Updated the signed release workflow's `versionCode` rollback guard to ignore `debug-v*` / `preview-v*` / debug-signed releases so promoting any version to a production-signed `vX.Y.Z` release later is never blocked.
+
 ## [2.9.0] — 2026-12-15 (Android `versionCode 25`)
 
 ### GitHub Releases Repair, Debug Preview Pre-Release Workflow & Strict Workflow YAML Validation

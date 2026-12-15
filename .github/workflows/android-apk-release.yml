@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Exact semantic version tag to release (e.g. v2.9.0). Must match package.json and android/app/build.gradle.'
+        description: 'Exact semantic version tag to release (e.g. v2.9.1). Must match package.json and android/app/build.gradle.'
         required: true
         type: string
       confirm_production_release:
@@ -138,7 +138,10 @@ jobs:
               if (!Array.isArray(items)) items = [];
               let maxCode = 0;
               for (const rel of items) {
-                if (rel && !rel.draft && !rel.prerelease && typeof rel.body === "string") {
+                const tagName = String(rel?.tag_name || "");
+                const relName = String(rel?.name || "");
+                const isDebugRelease = tagName.startsWith("debug-v") || tagName.startsWith("preview-v") || /debug-signed/i.test(relName) || /debug-signed/i.test(String(rel?.body || ""));
+                if (rel && !rel.draft && !rel.prerelease && !isDebugRelease && typeof rel.body === "string") {
                   const m = rel.body.match(/versionCode\s+`?([0-9]+)`?/i);
                   if (m) {
                     const c = Number(m[1]);
