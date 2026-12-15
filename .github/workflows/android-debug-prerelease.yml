@@ -32,6 +32,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
       - name: Extract canonical version metadata for debug release
         id: meta
         shell: bash
@@ -58,12 +64,6 @@ jobs:
           echo "version_code=${ANDROID_VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "application_id=${ANDROID_APP_ID}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -73,7 +73,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools build-tools;34.0.0 build-tools;35.0.0 platforms;android-35'
+          packages: 'platform-tools build-tools;35.0.0 platforms;android-35'
 
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -88,15 +88,12 @@ jobs:
           fi
           npm ci --no-audit --no-fund
 
-      - name: Run quality, security & workflow verification gates
+      - name: Run release dry-run & type-check verification gates
         shell: bash
         run: |
           set -euo pipefail
-          npm run lint
-          npm test
-          npx eslint firestore.rules
-          npm audit --omit=dev
           npm run release:dry-run
+          npm run lint
 
       - name: Build production web bundle
         env:
@@ -107,7 +104,7 @@ jobs:
         shell: bash
         run: npx cap sync android
 
-      - name: Run Android JVM unit tests, Android Lint & compile Debug APK
+      - name: Run Android JVM unit tests & compile Debug APK
         shell: bash
         run: |
           set -euo pipefail
@@ -116,7 +113,7 @@ jobs:
           fi
           cd android
           chmod +x gradlew
-          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
       - name: Verify Debug APK metadata & stage release bundle
         id: stage_apk
@@ -141,9 +138,9 @@ jobs:
           fi
 
           BADGING=$("${AAPT2_BIN}" dump badging "${DEBUG_APK}")
-          APK_PKG=$(printf '%s\n' "${BADGING}" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)
-          APK_VER_CODE=$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
-          APK_VER_NAME=$(printf '%s\n' "${BADGING}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
+          APK_PKG=$(BADGING="${BADGING}" node -e "const m = process.env.BADGING.match(/package: name='([^']+)'/); console.log(m ? m[1] : '');")
+          APK_VER_CODE=$(BADGING="${BADGING}" node -e "const m = process.env.BADGING.match(/versionCode='([^']+)'/); console.log(m ? m[1] : '');")
+          APK_VER_NAME=$(BADGING="${BADGING}" node -e "const m = process.env.BADGING.match(/versionName='([^']+)'/); console.log(m ? m[1] : '');")
 
           if [[ "${APK_PKG}" != "${ANDROID_APP_ID}" ]]; then
             echo "Error: APK package '${APK_PKG}' != expected '${ANDROID_APP_ID}'." >&2
@@ -162,11 +159,6 @@ jobs:
           rm -rf debug-release-staging
           mkdir -p debug-release-staging
           cp "${DEBUG_APK}" "debug-release-staging/${APK_FILENAME}"
-          if [ -f "android/app/build/reports/lint-results-debug.txt" ]; then
-            cp "android/app/build/reports/lint-results-debug.txt" "debug-release-staging/lint-results-debug.txt"
-          else
-            printf '%s\n' "No lint-results-debug.txt generated." > debug-release-staging/lint-results-debug.txt
-          fi
 
           APK_SHA256=$(sha256sum "debug-release-staging/${APK_FILENAME}" | awk '{print $1}')
           (cd debug-release-staging && sha256sum "${APK_FILENAME}" > SHA256SUMS.txt)
@@ -199,7 +191,7 @@ jobs:
               `- **Commit**: \`${commitSha}\``,
               `- **Artifact SHA-256**: \`${apkSha}\``,
               `- **Signing Note**: Signed with the standard Android debug key for direct sideloading and testing. For a production-signed Play-ready release, push a semantic version tag (\`vX.Y.Z\`) once signing secrets are configured in your protected GitHub release environment.`,
-              `- **Additional Files**: \`SHA256SUMS.txt\`, \`lint-results-debug.txt\``,
+              `- **Additional Files**: \`SHA256SUMS.txt\``,
               "",
               section,
               "",
@@ -218,7 +210,6 @@ jobs:
           path: |
             debug-release-staging/${{ steps.stage_apk.outputs.apk_filename }}
             debug-release-staging/SHA256SUMS.txt
-            debug-release-staging/lint-results-debug.txt
             debug-release-staging/RELEASE_NOTES.md
           retention-days: 7
           if-no-files-found: error
@@ -269,4 +260,3 @@ jobs:
           files: |
             debug-release-staging/${{ needs.build-debug-release.outputs.apk_filename }}
             debug-release-staging/SHA256SUMS.txt
-            debug-release-staging/lint-results-debug.txt

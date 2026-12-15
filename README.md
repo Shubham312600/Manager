@@ -1,4 +1,4 @@
-# ZManager (Manager Android File Manager) — v2.9.1 (`versionCode 26`)
+# ZManager (Manager Android File Manager) — v2.9.2 (`versionCode 27`)
 
 A Material 3 full-stack file manager featuring a capability-aware 7-location storage architecture, native Android SAF SD/USB removable storage, a persistent 12-state Operations Center & verified Download Manager, non-destructive Folder Sync comparison engine, persistent user-controlled manual ordering, a full ZIP/7Z/TAR/TAR.GZ/TAR.BZ2/TAR.XZ/GZIP/BZIP2/XZ archive engine (`7z-wasm` + `tar@8.1.8`), live SFTP (SSH with SHA-256 host-key pinning), Google Drive & WebDAV integration, dual-pane explorer, built-in text/code/media/PDF/Office editors, recoverable Recycle Bin, **79-tool Tools & Utilities hub** using a 7-state capability model (including local PDF Studio, hardened ELF/DEX/v1–v4 APK Studio with compatibility & system installer handoff, Heuristic File Safety Check, Auto-Lock Secure Vault with Android Keystore status, Batch Rename with verified recovery undo, Integrity Manifests, bounded Hex Search, 64-bit dHash Similar Image review, Privacy-Safe Device Diagnostics, Secret-Redacted Network Diagnostics, Backup Verifier & Dry-Run Restore Preview, Local File Version History, and 3-Mode LAN HTTP sharing), Storage Intelligence with interactive Visual Storage Treemap, and authenticated Express + SQLite local development.
 
@@ -75,7 +75,7 @@ ZManager strictly separates Continuous Integration (CI) verification from stable
 2. **Android Debug Release (`.github/workflows/android-debug-prerelease.yml`)**:
    - Triggered on `push` to `main`/`master` and manual `workflow_dispatch`.
    - Uses two-job least privilege (`build-debug-release` with `contents: read` → `publish-debug-release` with `contents: write`) and has **zero access** to production signing secrets or the `production-android-release` environment.
-   - Runs full verification gates, builds and validates `app-debug.apk` with `aapt2`, re-verifies `SHA256SUMS.txt`, and publishes a standard **Latest Release** (`prerelease: false`, `make_latest: true`, tag `debug-v<version>`) directly in the main GitHub **Releases** section attaching `zmanager-<version>-debug.apk`, `SHA256SUMS.txt`, and `lint-results-debug.txt`.
+   - Runs fast release dry-run + TypeScript checks, builds and validates `app-debug.apk` with `aapt2` and Android JVM unit tests (while `ci.yml` runs the full test, security audit, and `lintDebug` suite in parallel), re-verifies `SHA256SUMS.txt`, and publishes a standard **Latest Release** (`prerelease: false`, `make_latest: true`, tag `debug-v<version>`) directly in the main GitHub **Releases** section attaching `zmanager-<version>-debug.apk` and `SHA256SUMS.txt`.
 3. **Guarded Production Release (`.github/workflows/android-apk-release.yml`)**:
    - Triggered **only** by an explicit semantic version tag push (`v*`, validated against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`) or a deliberately guarded manual `workflow_dispatch` (requiring exact `release_tag`, `confirm_production_release: RELEASE`, and dispatch from `main`, `master`, or the matching tag). Ordinary pushes to `main`, `master`, or feature branches **never** publish a production-signed release.
    - Enforces least privilege across two jobs inside the protected `production-android-release` GitHub Environment:
@@ -114,7 +114,7 @@ Create a protected GitHub Environment named **`production-android-release`** (**
    ```
 2. Verify canonical version parity (`package.json`, `package-lock.json`, `android/app/build.gradle` `versionName` + monotonically incremented `versionCode`, `server.ts`, `CHANGELOG.md`, `README.md`).
 3. Merge via PR into `main` with required CI checks passing.
-4. Create and push an annotated SemVer tag (e.g. `git tag -a v2.9.1 -m "Release v2.9.1" && git push origin v2.9.1`), **or** trigger **Actions → Release Signed Android APK → Run workflow** on `main` with `release_tag` and `confirm_production_release: RELEASE`.
+4. Create and push an annotated SemVer tag (e.g. `git tag -a v2.9.2 -m "Release v2.9.2" && git push origin v2.9.2`), **or** trigger **Actions → Release Signed Android APK → Run workflow** on `main` with `release_tag` and `confirm_production_release: RELEASE`.
 
 ### Required Manual GitHub Repository Settings (`MANUAL ACTION REQUIRED`)
 Because repository rulesets, branch protection, and GitHub Environment secrets live outside Git, configure them manually in GitHub:

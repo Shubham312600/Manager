@@ -347,9 +347,9 @@ test('Part 5 Network Diagnostics redacts all secrets/tokens/cookies/signed URLs 
   );
   assert.equal(classifyNetworkError(new Error('unable to verify leaf certificate')).status, 'tls_error');
 
-  const diag = await getHostDeviceDiagnostics('2.9.1');
-  assert.equal(diag.app.versionName, '2.9.1');
-  assert.equal(diag.app.versionCode, 26);
+  const diag = await getHostDeviceDiagnostics('2.9.2');
+  assert.equal(diag.app.versionName, '2.9.2');
+  assert.equal(diag.app.versionCode, 27);
   assert.ok((diag.memory.deviceTotalBytes || 0) > 0);
   assert.ok((diag.memory.appProcessUsedBytes || 0) > 0);
   assert.match(diag.privacyNotice, /IMEI|hardware/i);

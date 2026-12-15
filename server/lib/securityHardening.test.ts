@@ -650,12 +650,12 @@ test('v1.5.0 Cloud Storage endpoints enforce auth/RBAC, SSRF validation, honest 
 
   const srv = await startTestServer();
   try {
-    // 1. Health reports v2.9.1
+    // 1. Health reports v2.9.2
     const healthRes = await fetch(`${srv.baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthData = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(healthData.ok, true);
-    assert.equal(healthData.version, '2.9.1');
+    assert.equal(healthData.version, '2.9.2');
 
     // 2. All new Cloud Storage endpoints reject unauthenticated requests (401)
     const unauthChecks: Array<{ method: string; url: string; body?: unknown }> = [

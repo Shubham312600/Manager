@@ -335,12 +335,12 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.pfx/);
 });
 
-test('Version bumped to 2.9.1 (versionCode 26) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
+test('Version bumped to 2.9.2 (versionCode 27) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.9.1');
+  assert.equal(pkg.version, '2.9.2');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
@@ -351,8 +351,8 @@ test('Version bumped to 2.9.1 (versionCode 26) and hardened Android bridge, SAF/
   assert.match(pkg.dependencies['multer'] || '', /^(\^|~)?2\./, 'multer must be upgraded to 2.x');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.9\.1"/);
-  assert.match(buildGradle, /:\s*26\b/);
+  assert.match(buildGradle, /:\s*"2\.9\.2"/);
+  assert.match(buildGradle, /:\s*27\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);

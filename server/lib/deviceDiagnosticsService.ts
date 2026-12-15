@@ -8,7 +8,7 @@ import os from 'node:os';
 import type { DeviceDiagnosticsReport, StorageVolumeSummary } from '../../src/types/fileManager';
 import { getStorageLocations } from './storageService';
 
-export async function getHostDeviceDiagnostics(appVersion = '2.9.1'): Promise<DeviceDiagnosticsReport> {
+export async function getHostDeviceDiagnostics(appVersion = '2.9.2'): Promise<DeviceDiagnosticsReport> {
   const memUsage = process.memoryUsage();
   const totalRam = os.totalmem();
   const freeRam = os.freemem();
@@ -41,7 +41,7 @@ export async function getHostDeviceDiagnostics(appVersion = '2.9.1'): Promise<De
     app: {
       name: 'ZManager',
       versionName: appVersion,
-      versionCode: 26,
+      versionCode: 27,
       buildType: process.env.NODE_ENV === 'production' ? 'release' : 'development',
     },
     memory: {

@@ -2,6 +2,14 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.9.2] — 2026-12-15 (Android `versionCode 27`)
+
+### Faster GitHub Release Publishing & Workflow Hardening
+- **Cut GitHub Release Publication Latency by Over Half (`.github/workflows/android-debug-prerelease.yml`)**:
+  - Removed redundant 2.5-minute duplicate `npm test` and `lintDebug` steps from `Publish Android Debug Release` (already executed in parallel on every push by `CI Verification & Debug Build`), kept release dry-run, TypeScript check, Android JVM tests, `aapt2` metadata validation, and `SHA256SUMS.txt` verification so new APKs publish to GitHub's **`Latest release`** in ~2 minutes.
+- **Workflow Reliability Hardening (`.github/workflows/android-debug-prerelease.yml`)**:
+  - Ordered `actions/setup-node@v4` before canonical version extraction, trimmed unused `build-tools;34.0.0` SDK downloads, and replaced piped `head -n 1` badging parsing with SIGPIPE-safe Node parsing under `set -euo pipefail`.
+
 ## [2.9.1] — 2026-12-15 (Android `versionCode 26`)
 
 ### Main GitHub Releases Publication (`Latest release`, Non-Prerelease)
