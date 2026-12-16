@@ -1,6 +1,33 @@
 # Test & Verification Report — ZManager
 
-## Current Verification — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Debug Preview Pre-Release Workflow & Strict YAML Validation)
+## Current Verification — 2026-12-15 (`v2.10.0` / `versionCode 28`, Final Remaining Work Hardening)
+
+> All results below reflect exact commands directly executed in `/app/applet` for ZManager **`v2.10.0` (`versionCode 28`)** covering release channel separation, cryptographic APK Signature Scheme v2/v3 verification, hardened DEX structural inspection, RAR4/5 magic detection, binary media probing & atomic PCM WAV trimming, live FTPS/FTP (`basic-ftp@^6.2.6`), unified OneDrive/Dropbox/S3 clients, and strict native Android background-sync allowlisting.
+
+### 1. Executed Host / CI Verification Commands (`v2.10.0` / `versionCode 28`)
+
+| Check | Exact Command Executed | Exit Code | Actual Result |
+| --- | --- | ---: | --- |
+| **TypeScript Strict Type-Check** | `npm run lint` (`tsc --noEmit`) | `0` | **PASS** — 0 TypeScript errors |
+| **Full Automated Node/TS Test Suite** | `npm test` (`tsx --test src/lib/*.test.ts server/lib/*.test.ts firestore.rules.test.ts`) | `0` | **PASS** — **238 passed, 0 failed, 0 cancelled, 0 skipped** (3 suites), including all 9 tests in `server/lib/finalRemainingWork.test.ts` (real APK v2/v3 crypto verification + 1-byte tamper FAIL, real `classes.dex` parsing + corrupt bounds, RAR4/5 magic, MP4/WAV/MP3/FLAC/OGG probing + atomic WAV trim, local RFC 959 FTP server, OneDrive/Dropbox/S3 mock HTTP servers, release channel guards) |
+| **Firestore Security Rules Lint** | `npx eslint firestore.rules` | `0` | **PASS** — 0 errors, 0 warnings |
+| **Production Dependency Audit** | `npm audit --omit=dev` | `0` | **PASS** — **`found 0 vulnerabilities`** (including `basic-ftp@^6.2.6`) |
+| **Read-Only Release Dry-Run Validator** | `npm run release:dry-run` (`node scripts/validate-release-dry-run.mjs`) | `0` | **PASS** — **13/13 checks passed** (`v2.10.0`, `versionCode 28`, `com.nexus.filemanager`, strict YAML 1.2 parse of all 3 workflows, `prerelease: true` & `make_latest: false` on debug preview, fail-closed Gradle & release workflow guards, zero embedded secrets) |
+| **Production Web Build** | `npm run build` (`vite build`) | `0` | **PASS** — Built `dist/` cleanly (`1942` modules) |
+| **Capacitor Android Sync** | `npx cap sync android` | `0` | **PASS** — Synced `dist/` + 4 Android Capacitor plugins (`@capacitor/app`, `@capacitor/filesystem`, `@capacitor/share`, `@capacitor/status-bar`) |
+| **Android JVM Tests, Lint & Debug APK** | `ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android testDebugUnitTest lintDebug assembleDebug --no-daemon` | `0` | **PASS** — **40/40 Android JVM unit tests passed, 0 failed, 0 skipped** across 7 suites (`ExampleUnitTest`: 1, `BiometricVaultManagerTest`: 5, `LanShareServerSecurityTest`: 6, `OriginValidatorTest`: 7, `Part5DiagnosticsAndApkTest`: 5, `SafStorageManagerTest`: 6, `WorkManagerAndMediaStoreTest`: 10); `lintDebug` **0 errors** (11 advisory Capacitor template resource notices); built `android/app/build/outputs/apk/debug/app-debug.apk` (**8.2 MB**, SHA-256 `496528c90bc0edb37c572cdbcd48bed6cd3ca579f64fd6e41cf1f5f0ca8bb327`) |
+| **Debug APK Manifest/Metadata Check** | `/opt/android/sdk/build-tools/34.0.0/aapt2 dump badging android/app/build/outputs/apk/debug/app-debug.apk` | `0` | **PASS** — `package: name='com.nexus.filemanager' versionCode='28' versionName='2.10.0'`, `sdkVersion:'23'`, `targetSdkVersion:'35'`, `compileSdkVersion='35'` |
+| **Fail-Closed Unsigned Release Check** | `ANDROID_HOME=/opt/android/sdk sh android/gradlew -p android assembleRelease --no-daemon` | `1` *(expected)* | **PASS (Fail-Closed Verified)** — Aborted with `GradleException` at `android/app/build.gradle:91` because production signing secrets are absent |
+
+### 2. Verification Environment Separation (Strict Honesty)
+- **Host / CI Verification (`VERIFIED`)**: All commands above executed cleanly with zero failures and zero skipped tests.
+- **Physical Android Device & Emulator (`NOT TESTED — physical device required`)**: No Android emulator or physical device is attached to this Linux container. See **`DEVICE_VERIFICATION_REPORT.md`** for the complete **47-case** physical-device verification matrix (all 47 cases honestly marked `NOT TESTED — physical device required`).
+- **Live Cloud Providers (`credentials_required`)**: OneDrive, Dropbox, and S3 clients passed mock HTTP integration tests; live provider accounts require external OAuth/API credentials.
+- **Signed Production Release APK (`BLOCKED BY EXTERNAL CONFIGURATION`)**: Production signing secrets are absent by design; no git commit, tag, push, GitHub Release, or backend deployment was executed.
+
+---
+
+## Historical Verification Record — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Debug Preview Pre-Release Workflow & Strict YAML Validation)
 
 > All results below reflect exact commands directly executed in `/app/applet` after fixing the fatal unindented heredoc YAML syntax error in `.github/workflows/android-apk-release.yml`, adding `.github/workflows/android-debug-prerelease.yml`, adding strict YAML 1.2 validation (`yaml@^2.7.0`) to both `npm test` and `npm run release:dry-run`, and bumping ZManager to `v2.9.0` (`versionCode 25`).
 

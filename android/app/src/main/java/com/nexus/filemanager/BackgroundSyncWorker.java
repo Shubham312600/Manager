@@ -110,6 +110,27 @@ public class BackgroundSyncWorker extends Worker {
     public static final String PREFS_AUDIT = "zmanager_work_audit";
     public static final String PREFS_SYNC_MANIFEST = "zmanager_sync_manifest_v1";
 
+    /**
+     * Explicit allowlist of providers with genuine native Android WorkManager adapters.
+     * Any provider not in this set MUST NOT be advertised as background-sync capable and
+     * fails permanently with ERROR_PROVIDER_UNAVAILABLE instead of retrying or simulating sync.
+     */
+    public static final Set<String> BACKGROUND_SYNC_SUPPORTED_PROVIDERS;
+    static {
+        Set<String> supported = new HashSet<>();
+        supported.add("cloud_webdav");
+        supported.add("local_index");
+        BACKGROUND_SYNC_SUPPORTED_PROVIDERS = Collections.unmodifiableSet(supported);
+    }
+
+    public static boolean isBackgroundSyncSupported(String providerId) {
+        return providerId != null && BACKGROUND_SYNC_SUPPORTED_PROVIDERS.contains(providerId.trim());
+    }
+
+    public static Set<String> getSupportedBackgroundSyncProviders() {
+        return BACKGROUND_SYNC_SUPPORTED_PROVIDERS;
+    }
+
     public static final class LocalEntry {
         public final String name;
         public final File file;
@@ -257,7 +278,7 @@ public class BackgroundSyncWorker extends Worker {
         publishProgress(5, "validating_configuration", 0, 0, 0, 0);
 
         // 1. Validate provider availability honestly — never fake unimplemented cloud connectors
-        if (!"cloud_webdav".equals(providerId) && !"local_index".equals(providerId)) {
+        if (!isBackgroundSyncSupported(providerId)) {
             return failAndRecord(
                 jobId,
                 providerId,
@@ -1356,7 +1377,7 @@ public class BackgroundSyncWorker extends Worker {
         }
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod(method);
-        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.9.2");
+        conn.setRequestProperty("User-Agent", "ZManager-Android-WorkManager/2.10.0");
         if (authHeader != null && !authHeader.isEmpty()) {
             conn.setRequestProperty("Authorization", authHeader);
         }
@@ -1801,7 +1822,7 @@ public class BackgroundSyncWorker extends Worker {
         return false;
     }
 
-    private static boolean isRetryableHttpStatus(int status) {
+    public static boolean isRetryableHttpStatus(int status) {
         return status >= 500 || status == 429 || status == 408;
     }
 

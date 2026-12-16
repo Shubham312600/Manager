@@ -1,7 +1,7 @@
 {
   "name": "nexus-file-manager",
   "private": true,
-  "version": "2.9.2",
+  "version": "2.10.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -16,7 +16,6 @@
     "android:apk:release": "npm run cap:sync && cd android && ./gradlew assembleRelease"
   },
   "dependencies": {
-    "7z-wasm": "^1.2.0",
     "@capacitor/android": "^7.4.0",
     "@capacitor/app": "^7.0.0",
     "@capacitor/cli": "^7.4.0",
@@ -26,6 +25,8 @@
     "@capacitor/status-bar": "^7.0.0",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@types/ssh2": "^1.15.6",
+    "7z-wasm": "^1.2.0",
+    "basic-ftp": "^6.2.6",
     "eslint": "^10.17.0",
     "exceljs": "^4.4.0",
     "express": "^4.21.2",

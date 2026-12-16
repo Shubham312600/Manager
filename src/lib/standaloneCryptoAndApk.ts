@@ -1219,8 +1219,8 @@ export async function analyzeApkBytes(
       schemes: {
         v1: v1JarSignature ? 'present_unverified' : 'absent',
         v2: apkSigningBlockV2V3Present ? 'present_unverified' : 'absent',
-        v3: apkSigningBlockV2V3Present ? 'unknown' : 'absent',
-        v4: 'unknown',
+        v3: apkSigningBlockV2V3Present ? 'present_unverified' : 'absent',
+        v4: 'unsupported',
       },
       certificateParsed,
       cryptographicallyVerified: false,

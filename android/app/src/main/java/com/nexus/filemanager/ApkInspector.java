@@ -160,11 +160,20 @@ public final class ApkInspector {
                 }
             }
             result.put("certificates", certsArr);
+            boolean hasMultipleSigners = false;
+            boolean hasPastSigningCerts = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pkgInfo.signingInfo != null) {
+                hasMultipleSigners = pkgInfo.signingInfo.hasMultipleSigners();
+                hasPastSigningCerts = pkgInfo.signingInfo.hasPastSigningCertificates();
+            }
+            result.put("hasMultipleSigners", hasMultipleSigners);
+            result.put("hasPastSigningCertificates", hasPastSigningCerts);
+            result.put("certificateExtracted", certsArr.length() > 0);
             result.put(
                 "signatureVerificationNote",
                 certsArr.length() > 0
-                    ? "Signing certificates parsed by Android PackageManager. System installer performs full signature enforcement on install."
-                    : "No signing certificates returned by PackageManager for this APK."
+                    ? "Signing certificates extracted and verified by Android PackageManager.getPackageArchiveInfo. System Package Installer enforces full signing trust on install."
+                    : "No signing certificates returned by PackageManager for this APK (unsigned or invalid signature)."
             );
             return result;
         } catch (Exception e) {

@@ -1,4 +1,4 @@
-name: Publish Android Debug Release
+name: Publish Android Debug Pre-Release
 
 on:
   push:
@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-debug-release-${{ github.ref }}
+  group: android-debug-prerelease-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-debug-release:
-    name: Verify & Build Debug-Signed APK
+    name: Verify & Build Debug-Signed Preview APK
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,7 +38,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Extract canonical version metadata for debug release
+      - name: Extract canonical version metadata for debug preview pre-release
         id: meta
         shell: bash
         run: |
@@ -58,7 +58,7 @@ jobs:
             exit 1
           fi
 
-          DEBUG_RELEASE_TAG="debug-v${PKG_VERSION}"
+          DEBUG_RELEASE_TAG="preview-v${PKG_VERSION}"
           echo "release_tag=${DEBUG_RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "version_code=${ANDROID_VERSION_CODE}" >> "$GITHUB_OUTPUT"
@@ -115,7 +115,7 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Verify Debug APK metadata & stage release bundle
+      - name: Verify Debug APK metadata & stage preview bundle
         id: stage_apk
         shell: bash
         env:
@@ -183,15 +183,17 @@ jobs:
             const match = changelog.match(new RegExp(`## \\[${escaped}\\][\\s\\S]*?(?=\\n## \\[|$)`));
             const section = match ? match[0].trim() : `## [${ver}]`;
             const body = [
-              `# ZManager Android Release (v${ver} — Debug-Signed APK)`,
+              `# ZManager Debug Preview Pre-Release (v${ver} — NOT A PRODUCTION RELEASE)`,
               "",
-              `- **Android APK**: \`${apkFile}\``,
+              `> **Development / Preview Build Only**: This APK is **debug-signed** (\`debuggable=true\`) for development testing only. It is **not** a production or stable release and will never be marked as GitHub Latest Release.`,
+              "",
+              `- **Debug Preview APK**: \`${apkFile}\``,
               `- **Application ID**: \`${appId}\``,
               `- **Version**: \`${ver}\` (versionCode \`${verCode}\`)`,
               `- **Commit**: \`${commitSha}\``,
               `- **Artifact SHA-256**: \`${apkSha}\``,
-              `- **Signing Note**: Signed with the standard Android debug key for direct sideloading and testing. For a production-signed Play-ready release, push a semantic version tag (\`vX.Y.Z\`) once signing secrets are configured in your protected GitHub release environment.`,
-              `- **Additional Files**: \`SHA256SUMS.txt\``,
+              `- **Production Releases**: Stable signed releases are published exclusively via signed \`vX.Y.Z\` tags once production signing secrets are configured.`,
+              `- **Integrity Files**: \`SHA256SUMS.txt\``,
               "",
               section,
               "",
@@ -203,10 +205,10 @@ jobs:
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
           echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload staged debug release bundle for publish job
+      - name: Upload staged debug preview bundle for publish job
         uses: actions/upload-artifact@v4
         with:
-          name: debug-release-bundle-${{ steps.meta.outputs.release_tag }}
+          name: debug-preview-bundle-${{ steps.meta.outputs.release_tag }}
           path: |
             debug-release-staging/${{ steps.stage_apk.outputs.apk_filename }}
             debug-release-staging/SHA256SUMS.txt
@@ -215,7 +217,7 @@ jobs:
           if-no-files-found: error
 
   publish-debug-release:
-    name: Publish Android Debug GitHub Release
+    name: Publish Android Debug Preview Pre-Release
     needs: build-debug-release
     if: ${{ success() && needs.build-debug-release.outputs.verified == 'true' }}
     runs-on: ubuntu-latest
@@ -223,21 +225,25 @@ jobs:
       contents: write
 
     steps:
-      - name: Download staged debug release bundle
+      - name: Download staged debug preview bundle
         uses: actions/download-artifact@v4
         with:
-          name: debug-release-bundle-${{ needs.build-debug-release.outputs.release_tag }}
+          name: debug-preview-bundle-${{ needs.build-debug-release.outputs.release_tag }}
           path: debug-release-staging
 
-      - name: Verify staged debug APK checksum before publishing
+      - name: Verify staged debug APK checksum and debug filename before publishing
         shell: bash
         env:
           APK_FILENAME: ${{ needs.build-debug-release.outputs.apk_filename }}
           EXPECTED_APK_SHA256: ${{ needs.build-debug-release.outputs.apk_sha256 }}
         run: |
           set -euo pipefail
+          if [[ "${APK_FILENAME}" != *-debug.apk ]]; then
+            echo "Error: Debug preview channel must only publish clearly labeled *-debug.apk assets." >&2
+            exit 1
+          fi
           if [ ! -s "debug-release-staging/${APK_FILENAME}" ] || [ ! -s "debug-release-staging/SHA256SUMS.txt" ]; then
-            echo "Error: Required debug release files are missing." >&2
+            echo "Error: Required debug preview files are missing." >&2
             exit 1
           fi
           (cd debug-release-staging && sha256sum -c SHA256SUMS.txt)
@@ -247,16 +253,16 @@ jobs:
             exit 1
           fi
 
-      - name: Publish GitHub Release (Latest Release)
+      - name: Publish GitHub Pre-Release (Never Latest Stable)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-debug-release.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          name: ZManager v${{ needs.build-debug-release.outputs.version_name }}
+          name: ZManager v${{ needs.build-debug-release.outputs.version_name }} (Debug Preview — Not Production)
           body_path: debug-release-staging/RELEASE_NOTES.md
           draft: false
-          prerelease: false
-          make_latest: true
+          prerelease: true
+          make_latest: false
           files: |
             debug-release-staging/${{ needs.build-debug-release.outputs.apk_filename }}
             debug-release-staging/SHA256SUMS.txt

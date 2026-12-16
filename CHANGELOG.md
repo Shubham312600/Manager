@@ -2,6 +2,30 @@
 
 All notable changes to **ZManager (Nexus File Manager)** are documented in this file.
 
+## [2.10.0] — 2026-12-15 (Android `versionCode 28`)
+
+### Release-Channel Correction, Real Cryptographic APK Verification, Deep DEX Inspector, FTPS/FTP, Unified OneDrive/Dropbox/S3 Clients & Strict Background-Sync Contract
+- **Corrected Debug Pre-Release vs. Production Latest Release Separation (`.github/workflows/android-debug-prerelease.yml`, `.github/workflows/android-apk-release.yml`, `scripts/validate-release-dry-run.mjs`, `src/lib/apkReleaseConfig.test.ts`)**:
+  - Restored strict channel isolation: `android-debug-prerelease.yml` now publishes exclusively under `preview-v<version>` with `prerelease: true`, `make_latest: false`, `Not Production` warnings, and `*-debug.apk` filename enforcement — ensuring debug-signed APKs can **never** become GitHub's `Latest release`.
+  - Explicitly gated `make_latest` in `android-apk-release.yml` so only verified, production-signed stable `vX.Y.Z` tags can become GitHub's `Latest release`.
+- **Real Cryptographic APK Signature Scheme v2/v3 Verification (`server/lib/apkSignatureVerifier.ts`, `server/lib/apkAnalyzerService.ts`, `ApkInspector.java`)**:
+  - Implemented pure-Node (`node:crypto`) cryptographic verification for APK Signature Scheme v2 (`0x7109871a`) and v3 (`0xf05368c0`): 1 MiB chunked Merkle digest (`0xa5` leaf / `0x5a` root) over ZIP sections and CD-offset-patched EOCD, RSA-PSS / RSA-PKCS1-v1_5 / ECDSA / DSA signature verification, X.509 certificate SPKI matching, multi-signer and v3 rotation lineage (`0x3ba06f8c`) reporting, and v1 JAR `META-INF/MANIFEST.MF` entry digest checks. Scheme v4 (`.idsig`) and Verity digests are explicitly reported as `unsupported` (never false-passing).
+  - Verified against the real compiled `app-debug.apk` (PASS) and 1-byte tampered copy (FAIL).
+- **Hardened DEX Structural Inspector & Dalvik Bytecode Preview (`server/lib/dexInspectorService.ts`, `server.ts`)**:
+  - Added bounded untrusted-input-safe DEX inspection verifying Adler-32 checksum (`[12..end]`) and SHA-1 signature (`[32..end]`), parsing `map_list`, `string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`, `class_data_item`, `code_item` headers, cross-references, and bounded Dalvik opcode mnemonic previews (`isDecompiled: false`), exposed via `POST /api/tools/dex/inspect`.
+- **RAR4/RAR5 Magic-Byte Detection & Honest Licensing Boundary (`server/lib/archiveService.ts`)**:
+  - Added `detectRarMagicSignature()` distinguishing RAR4 and RAR5 even when renamed, while keeping RAR extraction/creation explicitly unsupported due to proprietary RARLAB UnRAR license restrictions.
+- **Binary Media Container Probing & Atomic Lossless PCM WAV Trimmer (`server/lib/mediaProbeService.ts`, `server.ts`)**:
+  - Added bounded header-only probing for MP4/MOV (`ftyp`/`mvhd`/`stsd`), WebM/MKV (`EBML`), RIFF PCM WAV, MP3 (`ID3v2`/MPEG), FLAC (`STREAMINFO`), and OGG, plus verified atomic lossless PCM WAV trimming preserving the original source (`POST /api/tools/media/probe`, `POST /api/tools/media/trim-wav`), while keeping FFmpeg video/lossy-audio transcoding honestly unsupported.
+- **Live FTPS & Opt-In FTP Client + Honest SMB Boundary (`server/lib/ftpService.ts`, `package.json`)**:
+  - Installed `basic-ftp@^6.2.6` (MIT, 0 vulnerabilities) and implemented real FTPS (explicit & implicit TLS 1.2+ with strict `rejectUnauthorized: true`) and opt-in plain FTP (blocked unless `acknowledgeInsecurePlainFtp: true`), DNS-resolved SSRF checks, secret redaction, and streaming temp-file transfers. Kept SMB2/SMB3 explicitly unsupported due to lack of a maintained Node SMB2/3 client.
+- **Unified OneDrive, Dropbox & S3-Compatible Cloud Clients (`server/lib/cloudProvidersService.ts`, `server/lib/cloudAndBackupService.ts`, `server.ts`)**:
+  - Implemented `OneDriveClient` (Microsoft Graph Files v1.0 + OAuth 2.0 PKCE `S256`, pagination, upload sessions, `If-Match` ETag 412 conflicts, `429 Retry-After`), `DropboxClient` (API v2 + OAuth 2.0 PKCE `S256`, `list_folder/continue`, upload sessions, move/copy/delete, `rev` checks, token revocation), and `S3CompatibleClient` (pure `node:crypto` AWS SigV4, HTTPS guard, `ListObjectsV2` pagination, Get/Put, multipart upload with `AbortMultipartUpload` on error, explicit `etagIsContentMd5` honesty), plus `GET /api/cloud/capabilities`. Live accounts require external credentials; all 3 verified via local mock HTTP server integration tests.
+- **Strict Native Android Background-Sync Provider Contract (`BackgroundSyncWorker.java`, `SyncWorkScheduler.java`, `WorkManagerAndMediaStoreTest.java`)**:
+  - Enforced explicit `BACKGROUND_SYNC_SUPPORTED_PROVIDERS` allowlist (`cloud_webdav`, `local_index` only) in both `SyncWorkScheduler` and `BackgroundSyncWorker` so unsupported cloud providers fail permanently with `ERROR_PROVIDER_UNAVAILABLE` and are never advertised as background-sync capable.
+- **Physical Android Device Verification Plan (`DEVICE_VERIFICATION_REPORT.md`)**:
+  - Created complete 47-case physical-device test matrix recording built `v2.10.0` Debug APK SHA-256 and honestly marking all hardware-dependent cases `NOT TESTED — physical device required`.
+
 ## [2.9.2] — 2026-12-15 (Android `versionCode 27`)
 
 ### Faster GitHub Release Publishing & Workflow Hardening

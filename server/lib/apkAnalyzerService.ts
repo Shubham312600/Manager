@@ -2,6 +2,13 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
+import {
+  verifyApkSignatures,
+  type ApkCryptoVerificationReport,
+  type ApkOverallVerificationState,
+  type ApkSchemeVerificationStatus,
+} from './apkSignatureVerifier';
+import { inspectDexBuffer, type DexStructuralReport } from './dexInspectorService';
 
 const MAX_APK_BYTES = 200 * 1024 * 1024; // 200 MB
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
@@ -73,7 +80,9 @@ export interface ApkDexHeaderInfo {
   version: string;
   fileSize: number;
   checksumAdler32: string;
+  checksumValid?: boolean;
   sha1Hex: string;
+  sha1Valid?: boolean;
   stringIdsCount: number;
   typeIdsCount: number;
   protoIdsCount: number;
@@ -82,9 +91,16 @@ export interface ApkDexHeaderInfo {
   classDefsCount: number;
   headerValid: boolean;
   isDecompiled: false;
+  disassemblyMode?: 'dalvik_bytecode_preview';
+  decompilationNote?: string;
   validationWarnings: string[];
+  mapList?: DexStructuralReport['mapList'];
   sampleClasses?: string[];
   sampleStrings?: string[];
+  classes?: DexStructuralReport['classes'];
+  methods?: DexStructuralReport['methods'];
+  fields?: DexStructuralReport['fields'];
+  crossReferences?: DexStructuralReport['crossReferences'];
 }
 
 export interface ApkElfHeaderInfo {
@@ -167,15 +183,25 @@ export interface ApkAnalysisReport {
     v1JarSignature: boolean;
     apkSigningBlockV2V3Present: boolean;
     schemes: {
-      v1: 'present_unverified' | 'absent';
-      v2: 'present_unverified' | 'absent' | 'unknown';
-      v3: 'present_unverified' | 'absent' | 'unknown';
-      v4: 'unknown';
+      v1: ApkSchemeVerificationStatus;
+      v2: ApkSchemeVerificationStatus;
+      v3: ApkSchemeVerificationStatus;
+      v4: ApkSchemeVerificationStatus;
     };
     certificateParsed: boolean;
     cryptographicallyVerified: boolean;
     signerCount: number;
-    signerTrustState: 'unsigned' | 'parsed_unverified_offline';
+    hasMultipleSigners?: boolean;
+    hasSignerRotationLineage?: boolean;
+    verifiedSchemes?: Array<'v2' | 'v3'>;
+    signerTrustState:
+      | 'unsigned'
+      | 'parsed_unverified_offline'
+      | 'cryptographically_verified'
+      | 'invalid_signature'
+      | 'scheme_unsupported';
+    overallVerificationState?: ApkOverallVerificationState;
+    cryptoVerification?: ApkCryptoVerificationReport;
     verificationNote: string;
     trustedPublisherComparison?: {
       expectedSha256: string;
@@ -695,133 +721,34 @@ export function parseElfHeader(buf: Buffer): ApkElfHeaderInfo | null {
 }
 
 export function parseDexHeader(entryName: string, buf: Buffer): ApkDexHeaderInfo | null {
-  if (buf.length < 112) return null;
-  if (buf[0] !== 0x64 || buf[1] !== 0x65 || buf[2] !== 0x78 || buf[3] !== 0x0a) {
-    return null;
-  }
-  const validationWarnings: string[] = [];
-  const version = buf.subarray(4, 7).toString('ascii');
-  if (!/^\d{3}$/.test(version) || buf[7] !== 0x00) {
-    validationWarnings.push(`Non-standard DEX version magic ("${version}").`);
-  }
-  const checksumAdler32 = `0x${buf.readUInt32LE(8).toString(16).padStart(8, '0')}`;
-  const sha1Hex = buf.subarray(12, 32).toString('hex');
-  const fileSize = buf.readUInt32LE(32);
-  const headerSize = buf.readUInt32LE(36);
-  const endianTag = buf.readUInt32LE(40);
-  const stringIdsCount = buf.readUInt32LE(56);
-  const stringIdsOff = buf.readUInt32LE(60);
-  const typeIdsCount = buf.readUInt32LE(64);
-  const typeIdsOff = buf.readUInt32LE(68);
-  const protoIdsCount = buf.readUInt32LE(72);
-  const protoIdsOff = buf.readUInt32LE(76);
-  const fieldIdsCount = buf.readUInt32LE(80);
-  const fieldIdsOff = buf.readUInt32LE(84);
-  const methodIdsCount = buf.readUInt32LE(88);
-  const methodIdsOff = buf.readUInt32LE(92);
-  const classDefsCount = buf.readUInt32LE(96);
-  const classDefsOff = buf.readUInt32LE(100);
-  const dataSize = buf.readUInt32LE(104);
-  const dataOff = buf.readUInt32LE(108);
-
-  if (headerSize !== 0x70) {
-    validationWarnings.push(`Unexpected DEX header_size (0x${headerSize.toString(16)}, expected 0x70).`);
-  }
-  if (endianTag !== 0x12345678 && endianTag !== 0x78563412) {
-    validationWarnings.push(`Invalid DEX endian_tag (0x${endianTag.toString(16)}).`);
-  }
-  if (fileSize > buf.length) {
-    validationWarnings.push(
-      `DEX declared file_size (${fileSize} bytes) exceeds actual buffer length (${buf.length} bytes).`
-    );
-  }
-
-  const checkSectionBounds = (label: string, count: number, off: number, itemBytes: number) => {
-    if (count === 0) return;
-    if (off < 112 || off >= buf.length) {
-      validationWarnings.push(`DEX ${label} offset (${off}) is out of bounds.`);
-      return;
-    }
-    const end = off + count * itemBytes;
-    if (!Number.isSafeInteger(end) || end > buf.length) {
-      validationWarnings.push(
-        `DEX ${label} table (${count} x ${itemBytes}B at ${off}) exceeds buffer length (${buf.length}).`
-      );
-    }
-  };
-
-  checkSectionBounds('string_ids', stringIdsCount, stringIdsOff, 4);
-  checkSectionBounds('type_ids', typeIdsCount, typeIdsOff, 4);
-  checkSectionBounds('proto_ids', protoIdsCount, protoIdsOff, 12);
-  checkSectionBounds('field_ids', fieldIdsCount, fieldIdsOff, 8);
-  checkSectionBounds('method_ids', methodIdsCount, methodIdsOff, 8);
-  checkSectionBounds('class_defs', classDefsCount, classDefsOff, 32);
-  if (dataSize > 0 && (dataOff < 112 || dataOff + dataSize > buf.length)) {
-    validationWarnings.push(
-      `DEX data section (${dataSize}B at ${dataOff}) exceeds buffer length (${buf.length}).`
-    );
-  }
-
-  // Extract bounded DEX string & class descriptor index samples safely
-  const sampleStrings: string[] = [];
-  const sampleClasses: string[] = [];
-
-  const getStringByIndex = (idx: number): string | null => {
-    if (idx < 0 || idx >= stringIdsCount) return null;
-    const pos = stringIdsOff + idx * 4;
-    if (pos < 112 || pos + 4 > buf.length) return null;
-    const dataPos = buf.readUInt32LE(pos);
-    return readDexStringAt(buf, dataPos);
-  };
-
-  if (stringIdsOff >= 112 && stringIdsOff < buf.length) {
-    const scanMax = Math.min(stringIdsCount, 240);
-    for (let i = 0; i < scanMax && sampleStrings.length < 60; i++) {
-      const s = getStringByIndex(i);
-      if (s && s.length >= 2 && /^[\x20-\x7e]+$/.test(s)) {
-        sampleStrings.push(s);
-      }
-    }
-  }
-
-  if (classDefsOff >= 112 && classDefsOff < buf.length && typeIdsOff >= 112 && typeIdsOff < buf.length) {
-    const classMax = Math.min(classDefsCount, 80);
-    for (let i = 0; i < classMax; i++) {
-      const defPos = classDefsOff + i * 32;
-      if (defPos + 4 > buf.length) break;
-      const classTypeIdx = buf.readUInt32LE(defPos);
-      if (classTypeIdx >= typeIdsCount) continue;
-      const typePos = typeIdsOff + classTypeIdx * 4;
-      if (typePos + 4 > buf.length) continue;
-      const descStringIdx = buf.readUInt32LE(typePos);
-      const desc = getStringByIndex(descStringIdx);
-      if (desc) {
-        const readable =
-          desc.startsWith('L') && desc.endsWith(';')
-            ? desc.slice(1, -1).replace(/\//g, '.')
-            : desc;
-        sampleClasses.push(readable);
-      }
-    }
-  }
-
+  const report = inspectDexBuffer(entryName, buf);
+  if (!report) return null;
   return {
-    entryName,
-    version,
-    fileSize,
-    checksumAdler32,
-    sha1Hex,
-    stringIdsCount,
-    typeIdsCount,
-    protoIdsCount,
-    fieldIdsCount,
-    methodIdsCount,
-    classDefsCount,
-    headerValid: validationWarnings.length === 0,
+    entryName: report.entryName,
+    version: report.version,
+    fileSize: report.fileSize,
+    checksumAdler32: report.checksumAdler32,
+    checksumValid: report.checksumValid,
+    sha1Hex: report.sha1Hex,
+    sha1Valid: report.sha1Valid,
+    stringIdsCount: report.stringIdsCount,
+    typeIdsCount: report.typeIdsCount,
+    protoIdsCount: report.protoIdsCount,
+    fieldIdsCount: report.fieldIdsCount,
+    methodIdsCount: report.methodIdsCount,
+    classDefsCount: report.classDefsCount,
+    headerValid: report.headerValid,
     isDecompiled: false,
-    validationWarnings,
-    sampleClasses,
-    sampleStrings,
+    disassemblyMode: report.disassemblyMode,
+    decompilationNote: report.decompilationNote,
+    validationWarnings: report.validationWarnings,
+    mapList: report.mapList,
+    sampleClasses: report.sampleClasses,
+    sampleStrings: report.sampleStrings,
+    classes: report.classes,
+    methods: report.methods,
+    fields: report.fields,
+    crossReferences: report.crossReferences,
   };
 }
 
@@ -1094,8 +1021,28 @@ export async function analyzeApkBuffer(
     }
   }
 
-  const apkSigningBlockV2V3Present = detectApkSigningBlockMagic(buffer);
-  const schemeIds = detectSigningSchemeIds(buffer);
+  const cryptoVerification = await verifyApkSignatures(buffer, zip);
+  const apkSigningBlockV2V3Present = cryptoVerification.hasSigningBlock || detectApkSigningBlockMagic(buffer);
+
+  // Merge unique certificates extracted directly from v2/v3 APK Signing Blocks when not already present via v1
+  const seenCertFps = new Set(certificates.map((c) => c.fingerprint256));
+  for (const signer of cryptoVerification.signers) {
+    if (signer.certificateSha256 && !seenCertFps.has(signer.certificateSha256)) {
+      seenCertFps.add(signer.certificateSha256);
+      certificates.push({
+        sourceEntry: `APK Signing Block (${signer.scheme})`,
+        subject: signer.certificateSubject || 'Unknown',
+        issuer: signer.certificateIssuer || 'Unknown',
+        serialNumber: signer.certificateSerial || '',
+        validFrom: signer.validFrom || '',
+        validTo: signer.validTo || '',
+        fingerprint256: signer.certificateSha256,
+        publicKeyType: signer.publicKeyType,
+        isSelfSigned: signer.isSelfSigned,
+      });
+    }
+  }
+
   const permissions = (parsedManifest?.permissions || []).map(classifyAndroidPermission);
   const components = parsedManifest?.components || [];
   const observations: ApkStaticObservation[] = [];
@@ -1130,7 +1077,13 @@ export async function analyzeApkBuffer(
       detail: 'Permissions listed are statically declared in AndroidManifest.xml and do not imply misuse.',
     });
   }
-  if (!v1JarSignature && !apkSigningBlockV2V3Present && bundleType === 'apk') {
+  if (cryptoVerification.overallState === 'invalid') {
+    observations.push({
+      severity: 'warning',
+      title: 'APK cryptographic signature verification FAILED',
+      detail: cryptoVerification.errors[0] || 'APK signature or content digest is invalid or tampered.',
+    });
+  } else if (!v1JarSignature && !apkSigningBlockV2V3Present && bundleType === 'apk') {
     observations.push({
       severity: 'warning',
       title: 'No APK signature block detected',
@@ -1140,8 +1093,8 @@ export async function analyzeApkBuffer(
   if (dexFiles.some((d) => !d.headerValid)) {
     observations.push({
       severity: 'warning',
-      title: 'Malformed DEX header bounds detected',
-      detail: 'One or more DEX files had header offsets or lengths exceeding file boundaries.',
+      title: 'Malformed DEX header or checksum detected',
+      detail: 'One or more DEX files had header offsets, bounds, Adler-32 checksum, or SHA-1 signature mismatches.',
     });
   }
 
@@ -1171,11 +1124,35 @@ export async function analyzeApkBuffer(
     options?.deviceAbis
   );
 
+  const signerTrustState: ApkAnalysisReport['signatureSchemesDetected']['signerTrustState'] =
+    cryptoVerification.overallState === 'verified'
+      ? 'cryptographically_verified'
+      : cryptoVerification.overallState === 'invalid'
+      ? 'invalid_signature'
+      : cryptoVerification.overallState === 'scheme_unsupported'
+      ? 'scheme_unsupported'
+      : cryptoVerification.overallState === 'parsed_unverified' || certificates.length > 0 || v1JarSignature || apkSigningBlockV2V3Present
+      ? 'parsed_unverified_offline'
+      : 'unsigned';
+
+  const verificationNote =
+    cryptoVerification.overallState === 'verified'
+      ? `Cryptographically verified via APK Signature Scheme ${cryptoVerification.verifiedSchemes.join('/')} (1 MiB chunked Merkle digest + signer signature + X.509 public key check passed).`
+      : cryptoVerification.overallState === 'invalid'
+      ? `SIGNATURE INVALID: ${cryptoVerification.errors.join(' ')}`
+      : cryptoVerification.overallState === 'scheme_unsupported'
+      ? 'APK Signing Block uses a scheme or verity digest mode unsupported by the pure-Node verifier (reported as unsupported, not verified).'
+      : v1JarSignature
+      ? 'JAR v1 META-INF entries and X.509 certificate parsed with MANIFEST.MF entry digest check; full PKCS#7 v1 verification requires apksigner or Android PackageManager.'
+      : 'No APK signing structure detected in this archive.';
+
   const analysisNotes = [
-    'Static APK inspection parses ZIP structure, binary AndroidManifest.xml (AXML), DEX headers, native ABI libraries, and embedded X.509 certificates without executing the APK.',
-    'DEX inspection displays header metadata and method/class counts only; full Java/Smali decompilation is NOT performed.',
-    'Full cryptographic verification of APK Signature Scheme v2/v3/v4 requires Android PackageManager or apksigner.',
+    'Static APK inspection parses ZIP structure, binary AndroidManifest.xml (AXML), DEX structural tables + Dalvik opcode preview, native ABI ELF headers, and X.509 signing certificates without executing the APK.',
+    'DEX inspection performs bounded structural parsing, Adler-32/SHA-1 checks, class/method/field/code_item tables, and Dalvik mnemonic preview; full Java/Kotlin decompilation (e.g. JADX) is NOT bundled.',
+    'APK Signature Scheme v2/v3 signatures and chunked content digests are cryptographically verified via Node crypto; APK Signature Scheme v4 (.idsig) is reported as unsupported without sidecar files.',
   ];
+
+  void detectSigningSchemeIds;
 
   return {
     fileName,
@@ -1199,32 +1176,17 @@ export async function analyzeApkBuffer(
     signatureSchemesDetected: {
       v1JarSignature,
       apkSigningBlockV2V3Present,
-      schemes: {
-        v1: v1JarSignature ? 'present_unverified' : 'absent',
-        v2: apkSigningBlockV2V3Present
-          ? schemeIds.hasV2
-            ? 'present_unverified'
-            : 'unknown'
-          : 'absent',
-        v3: apkSigningBlockV2V3Present
-          ? schemeIds.hasV3
-            ? 'present_unverified'
-            : 'unknown'
-          : 'absent',
-        v4: 'unknown',
-      },
+      schemes: cryptoVerification.schemes,
       certificateParsed: certificates.length > 0,
-      cryptographicallyVerified: false,
+      cryptographicallyVerified: cryptoVerification.cryptographicallyVerified,
       signerCount: certificates.length,
-      signerTrustState:
-        certificates.length > 0 || v1JarSignature || apkSigningBlockV2V3Present
-          ? 'parsed_unverified_offline'
-          : 'unsigned',
-      verificationNote: apkSigningBlockV2V3Present
-        ? 'Certificate parsed / APK Signing Block (v2/v3) marker detected. NOT cryptographically verified offline — full verification requires Android PackageManager or apksigner.'
-        : v1JarSignature
-        ? 'Certificate parsed from JAR v1 META-INF entries. NOT cryptographically verified offline — full verification requires jarsigner/apksigner.'
-        : 'No APK signing structure detected in this archive.',
+      hasMultipleSigners: cryptoVerification.hasMultipleSigners,
+      hasSignerRotationLineage: cryptoVerification.hasSignerRotationLineage,
+      verifiedSchemes: cryptoVerification.verifiedSchemes,
+      signerTrustState,
+      overallVerificationState: cryptoVerification.overallState,
+      cryptoVerification,
+      verificationNote,
       ...(trustedPublisherComparison ? { trustedPublisherComparison } : {}),
     },
     ...(deviceCompatibility ? { deviceCompatibility } : {}),

@@ -116,7 +116,7 @@ export const ARCHIVE_FORMAT_CAPABILITIES: ArchiveFormatCapability[] = [
     extractSupported: false,
     createSupported: false,
     modifySupported: false,
-    note: 'Unsupported in this runtime (RAR/RAR5 uses a proprietary codec license not bundled in open-source 7-Zip WASM).',
+    note: 'Unsupported due to licensing: RAR/RAR5 uses RARLAB proprietary UnRAR license restrictions (non-OSI, forbids deriving compression, incompatible with clean open-source redistribution) and is not bundled in open-source 7-Zip WASM. RAR4/RAR5 magic bytes are detected safely and rejected without modifying the archive.',
   },
 ];
 
@@ -129,6 +129,24 @@ export interface ArchiveOperationOptions {
     totalEntries: number;
     extractedBytes: number;
   }) => void;
+}
+
+/**
+ * Detects proprietary RAR4 (Rar!\x1a\x07\x00) or RAR5 (Rar!\x1a\x07\x01\x00) magic headers
+ * even if an archive has been renamed with another extension.
+ */
+export function detectRarMagicSignature(header: Buffer): 'rar5' | 'rar4' | null {
+  if (header.length >= 8 &&
+      header[0] === 0x52 && header[1] === 0x61 && header[2] === 0x72 && header[3] === 0x21 &&
+      header[4] === 0x1a && header[5] === 0x07 && header[6] === 0x01 && header[7] === 0x00) {
+    return 'rar5';
+  }
+  if (header.length >= 7 &&
+      header[0] === 0x52 && header[1] === 0x61 && header[2] === 0x72 && header[3] === 0x21 &&
+      header[4] === 0x1a && header[5] === 0x07 && header[6] === 0x00) {
+    return 'rar4';
+  }
+  return null;
 }
 
 export function detectArchiveFormat(filename: string): SupportedArchiveFormat | 'unsupported' {

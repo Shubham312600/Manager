@@ -74,6 +74,15 @@ public final class SyncWorkScheduler {
                 res.put("error", "jobId and providerId are required to schedule background sync.");
                 return res;
             }
+            if (!BackgroundSyncWorker.isBackgroundSyncSupported(providerId)) {
+                res.put("ok", false);
+                res.put("errorCode", BackgroundSyncWorker.ERROR_PROVIDER_UNAVAILABLE);
+                res.put(
+                    "error",
+                    "Provider '" + providerId + "' does not have a native Android WorkManager background sync adapter. Supported targets: cloud_webdav, local_index."
+                );
+                return res;
+            }
 
             long intervalMinutes = clampIntervalMinutes(config.optLong("intervalMinutes", 60L));
             boolean unmeteredOnly = config.optBoolean("requiresUnmeteredNetwork", true);
@@ -153,6 +162,15 @@ public final class SyncWorkScheduler {
             if (jobId.isEmpty() || providerId.isEmpty()) {
                 res.put("ok", false);
                 res.put("error", "jobId and providerId are required to run background sync.");
+                return res;
+            }
+            if (!BackgroundSyncWorker.isBackgroundSyncSupported(providerId)) {
+                res.put("ok", false);
+                res.put("errorCode", BackgroundSyncWorker.ERROR_PROVIDER_UNAVAILABLE);
+                res.put(
+                    "error",
+                    "Provider '" + providerId + "' does not have a native Android WorkManager background sync adapter. Supported targets: cloud_webdav, local_index."
+                );
                 return res;
             }
 

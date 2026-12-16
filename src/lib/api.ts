@@ -343,8 +343,9 @@ export interface CloudProviderCatalogItem {
   name: string;
   authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys';
   encryptedByDefault: boolean;
+  backgroundSyncSupported?: boolean;
   warning?: string;
-  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials';
+  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials' | 'unsupported';
   description: string;
 }
 
@@ -373,7 +374,7 @@ export const api = {
   checkHealth: async (): Promise<{ ok: boolean; version: string }> => {
     if (useNativeDeviceStorage) {
       markBackendConnected();
-      return { ok: true, version: '2.9.2' };
+      return { ok: true, version: '2.10.0' };
     }
     try {
       const res = await fetch(resolveApiUrl('/api/health'), {
@@ -2144,8 +2145,8 @@ export const api = {
           },
           app: {
             name: 'ZManager',
-            versionName: r.appVersion || '2.9.2',
-            versionCode: typeof r.appVersionCode === 'number' ? r.appVersionCode : 27,
+            versionName: r.appVersion || '2.10.0',
+            versionCode: typeof r.appVersionCode === 'number' ? r.appVersionCode : 28,
             buildType: 'android',
           },
           memory: {
@@ -2207,8 +2208,8 @@ export const api = {
             },
             app: {
               name: 'ZManager',
-              versionName: '2.9.2',
-              versionCode: 27,
+              versionName: '2.10.0',
+              versionCode: 28,
               buildType: 'standalone',
             },
             memory: {

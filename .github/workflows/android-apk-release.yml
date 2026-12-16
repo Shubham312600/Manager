@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Exact semantic version tag to release (e.g. v2.9.2). Must match package.json and android/app/build.gradle.'
+        description: 'Exact semantic version tag to release (e.g. v2.10.0). Must match package.json and android/app/build.gradle.'
         required: true
         type: string
       confirm_production_release:
@@ -491,6 +491,7 @@ jobs:
           body_path: release-staging/RELEASE_NOTES.md
           draft: false
           prerelease: ${{ contains(needs.build-and-verify-release.outputs.release_tag, '-') }}
+          make_latest: ${{ !contains(needs.build-and-verify-release.outputs.release_tag, '-') }}
           files: |
             release-staging/${{ needs.build-and-verify-release.outputs.apk_filename }}
             release-staging/SHA256SUMS.txt

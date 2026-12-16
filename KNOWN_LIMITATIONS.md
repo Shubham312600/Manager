@@ -1,6 +1,31 @@
 # Known Limitations — ZManager
 
-## Current Limitations — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Preview Pre-Releases & Strict Workflow YAML Validation)
+## Current Limitations — 2026-12-15 (`v2.10.0` / `versionCode 28`, Final Remaining Work Hardening)
+
+1. **Physical Android Device & Emulator Verification (`NOT TESTED — physical device required`)**:
+   - JDK 21 and Android SDK (`/opt/android/sdk`, Build-Tools 34.0.0, Platform 35) are installed in this container — enabling `npx cap sync android`, fail-closed `assembleRelease` verification, `./gradlew testDebugUnitTest` (**40/40 passed**), `./gradlew lintDebug` (**0 errors**, 11 advisory Capacitor template resource notices), and `./gradlew assembleDebug` (`app-debug.apk` **8.2 MB**, SHA-256 `496528c90bc0edb37c572cdbcd48bed6cd3ca579f64fd6e41cf1f5f0ca8bb327`).
+   - However, **no Android emulator or physical device is attached**. All **47 physical-device test cases** across Storage/SAF, File Operations, Secure Vault, LAN Sharing, Background Work, Documents/Archives, and Installed-App/Open-With are recorded in `DEVICE_VERIFICATION_REPORT.md` as `NOT TESTED — physical device required`. Do **not** declare the application production-ready until physical-device QA passes.
+2. **Production Signing Secrets, Signed Release APK, Branch Protection & `.git` Metadata (`BLOCKED BY EXTERNAL CONFIGURATION` / `MANUAL ACTION REQUIRED`)**:
+   - Production signing credentials (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, `ANDROID_SIGNING_CERT_SHA256`) and GitHub `main`/`v*` rulesets remain external to this container; both `android/app/build.gradle` and `.github/workflows/android-apk-release.yml` intentionally **fail closed** until configured.
+   - `.github/workflows/android-debug-prerelease.yml` enforces strict Debug Preview Pre-Release separation (`preview-v<version>`, `prerelease: true`, `make_latest: false`, `Not Production`, zero production signing secrets) so debug APKs can never appear as the repository's Latest Stable Release.
+   - `.git` is not initialized in `/app/applet`; commits, pushes, and production tags must be performed externally after human review.
+3. **Live External Cloud Credentials (`credentials_required`)**:
+   - Full REST/PKCE/SigV4 clients for **OneDrive** (Microsoft Graph v1.0), **Dropbox** (API v2), and **S3-Compatible Storage** (pure `node:crypto` AWS SigV4) are implemented in `server/lib/cloudProvidersService.ts` and verified end-to-end against local mock HTTP servers (`server/lib/finalRemainingWork.test.ts`).
+   - Live end-to-end verification against production Microsoft/Dropbox/S3 accounts requires real user-supplied OAuth Client IDs / access credentials and has not been executed in this container.
+   - Background WorkManager sync (`BackgroundSyncWorker.java` / `SyncWorkScheduler.java`) is strictly allowlisted to `cloud_webdav` and `local_index` ONLY; OneDrive, Dropbox, S3, SFTP, FTPS, and Google Drive intentionally report `backgroundSyncSupported: false` until native worker adapters exist.
+4. **Honest Technical, Cryptographic & Licensing Boundaries (`unsupported` / `partially_supported`)**:
+   - **APK Signature Scheme v4 (`.idsig`) & Verity digests**: Explicitly reported `unsupported` (while v2/v3 Merkle + RSA/ECDSA/DSA + X.509 SPKI + v3 rotation lineage + v1 `META-INF/MANIFEST.MF` entry digests are cryptographically verified in `server/lib/apkSignatureVerifier.ts`).
+   - **DEX Decompilation**: `server/lib/dexInspectorService.ts` provides verified Adler-32/SHA-1 structural parsing (`map_list`, `class_defs`, `method_ids`, `field_ids`, `code_item`) and bounded Dalvik opcode preview (`isDecompiled: false`); full Java/Kotlin decompilation (JADX) is not bundled.
+   - **RAR / RAR5 Extraction & Creation**: Magic-byte detection (`rar4`/`rar5`) is implemented, but extraction/creation remains `unsupported` because RARLAB's UnRAR source license restricts redistribution.
+   - **Video & Lossy Audio Transcoding**: Binary container probing (MP4/MOV/WebM/MKV/WAV/MP3/FLAC/OGG) and atomic verified lossless PCM WAV trimming are implemented; FFmpeg video/lossy-audio transcoding remains `unsupported` (LGPL/GPL & APK size constraints).
+   - **SMB2 / SMB3 (CIFS)**: Remains `unsupported` (`SMB_PROTOCOL_STATUS.supported === false`) because no maintained Node SMB2/3 client is available (`@marsaud/smb2` unmaintained since 2022) and SMB1 is prohibited. Live SFTP, FTPS (TLS 1.2+, strict cert verification), and opt-in plain FTP are supported.
+   - **PDF OCR**: Scanned-PDF missing-text-layer detection is implemented; OCR remains `unsupported` because no OCR engine or language packs are bundled.
+   - **File Version History & Flash Secure Deletion**: Version history is scoped to app-managed local snapshots only (never provider-native history); multi-pass overwriting on flash/SSD/Android FBE storage cannot guarantee physical erasure and is explicitly disclosed.
+   - **Heuristic File Safety Check**: `file_safety_check` is strictly a local, non-executing structural heuristic check and **NOT** an antivirus or malware scanner.
+
+---
+
+## Historical Limitations — 2026-12-15 (`v2.9.0` / `versionCode 25`, GitHub Releases Repair, Preview Pre-Releases & Strict Workflow YAML Validation)
 
 1. **Physical Android Device & Emulator Verification Not Executed in Container (`NOT IMPLEMENTED`)**:
    - JDK 21 and Android SDK (`/opt/android/sdk`, Build-Tools 34.0.0, Platform 35) are installed in this container — allowing `npx cap sync android`, fail-closed `assembleRelease` verification, `./gradlew testDebugUnitTest` (**35/35 passed**), `./gradlew lintDebug` (**0 errors**, 11 advisory Capacitor template resource warnings), and `./gradlew assembleDebug` (`app-debug.apk` 8.2 MB built and checked via `aapt2`).

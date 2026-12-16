@@ -171,10 +171,14 @@ function main() {
 
   const debugReleaseWorkflow = readUtf8('.github/workflows/android-debug-prerelease.yml');
   check(
-    'Android Debug Release workflow stays isolated from production signing secrets and publishes standard Latest Releases under debug-v* tags',
-    debugReleaseWorkflow.includes('prerelease: false') &&
-      debugReleaseWorkflow.includes('make_latest: true') &&
-      debugReleaseWorkflow.includes('DEBUG_RELEASE_TAG="debug-v${PKG_VERSION}"') &&
+    'Android Debug Pre-Release workflow enforces prerelease: true, make_latest: false, preview-v* tag, debug filename, and zero production signing secrets',
+    debugReleaseWorkflow.includes('prerelease: true') &&
+      debugReleaseWorkflow.includes('make_latest: false') &&
+      !debugReleaseWorkflow.includes('prerelease: false') &&
+      !debugReleaseWorkflow.includes('make_latest: true') &&
+      debugReleaseWorkflow.includes('DEBUG_RELEASE_TAG="preview-v${PKG_VERSION}"') &&
+      debugReleaseWorkflow.includes('Not Production') &&
+      debugReleaseWorkflow.includes('*-debug.apk') &&
       debugReleaseWorkflow.includes('softprops/action-gh-release@v2') &&
       !debugReleaseWorkflow.includes('secrets.ANDROID_') &&
       !debugReleaseWorkflow.includes('production-android-release'),

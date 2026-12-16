@@ -1,6 +1,25 @@
 # Missing & Incomplete Features Analysis — ZManager
 
-## Current Part 6 Final Status — 2026-12-15 (`v2.7.0` / `versionCode 23`)
+## Current Final Status — 2026-12-15 (`v2.10.0` / `versionCode 28`, Final Remaining Work Hardening)
+
+> Completed in `v2.10.0`: strict release channel separation (`preview-v*`, `prerelease: true`, `make_latest: false`), real pure-`node:crypto` APK Signature Scheme v2/v3 Merkle + RSA/ECDSA/DSA + X.509 SPKI + v3 rotation + v1 MANIFEST.MF entry digest verification, hardened DEX Adler-32/SHA-1 structural inspector + bounded Dalvik preview, RAR4/RAR5 magic-byte detection, binary MP4/MOV/WebM/MKV/WAV/MP3/FLAC/OGG probing + atomic verified lossless PCM WAV trimming, live FTPS (`basic-ftp@^6.2.6`, TLS 1.2+) + opt-in FTP, unified OneDrive/Dropbox/S3 REST/PKCE/SigV4 clients (verified against local mock servers), strict native Android background-sync allowlist (`cloud_webdav`, `local_index` only), and full 47-case physical-device verification plan (`DEVICE_VERIFICATION_REPORT.md`). Verified via **238/238** Node/TS tests, **40/40** Android JVM tests, `lintDebug` 0 errors, `npm run release:dry-run` 13/13, `npm audit --omit=dev` 0 vulnerabilities, fail-closed `assembleRelease`, and `assembleDebug`.
+
+| Item | Status | Reason / Blocker | Next Action |
+| --- | --- | --- | --- |
+| **Physical Android Device & Emulator QA (47 Test Cases)** | `device_test_required` (`NOT TESTED`) | No Android emulator or physical device is attached to this container. | Install `app-debug.apk` (SHA-256 `496528c90bc0edb37c572cdbcd48bed6cd3ca579f64fd6e41cf1f5f0ca8bb327`) or CI-signed release APK on Android 11–15 hardware and execute all 47 cases in `DEVICE_VERIFICATION_REPORT.md`. |
+| **Production Signing Secrets (`production-android-release`) & Signed Release APK** | `BLOCKED BY EXTERNAL CONFIGURATION` | Production keystore, passwords, alias, and `ANDROID_SIGNING_CERT_SHA256` are not configured in this workspace. | Configure all 5 secrets in the protected `production-android-release` GitHub Environment before creating a stable `vX.Y.Z` tag. |
+| **GitHub `main` Branch Protection & `v*` Tag Ruleset** | `MANUAL ACTION REQUIRED` | GitHub repository settings and `.git` metadata are not accessible from this container. | Configure manually in GitHub Settings using the checklist in `README.md`. |
+| **OneDrive, Dropbox & S3 Live-Account Integration Verification** | `credentials_required` | Clients are implemented (`server/lib/cloudProvidersService.ts`) and verified against local mock HTTP servers; live provider accounts/OAuth apps are external. | Register client IDs / supply credentials and run live integration checks on device/staging. |
+| **Background Sync for OneDrive / Dropbox / S3 / SFTP / FTPS / Google Drive** | `unsupported` (Intentional Safety Guard) | Native `BackgroundSyncWorker.java` currently implements verified worker adapters only for `cloud_webdav` and `local_index`. | Keep `backgroundSyncSupported: false` until native worker adapters are implemented and device-tested. |
+| **APK Signature Scheme v4 (`.idsig`) & Verity Chunk Digests** | `unsupported` | v4 requires external `.idsig` sidecar files; v2/v3 Merkle + v1 MANIFEST.MF are cryptographically verified. | Explicitly reported `unsupported` in `apkSignatureVerifier.ts`. |
+| **RAR/RAR5 Extraction & Creation** | `unsupported` (Licensing Boundary) | RARLAB's UnRAR source license restricts redistribution under permissive open-source terms. | Magic-byte detection (`rar4`/`rar5`) implemented; extraction/creation honestly reported `unsupported`. |
+| **Video & Lossy Audio Transcoding** | `unsupported` (Licensing & Size Boundary) | FFmpeg introduces LGPL/GPL compliance and multi-ABI binary size overhead. | Binary probing + lossless PCM WAV trim supported; general transcoding explicitly rejected via `rejectUnsupportedTranscoding()`. |
+| **SMB2 / SMB3 (CIFS) Client** | `unsupported` (Dependency Security Boundary) | No maintained Node SMB2/3 library exists (`@marsaud/smb2` unmaintained since 2022; SMB1 prohibited). | Explicitly reported via `SMB_PROTOCOL_STATUS`; live SFTP, FTPS, FTP, and WebDAV are supported. |
+| **PDF OCR & Full Java/Kotlin DEX Decompilation** | `unsupported` (Scope Boundary) | No OCR engine/language packs or JADX decompiler bundled in lightweight Capacitor/Node runtime. | Scanned-PDF detection and verified DEX structural inspection + Dalvik opcode preview (`isDecompiled: false`) provided honestly. |
+
+---
+
+## Historical Part 6 Final Status — 2026-12-15 (`v2.7.0` / `versionCode 23`)
 
 > All Part 1–6 in-scope security hardening, storage/SAF/WebDAV integration, transactional SQLite v4 migrations, large-folder virtualization, CI/dry-run safeguards, 79-tool suite, and automated tests are implemented and host/CI verified (**228/228** Node/TS tests, **32/32** Android JVM unit tests, `lintDebug` 0 errors, `npm run release:dry-run` 11/11, fail-closed `assembleRelease`, and `assembleDebug` passing). Remaining items below are strictly external configuration, physical-device QA, or intentional codec/protocol boundaries.
 

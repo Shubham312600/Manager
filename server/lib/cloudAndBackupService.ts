@@ -68,8 +68,9 @@ export interface CloudProviderCatalogItem {
   name: string;
   authType: 'oauth_pkce' | 'webdav' | 'server_credentials' | 's3_keys';
   encryptedByDefault: boolean;
+  backgroundSyncSupported: boolean;
   warning?: string;
-  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials';
+  runtimeSupport: 'live_http' | 'requires_provider_oauth_credentials' | 'unsupported';
   description: string;
 }
 
@@ -79,15 +80,17 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     name: 'WebDAV',
     authType: 'webdav',
     encryptedByDefault: true,
+    backgroundSyncSupported: true,
     runtimeSupport: 'live_http',
     description:
-      'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) with full PROPFIND/GET/PUT/MKCOL/MOVE/DELETE operations and SSRF protection.',
+      'Connect to any real HTTPS WebDAV server (Nextcloud, ownCloud, Synology, Apache) with full PROPFIND/GET/PUT/MKCOL/MOVE/DELETE operations, SSRF protection, and native Android WorkManager background sync.',
   },
   {
     providerId: 'cloud_gdrive',
     name: 'Google Drive',
     authType: 'oauth_pkce',
     encryptedByDefault: true,
+    backgroundSyncSupported: false,
     runtimeSupport: 'live_http',
     description:
       'Live Google Drive integration powered by Google Sign-In and the Drive v3 API. Browse My Drive, Shared, Starred, and Trash, upload, edit, export, and sync bookmarks with Firebase.',
@@ -97,33 +100,37 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     name: 'Microsoft OneDrive',
     authType: 'oauth_pkce',
     encryptedByDefault: true,
+    backgroundSyncSupported: false,
     runtimeSupport: 'requires_provider_oauth_credentials',
     description:
-      'Requires Microsoft Entra ID (Azure AD) OAuth 2.0 PKCE client configuration for Microsoft Graph Files scopes.',
+      'Microsoft Graph Files v1.0 REST client with OAuth 2.0 PKCE (S256), paginated folder listing, chunked upload sessions, ETag conflict detection, and 429 Retry-After backoff implemented; live accounts require a Microsoft Entra ID Client ID.',
   },
   {
     providerId: 'cloud_dropbox',
     name: 'Dropbox',
     authType: 'oauth_pkce',
     encryptedByDefault: true,
+    backgroundSyncSupported: false,
     runtimeSupport: 'requires_provider_oauth_credentials',
     description:
-      'Requires registered Dropbox App Key using OAuth 2.0 PKCE authorization flow.',
+      'Dropbox API v2 client with OAuth 2.0 PKCE (S256), paginated list_folder/continue, upload sessions, move/copy/delete, rev conflict checks, and token revocation implemented; live accounts require a registered Dropbox App Key.',
   },
   {
     providerId: 'cloud_s3',
     name: 'Amazon S3 / S3-Compatible',
     authType: 's3_keys',
     encryptedByDefault: true,
+    backgroundSyncSupported: false,
     runtimeSupport: 'requires_provider_oauth_credentials',
     description:
-      'Connects via HTTPS endpoint, bucket, region, and IAM credentials stored in the AES-256-GCM encrypted vault (requires S3 client driver).',
+      'HTTPS S3-compatible client with AWS Signature Version 4 (node:crypto), ListObjectsV2 pagination, GetObject, PutObject, Multipart Upload (with abort on failure), CopyObject, and DeleteObject implemented; requires IAM credentials and bucket endpoint.',
   },
   {
     providerId: 'cloud_sftp',
     name: 'SFTP (SSH)',
     authType: 'server_credentials',
     encryptedByDefault: true,
+    backgroundSyncSupported: false,
     runtimeSupport: 'live_http',
     description:
       'Live encrypted SSH File Transfer Protocol (ssh2) with strict SHA-256 host-key pinning, password or private-key auth in the encrypted vault, and verified atomic uploads.',
@@ -133,26 +140,32 @@ export const CLOUD_PROVIDER_CATALOG: CloudProviderCatalogItem[] = [
     name: 'SMB / CIFS Network Share',
     authType: 'server_credentials',
     encryptedByDefault: true,
-    runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Local network share access over SMB3 with encrypted credential storage (requires native SMB3 client).',
+    backgroundSyncSupported: false,
+    runtimeSupport: 'unsupported',
+    description:
+      'Unsupported: no actively maintained SMB2/SMB3 Node.js client with signing/encryption is available (legacy @marsaud/smb2 is unmaintained since 2022); SMB1 is strictly prohibited.',
   },
   {
     providerId: 'cloud_ftps',
     name: 'FTPS (FTP over TLS)',
     authType: 'server_credentials',
     encryptedByDefault: true,
-    runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Encrypted FTP over TLS with certificate validation (requires native FTPS client).',
+    backgroundSyncSupported: false,
+    runtimeSupport: 'live_http',
+    description:
+      'Live FTPS client (basic-ftp, MIT) supporting explicit and implicit TLS 1.2+ with strict server certificate validation (rejectUnauthorized: true), SSRF resolution checks, and streaming temp-file transfers.',
   },
   {
     providerId: 'cloud_ftp',
     name: 'FTP (Unencrypted)',
     authType: 'server_credentials',
     encryptedByDefault: false,
+    backgroundSyncSupported: false,
     warning:
       'Security warning: Plain FTP transmits credentials and file contents without encryption. Prefer SFTP, FTPS, or HTTPS WebDAV.',
-    runtimeSupport: 'requires_provider_oauth_credentials',
-    description: 'Legacy unencrypted FTP — requires explicit security warning acknowledgment.',
+    runtimeSupport: 'live_http',
+    description:
+      'Live legacy unencrypted FTP client (basic-ftp, MIT) blocked by default until the user explicitly acknowledges the plaintext risk.',
   },
 ];
 

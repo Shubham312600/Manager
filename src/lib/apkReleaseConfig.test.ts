@@ -301,21 +301,32 @@ test('All GitHub Actions workflows pass strict YAML 1.2 parsing, valid schema, a
   }
 
   const debugReleaseWorkflow = readFile('.github/workflows/android-debug-prerelease.yml');
-  assert.match(debugReleaseWorkflow, /DEBUG_RELEASE_TAG="debug-v\$\{PKG_VERSION\}"/);
-  assert.match(debugReleaseWorkflow, /prerelease:\s*false/);
-  assert.match(debugReleaseWorkflow, /make_latest:\s*true/);
+  assert.match(debugReleaseWorkflow, /DEBUG_RELEASE_TAG="preview-v\$\{PKG_VERSION\}"/);
+  assert.match(debugReleaseWorkflow, /prerelease:\s*true/);
+  assert.match(debugReleaseWorkflow, /make_latest:\s*false/);
+  assert.doesNotMatch(
+    debugReleaseWorkflow,
+    /prerelease:\s*false/,
+    'Debug preview workflow must NEVER publish a non-prerelease'
+  );
+  assert.doesNotMatch(
+    debugReleaseWorkflow,
+    /make_latest:\s*true/,
+    'Debug preview workflow must NEVER mark a debug APK as Latest Release'
+  );
+  assert.match(debugReleaseWorkflow, /Not Production/);
   assert.match(debugReleaseWorkflow, /target_commitish:\s*\$\{\{\s*github\.sha\s*\}\}/);
   assert.match(debugReleaseWorkflow, /softprops\/action-gh-release@v2/);
   assert.match(debugReleaseWorkflow, /sha256sum -c SHA256SUMS\.txt/);
   assert.doesNotMatch(
     debugReleaseWorkflow,
     /secrets\.ANDROID_/,
-    'Android debug release workflow must NEVER access production signing secrets'
+    'Android debug pre-release workflow must NEVER access production signing secrets'
   );
   assert.doesNotMatch(
     debugReleaseWorkflow,
     /production-android-release/,
-    'Android debug release workflow must NEVER reference production-android-release environment'
+    'Android debug pre-release workflow must NEVER reference production-android-release environment'
   );
 });
 
@@ -335,24 +346,25 @@ test('Server enforces authentication, Capacitor Android CORS origins, and .gitig
   assert.match(gitignore, /\*\.pfx/);
 });
 
-test('Version bumped to 2.9.2 (versionCode 27) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
+test('Version bumped to 2.10.0 (versionCode 28) and hardened Android bridge, SAF/DocumentFile sync/indexing, Keystore/Jetpack Biometric vault, OriginValidator, WorkManager, MediaStore, PackageManager, DeviceDiagnostics, 3-Mode LanShareServer, Cloud Storage, SFTP/FTPS/FTP, OneDrive/Dropbox/S3, APK Crypto Verifier, Deep DEX Inspector, 7z-wasm Archives, PDF Studio, Directory Virtualization, and 79 Tools are configured', () => {
   const pkg = JSON.parse(readFile('package.json')) as {
     version: string;
     dependencies: Record<string, string>;
   };
-  assert.equal(pkg.version, '2.9.2');
+  assert.equal(pkg.version, '2.10.0');
   assert.ok(pkg.dependencies['pdfjs-dist'], 'pdfjs-dist must be installed for offline Android PDF rendering');
   assert.ok(pkg.dependencies['pdf-lib'], 'pdf-lib must be installed for PDF editing and saving');
   assert.ok(pkg.dependencies['exceljs'], 'exceljs must be installed for spreadsheet reading and saving');
   assert.ok(pkg.dependencies['7z-wasm'], '7z-wasm must be installed for real 7Z, BZIP2, XZ, TAR.BZ2, and TAR.XZ archive support');
   assert.ok(pkg.dependencies['ssh2'], 'ssh2 must be installed for real SFTP (SSH) provider support');
+  assert.ok(pkg.dependencies['basic-ftp'], 'basic-ftp must be installed for real FTPS/FTP protocol support');
   assert.equal(pkg.dependencies['xlsx'], undefined, 'vulnerable xlsx dependency must be completely removed');
   assert.match(pkg.dependencies['tar'] || '', /^(\^|~)?8\.(1\.[89]|[2-9]\.|[1-9]\d\.)/, 'tar must be patched (>=8.1.8)');
   assert.match(pkg.dependencies['multer'] || '', /^(\^|~)?2\./, 'multer must be upgraded to 2.x');
 
   const buildGradle = readFile('android/app/build.gradle');
-  assert.match(buildGradle, /:\s*"2\.9\.2"/);
-  assert.match(buildGradle, /:\s*27\b/);
+  assert.match(buildGradle, /:\s*"2\.10\.0"/);
+  assert.match(buildGradle, /:\s*28\b/);
   assert.match(buildGradle, /buildFeatures\s*\{[\s\S]*buildConfig\s+true[\s\S]*\}/);
   assert.match(buildGradle, /unitTests\.returnDefaultValues\s*=\s*true/);
   assert.match(buildGradle, /androidx\.activity:activity/);

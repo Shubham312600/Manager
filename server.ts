@@ -119,6 +119,10 @@ import {
   SftpHostKeyError,
   uploadSftpFile,
 } from './server/lib/sftpService';
+import { UNIFIED_PROVIDER_CAPABILITIES } from './server/lib/cloudProvidersService';
+import { SMB_PROTOCOL_STATUS } from './server/lib/ftpService';
+import { inspectDexBuffer } from './server/lib/dexInspectorService';
+import { probeMediaFile, trimPcmWavFileSafe } from './server/lib/mediaProbeService';
 import { compareFolderSnapshots, type SyncFileSnapshot } from './src/lib/folderSyncEngine';
 import {
   assertRealPathWithinRoot,
@@ -197,7 +201,7 @@ import { getHostDeviceDiagnostics } from './server/lib/deviceDiagnosticsService'
 import { runNetworkDiagnostics } from './server/lib/networkDiagnosticsService';
 
 const PORT = Number(process.env.PORT) || 3000;
-const APP_VERSION = '2.9.2';
+const APP_VERSION = '2.10.0';
 
 const UPLOAD_MAX_FILE_BYTES = Number(process.env.UPLOAD_MAX_FILE_BYTES) || 50 * 1024 * 1024; // 50 MB
 const UPLOAD_MAX_TOTAL_BYTES = Number(process.env.UPLOAD_MAX_TOTAL_BYTES) || 150 * 1024 * 1024; // 150 MB
@@ -2189,6 +2193,13 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
     res.json({ providers: CLOUD_PROVIDER_CATALOG });
   });
 
+  app.get('/api/cloud/capabilities', (_req, res) => {
+    res.json({
+      providers: UNIFIED_PROVIDER_CAPABILITIES,
+      smbProtocolStatus: SMB_PROTOCOL_STATUS,
+    });
+  });
+
   app.get('/api/cloud/accounts', (_req, res) => {
     res.json({ accounts: listCloudAccounts(db) });
   });
@@ -3084,6 +3095,58 @@ export async function createApp(options?: { skipVite?: boolean }): Promise<expre
       await assertRealPathWithinRoot(INTERNAL_ROOT, rightFull);
       const report = await compareApkFiles(leftFull, rightFull);
       res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/dex/inspect', async (req, res) => {
+    try {
+      const relPath = normalizeRelPath(String(req.body?.path || ''));
+      if (!relPath) return res.status(400).json({ error: 'DEX file path is required.' });
+      const fullPath = resolveSafeSubpath(INTERNAL_ROOT, relPath);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
+      const buffer = await fsp.readFile(fullPath);
+      const report = inspectDexBuffer(path.basename(fullPath), buffer);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/media/probe', async (req, res) => {
+    try {
+      const relPath = normalizeRelPath(String(req.body?.path || ''));
+      if (!relPath) return res.status(400).json({ error: 'Media file path is required.' });
+      const fullPath = resolveSafeSubpath(INTERNAL_ROOT, relPath);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, fullPath);
+      const report = await probeMediaFile(fullPath);
+      res.json({ report });
+    } catch (err) {
+      res.status(400).json({ error: safeError(err) });
+    }
+  });
+
+  app.post('/api/tools/media/trim-wav', requireAdmin, async (req, res) => {
+    try {
+      const sourceRel = normalizeRelPath(String(req.body?.sourcePath || ''));
+      const outputRel = normalizeRelPath(String(req.body?.outputPath || ''));
+      if (!sourceRel || !outputRel) {
+        return res.status(400).json({ error: 'Both sourcePath and outputPath are required.' });
+      }
+      const sourceFull = resolveSafeSubpath(INTERNAL_ROOT, sourceRel);
+      const outputFull = resolveSafeSubpath(INTERNAL_ROOT, outputRel);
+      await assertRealPathWithinRoot(INTERNAL_ROOT, sourceFull);
+      if (!req.body?.confirmOverwrite && fs.existsSync(outputFull)) {
+        return res.status(409).json({ error: 'Output WAV file already exists. Pass confirmOverwrite=true to replace it.' });
+      }
+      const result = await trimPcmWavFileSafe(
+        sourceFull,
+        outputFull,
+        Number(req.body?.startSeconds ?? 0),
+        Number(req.body?.endSeconds ?? 0)
+      );
+      res.json({ result });
     } catch (err) {
       res.status(400).json({ error: safeError(err) });
     }
